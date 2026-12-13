@@ -149,7 +149,7 @@ and in <code class="docutils literal notranslate"><span class="pre">examples/qui
 <li><p><strong>The full trainer</strong> (<a class="reference internal" href="../api/training.html"><span class="doc">Training API</span></a>):
 <a class="reference internal" href="../api/training.html#medlatents.training.DiscreteLatentTrainer" title="medlatents.training.DiscreteLatentTrainer"><code class="xref py py-class docutils literal notranslate"><span class="pre">DiscreteLatentTrainer</span></code></a> wraps
 <code class="xref py py-mod docutils literal notranslate"><span class="pre">accelerate</span></code>, EMA, checkpointing, mixed precision, and Weights &amp; Biases
-logging for real workloads. It consumes <a class="reference external" href="https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.DataLoader" title="(in PyTorch v2.14)"><code class="xref py py-class docutils literal notranslate"><span class="pre">DataLoader</span></code></a>
+logging for real workloads. It consumes <a class="reference external" href="https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.DataLoader" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">DataLoader</span></code></a>
 objects over tokenized medical imagery; see <code class="docutils literal notranslate"><span class="pre">scripts/train.py</span></code> for the
 command-line entry point.</p></li>
 </ul>
@@ -358,7 +358,7 @@ objective in detail.</p>
 <a class="reference internal" href="../api/training.html#medlatents.training.DiscreteLatentTrainer" title="medlatents.training.DiscreteLatentTrainer"><code class="xref py py-class docutils literal notranslate"><span class="pre">DiscreteLatentTrainer</span></code></a>, which adds
 <code class="xref py py-mod docutils literal notranslate"><span class="pre">accelerate</span></code> orchestration, EMA, checkpointing, mixed precision, gradient
 accumulation, and Weights &amp; Biases logging. It takes a <code class="docutils literal notranslate"><span class="pre">model_type</span></code> string,
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.DataLoader" title="(in PyTorch v2.14)"><code class="xref py py-class docutils literal notranslate"><span class="pre">DataLoader</span></code></a> objects, and a configuration object:</p>
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.DataLoader" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">DataLoader</span></code></a> objects, and a configuration object:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">torch.utils.data</span><span class="w"> </span><span class="kn">import</span> <span class="n">DataLoader</span><span class="p">,</span> <span class="n">TensorDataset</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">medlatents.training</span><span class="w"> </span><span class="kn">import</span> <span class="n">DiscreteLatentTrainer</span>
@@ -412,7 +412,7 @@ to rebuild it. This is the format the generation utilities expect (see
 <ul class="simple">
 <li><p><strong>Gradient checkpointing</strong>: enable <code class="docutils literal notranslate"><span class="pre">gradient_checkpointing=True</span></code> for long
 sequences to trade compute for memory.</p></li>
-<li><p><strong>Mixed precision</strong>: use <a class="reference external" href="https://docs.pytorch.org/docs/stable/amp.html#module-torch.amp" title="(in PyTorch v2.14)"><code class="xref py py-mod docutils literal notranslate"><span class="pre">torch.amp</span></code></a> (or let <code class="docutils literal notranslate"><span class="pre">DiscreteLatentTrainer</span></code>
+<li><p><strong>Mixed precision</strong>: use <a class="reference external" href="https://docs.pytorch.org/docs/stable/amp.html#module-torch.amp" title="(in PyTorch v2.15)"><code class="xref py py-mod docutils literal notranslate"><span class="pre">torch.amp</span></code></a> (or let <code class="docutils literal notranslate"><span class="pre">DiscreteLatentTrainer</span></code>
 handle it) for faster training on GPU.</p></li>
 <li><p><strong>Learning-rate scheduling</strong>: add warmup and decay for better convergence;
 <a class="reference internal" href="../api/training.html#medlatents.training.get_cosine_schedule_with_warmup" title="medlatents.training.get_cosine_schedule_with_warmup"><code class="xref py py-func docutils literal notranslate"><span class="pre">get_cosine_schedule_with_warmup()</span></code></a> is provided.</p></li>
@@ -442,7 +442,7 @@ handle it) for faster training on GPU.</p></li>
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, Liam Chalcroft.
-      <span class="lastupdated">Last updated on Sep 30, 2026.
+      <span class="lastupdated">Last updated on Dec 13, 2026.
       </span></p>
   </div>
 
