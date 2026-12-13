@@ -474,25 +474,17 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.training.repa</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""REPA: Representation Alignment for faster diffusion training.</span>
+<span></span><span class="sd">"""Representation-alignment losses for diffusion/flow transformers.</span>
 
-<span class="sd">Implements:</span>
-<span class="sd">- REPALoss: Alignment loss between DiT hidden states and pretrained encoder features</span>
-<span class="sd">- REPAProjection: MLP projection head for feature alignment</span>
-<span class="sd">- HASTEScheduler: Stage-wise termination of alignment loss (HASTE)</span>
-<span class="sd">- AttentionAlignmentLoss: Attention map distillation for holistic alignment</span>
-
-<span class="sd">Reference papers:</span>
-<span class="sd">- REPA: "Representation Alignment for Generation" (arXiv:2410.06940, ICLR'25 Oral)</span>
-<span class="sd">- HASTE: "REPA Works Until It Doesn't" (arXiv:2505.16792)</span>
-
-<span class="sd">Key insight: Aligning DiT hidden states with frozen encoder (DINOv2, SigLIP)</span>
-<span class="sd">features at high-noise timesteps dramatically accelerates training (17x speedup).</span>
-<span class="sd">However, alignment helps early but can hurt later - HASTE terminates it optimally.</span>
+<span class="sd">- ``REPAProjection`` / ``REPALoss``: REPA (Yu et al., arXiv:2410.06940).</span>
+<span class="sd">- ``MultiEncoderREPA``: REPA against several frozen encoders at once.</span>
+<span class="sd">- ``AttentionAlignmentLoss`` / ``HASTEScheduler``: attention distillation and</span>
+<span class="sd">  stage-wise termination of alignment from HASTE (arXiv:2505.16792).</span>
 <span class="sd">"""</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Literal</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
@@ -503,29 +495,23 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="REPAProjection">
 <a class="viewcode-back" href="../../../api/training.html#medlatents.training.REPAProjection">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">REPAProjection</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""MLP projection head for REPA feature alignment.</span>
+<span class="w">    </span><span class="sd">"""MLP projector mapping DiT hidden states into the encoder feature space.</span>
 
-<span class="sd">    Projects DiT hidden states to the same dimension as the target encoder</span>
-<span class="sd">    for similarity computation. Applied after early-to-mid transformer blocks.</span>
+<span class="sd">    As in REPA, only the DiT side is projected; encoder features are compared as</span>
+<span class="sd">    they are. A learnable map on the encoder side would let both branches</span>
+<span class="sd">    collapse to a shared constant and drive the cosine loss to its minimum</span>
+<span class="sd">    without aligning anything.</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        hidden_dim: DiT hidden dimension (input)</span>
-<span class="sd">        target_dim: Target encoder dimension (e.g., 768 for DINOv2-B)</span>
-<span class="sd">        proj_dim: Projection space dimension (for similarity computation)</span>
-<span class="sd">        num_layers: Number of MLP layers</span>
-<span class="sd">        activation: Activation function</span>
-<span class="sd">        dropout: Dropout probability</span>
-
-<span class="sd">    Usage:</span>
-<span class="sd">        proj = REPAProjection(hidden_dim=1024, target_dim=768, proj_dim=256)</span>
-
-<span class="sd">        # In forward pass, after block k:</span>
-<span class="sd">        hidden = dit_block_k(x)</span>
-<span class="sd">        proj_hidden = proj(hidden)  # [batch, seq, proj_dim]</span>
+<span class="sd">        hidden_dim: DiT hidden size (input).</span>
+<span class="sd">        target_dim: Encoder feature size (output), e.g. 768 for DINOv2-B.</span>
+<span class="sd">        proj_dim: Width of the MLP's hidden layers (unused when ``num_layers == 1``).</span>
+<span class="sd">        num_layers: Number of linear layers.</span>
+<span class="sd">        activation: ``"gelu"`` or ``"silu"``.</span>
+<span class="sd">        dropout: Dropout after each hidden activation.</span>
 <span class="sd">    """</span>
 
     <span class="n">projection</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Sequential</span>
-    <span class="n">target_proj</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span>
 
 <div class="viewcode-block" id="REPAProjection.__init__">
 <a class="viewcode-back" href="../../../api/training.html#medlatents.training.REPAProjection.__init__">[docs]</a>
@@ -539,118 +525,91 @@ window.runMermaid = runMermaid;</script>
         <span class="n">dropout</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.0</span><span class="p">,</span>
     <span class="p">):</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">num_layers</span> <span class="o">&lt;</span> <span class="mi">1</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"num_layers must be &gt;= 1, got </span><span class="si">{</span><span class="n">num_layers</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="n">activations</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"gelu"</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">GELU</span><span class="p">,</span> <span class="s2">"silu"</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">SiLU</span><span class="p">}</span>
+        <span class="k">if</span> <span class="n">activation</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">activations</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"activation must be one of </span><span class="si">{</span><span class="nb">sorted</span><span class="p">(</span><span class="n">activations</span><span class="p">)</span><span class="si">}</span><span class="s2">, got </span><span class="si">{</span><span class="n">activation</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">hidden_dim</span> <span class="o">=</span> <span class="n">hidden_dim</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">target_dim</span> <span class="o">=</span> <span class="n">target_dim</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">proj_dim</span> <span class="o">=</span> <span class="n">proj_dim</span>
 
-        <span class="c1"># Build MLP</span>
-        <span class="n">act_fn</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">GELU</span><span class="p">()</span> <span class="k">if</span> <span class="n">activation</span> <span class="o">==</span> <span class="s2">"gelu"</span> <span class="k">else</span> <span class="n">nn</span><span class="o">.</span><span class="n">SiLU</span><span class="p">()</span>
-
         <span class="n">layers</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
         <span class="n">in_dim</span> <span class="o">=</span> <span class="n">hidden_dim</span>
-        <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_layers</span> <span class="o">-</span> <span class="mi">1</span><span class="p">):</span>
-            <span class="n">layers</span><span class="o">.</span><span class="n">extend</span><span class="p">(</span>
-                <span class="p">[</span>
-                    <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">in_dim</span><span class="p">,</span> <span class="n">proj_dim</span><span class="p">),</span>
-                    <span class="n">act_fn</span><span class="p">,</span>
-                <span class="p">]</span>
-            <span class="p">)</span>
+        <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_layers</span> <span class="o">-</span> <span class="mi">1</span><span class="p">):</span>
+            <span class="n">layers</span><span class="o">.</span><span class="n">extend</span><span class="p">([</span><span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">in_dim</span><span class="p">,</span> <span class="n">proj_dim</span><span class="p">),</span> <span class="n">activations</span><span class="p">[</span><span class="n">activation</span><span class="p">]()])</span>
             <span class="k">if</span> <span class="n">dropout</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
                 <span class="n">layers</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Dropout</span><span class="p">(</span><span class="n">dropout</span><span class="p">))</span>
             <span class="n">in_dim</span> <span class="o">=</span> <span class="n">proj_dim</span>
-        <span class="n">layers</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">in_dim</span><span class="p">,</span> <span class="n">proj_dim</span><span class="p">))</span>
-
+        <span class="n">layers</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">in_dim</span><span class="p">,</span> <span class="n">target_dim</span><span class="p">))</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">projection</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">Sequential</span><span class="p">(</span><span class="o">*</span><span class="n">layers</span><span class="p">)</span>
 
-        <span class="c1"># Target projection (if target_dim != proj_dim)</span>
-        <span class="k">if</span> <span class="n">target_dim</span> <span class="o">!=</span> <span class="n">proj_dim</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">target_proj</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">target_dim</span><span class="p">,</span> <span class="n">proj_dim</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">target_proj</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">Identity</span><span class="p">()</span>
-
-        <span class="bp">self</span><span class="o">.</span><span class="n">_init_weights</span><span class="p">()</span></div>
-
-
-    <span class="k">def</span><span class="w"> </span><span class="nf">_init_weights</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Initialize projection weights."""</span>
         <span class="k">for</span> <span class="n">module</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">modules</span><span class="p">():</span>
             <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">):</span>
                 <span class="n">nn</span><span class="o">.</span><span class="n">init</span><span class="o">.</span><span class="n">xavier_uniform_</span><span class="p">(</span><span class="n">module</span><span class="o">.</span><span class="n">weight</span><span class="p">)</span>
-                <span class="k">if</span> <span class="n">module</span><span class="o">.</span><span class="n">bias</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                    <span class="n">nn</span><span class="o">.</span><span class="n">init</span><span class="o">.</span><span class="n">zeros_</span><span class="p">(</span><span class="n">module</span><span class="o">.</span><span class="n">bias</span><span class="p">)</span>
+                <span class="n">nn</span><span class="o">.</span><span class="n">init</span><span class="o">.</span><span class="n">zeros_</span><span class="p">(</span><span class="n">module</span><span class="o">.</span><span class="n">bias</span><span class="p">)</span></div>
+
 
 <div class="viewcode-block" id="REPAProjection.forward">
 <a class="viewcode-back" href="../../../api/training.html#medlatents.training.REPAProjection.forward">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">hidden_states</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Project hidden states to alignment space.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            hidden_states: DiT hidden states [batch, seq, hidden_dim]</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Projected features [batch, seq, proj_dim]</span>
-<span class="sd">        """</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">hidden_states</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Project ``[..., hidden_dim]`` hidden states to ``[..., target_dim]``."""</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">projection</span><span class="p">(</span><span class="n">hidden_states</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="REPAProjection.project_target">
 <a class="viewcode-back" href="../../../api/training.html#medlatents.training.REPAProjection.project_target">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">project_target</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">target_features</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Project target encoder features to alignment space.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            target_features: Encoder features [batch, seq, target_dim]</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Projected features [batch, seq, proj_dim]</span>
-<span class="sd">        """</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">target_proj</span><span class="p">(</span><span class="n">target_features</span><span class="p">)</span></div>
+    <span class="k">def</span><span class="w"> </span><span class="nf">project_target</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">target_features</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Return encoder features unchanged (targets are not projected; see class docs)."""</span>
+        <span class="k">return</span> <span class="n">target_features</span></div>
 </div>
 
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_alignment_loss</span><span class="p">(</span>
+    <span class="n">proj_hidden</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
+    <span class="n">target</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
+    <span class="n">normalize</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="n">loss_type</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"cosine"</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Per-token alignment loss between projected hidden states and encoder features."""</span>
+    <span class="k">if</span> <span class="n">normalize</span><span class="p">:</span>
+        <span class="n">proj_hidden</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">normalize</span><span class="p">(</span><span class="n">proj_hidden</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">target</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">normalize</span><span class="p">(</span><span class="n">target</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">loss_type</span> <span class="o">==</span> <span class="s2">"cosine"</span><span class="p">:</span>
+        <span class="k">return</span> <span class="o">-</span><span class="p">(</span><span class="n">proj_hidden</span> <span class="o">*</span> <span class="n">target</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
+    <span class="k">if</span> <span class="n">loss_type</span> <span class="o">==</span> <span class="s2">"mse"</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">F</span><span class="o">.</span><span class="n">mse_loss</span><span class="p">(</span><span class="n">proj_hidden</span><span class="p">,</span> <span class="n">target</span><span class="p">)</span>
+    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"loss_type must be 'cosine' or 'mse', got </span><span class="si">{</span><span class="n">loss_type</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
 
 <div class="viewcode-block" id="REPALoss">
 <a class="viewcode-back" href="../../../api/training.html#medlatents.training.REPALoss">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">REPALoss</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""REPA: Representation Alignment Loss for accelerated diffusion training.</span>
+<span class="w">    </span><span class="sd">"""REPA alignment loss: negative cosine similarity between projected DiT</span>
+<span class="sd">    hidden states and frozen encoder features (Yu et al., ICLR 2025,</span>
+<span class="sd">    arXiv:2410.06940).</span>
 
-<span class="sd">    Aligns DiT hidden states with frozen pretrained encoder features using</span>
-<span class="sd">    cosine similarity. Applied only at high-noise timesteps where semantic</span>
-<span class="sd">    alignment provides the most benefit.</span>
+<span class="sd">    Encoder features are detached, so the encoder never receives gradients.</span>
 
-<span class="sd">    The key insight from REPA is that early in denoising (high t), the model</span>
-<span class="sd">    benefits from semantic guidance from a pretrained encoder. As denoising</span>
-<span class="sd">    progresses (low t), the model needs to focus on fine details.</span>
-
-<span class="sd">    Reference:</span>
-<span class="sd">        Yu et al., "Representation Alignment for Generation" (ICLR'25 Oral)</span>
-<span class="sd">        https://arxiv.org/abs/2410.06940</span>
+<span class="sd">    ``timestep_threshold`` restricts the loss to samples with</span>
+<span class="sd">    ``timesteps &gt; timestep_threshold``. This is a medlatents extension (REPA itself</span>
+<span class="sd">    aligns at every timestep; use ``0.0`` to reproduce it), and it assumes that</span>
+<span class="sd">    larger ``timesteps`` mean *more* noise. Medlatents' rectified flow uses the</span>
+<span class="sd">    opposite convention (t=0 is noise), so pass ``1 - t`` there.</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        hidden_dim: DiT hidden dimension</span>
-<span class="sd">        target_dim: Target encoder dimension</span>
-<span class="sd">        proj_dim: Projection dimension for alignment</span>
-<span class="sd">        timestep_threshold: Only apply at t &gt; threshold (default 0.5)</span>
-<span class="sd">        weight: Loss weight relative to denoising loss</span>
-<span class="sd">        normalize: Whether to L2-normalize before similarity</span>
-<span class="sd">        loss_type: 'cosine' or 'mse'</span>
-
-<span class="sd">    Usage:</span>
-<span class="sd">        repa = REPALoss(hidden_dim=1024, target_dim=768)</span>
-
-<span class="sd">        # In training loop:</span>
-<span class="sd">        hidden_states = extract_hidden_from_dit(model, x_t, t)</span>
-<span class="sd">        target_features = frozen_encoder(clean_images)</span>
-
-<span class="sd">        repa_loss = repa(hidden_states, target_features, t)</span>
-<span class="sd">        total_loss = denoising_loss + repa_loss</span>
+<span class="sd">        hidden_dim: DiT hidden size.</span>
+<span class="sd">        target_dim: Encoder feature size.</span>
+<span class="sd">        proj_dim: Hidden width of the projector MLP.</span>
+<span class="sd">        timestep_threshold: Only samples with ``t &gt; threshold`` contribute.</span>
+<span class="sd">        weight: Multiplier applied to the returned loss.</span>
+<span class="sd">        normalize: L2-normalise both sides before comparing.</span>
+<span class="sd">        loss_type: ``"cosine"`` (REPA) or ``"mse"``.</span>
+<span class="sd">        num_proj_layers: Number of linear layers in the projector.</span>
+<span class="sd">        projection: Use this projector instead of building one (e.g. to share it</span>
+<span class="sd">            with an optimizer group created elsewhere).</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="REPALoss.__init__">
@@ -665,6 +624,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">normalize</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
         <span class="n">loss_type</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"cosine"</span><span class="p">,</span> <span class="s2">"mse"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"cosine"</span><span class="p">,</span>
         <span class="n">num_proj_layers</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">2</span><span class="p">,</span>
+        <span class="n">projection</span><span class="p">:</span> <span class="n">REPAProjection</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">):</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
 
@@ -672,14 +632,14 @@ window.runMermaid = runMermaid;</script>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"timestep_threshold must be in [0, 1], got </span><span class="si">{</span><span class="n">timestep_threshold</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">weight</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"weight must be non-negative, got </span><span class="si">{</span><span class="n">weight</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">loss_type</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"cosine"</span><span class="p">,</span> <span class="s2">"mse"</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"loss_type must be 'cosine' or 'mse', got </span><span class="si">{</span><span class="n">loss_type</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">timestep_threshold</span> <span class="o">=</span> <span class="n">timestep_threshold</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">weight</span> <span class="o">=</span> <span class="n">weight</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">normalize</span> <span class="o">=</span> <span class="n">normalize</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">loss_type</span> <span class="o">=</span> <span class="n">loss_type</span>
-
-        <span class="c1"># Projection head</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">projection</span> <span class="o">=</span> <span class="n">REPAProjection</span><span class="p">(</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">projection</span> <span class="o">=</span> <span class="n">projection</span> <span class="ow">or</span> <span class="n">REPAProjection</span><span class="p">(</span>
             <span class="n">hidden_dim</span><span class="o">=</span><span class="n">hidden_dim</span><span class="p">,</span>
             <span class="n">target_dim</span><span class="o">=</span><span class="n">target_dim</span><span class="p">,</span>
             <span class="n">proj_dim</span><span class="o">=</span><span class="n">proj_dim</span><span class="p">,</span>
@@ -695,44 +655,24 @@ window.runMermaid = runMermaid;</script>
         <span class="n">target_features</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
         <span class="n">timesteps</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Compute REPA alignment loss.</span>
+<span class="w">        </span><span class="sd">"""Compute the weighted alignment loss.</span>
 
 <span class="sd">        Args:</span>
-<span class="sd">            hidden_states: DiT hidden states [batch, seq, hidden_dim]</span>
-<span class="sd">            target_features: Encoder features [batch, seq, target_dim]</span>
-<span class="sd">            timesteps: Current timesteps [batch], in [0, 1]</span>
+<span class="sd">            hidden_states: DiT hidden states ``[batch, seq, hidden_dim]``.</span>
+<span class="sd">            target_features: Encoder features ``[batch, seq, target_dim]``.</span>
+<span class="sd">            timesteps: ``[batch]`` in ``[0, 1]``, larger = noisier.</span>
 
 <span class="sd">        Returns:</span>
-<span class="sd">            Weighted alignment loss (scalar)</span>
+<span class="sd">            Scalar loss (zero if no sample passes the timestep threshold).</span>
 <span class="sd">        """</span>
-        <span class="c1"># Only apply at high-noise timesteps</span>
         <span class="n">mask</span> <span class="o">=</span> <span class="n">timesteps</span> <span class="o">&gt;</span> <span class="bp">self</span><span class="o">.</span><span class="n">timestep_threshold</span>
-
         <span class="k">if</span> <span class="ow">not</span> <span class="n">mask</span><span class="o">.</span><span class="n">any</span><span class="p">():</span>
-            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">hidden_states</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">hidden_states</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
+            <span class="k">return</span> <span class="n">hidden_states</span><span class="o">.</span><span class="n">new_zeros</span><span class="p">(())</span>
 
-        <span class="c1"># Select samples above threshold</span>
-        <span class="n">hidden_masked</span> <span class="o">=</span> <span class="n">hidden_states</span><span class="p">[</span><span class="n">mask</span><span class="p">]</span>
-        <span class="n">target_masked</span> <span class="o">=</span> <span class="n">target_features</span><span class="p">[</span><span class="n">mask</span><span class="p">]</span>
-
-        <span class="c1"># Project to alignment space</span>
-        <span class="n">proj_hidden</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">projection</span><span class="p">(</span><span class="n">hidden_masked</span><span class="p">)</span>
-        <span class="n">proj_target</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">projection</span><span class="o">.</span><span class="n">project_target</span><span class="p">(</span><span class="n">target_masked</span><span class="p">)</span>
-
-        <span class="c1"># Normalize if requested</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">normalize</span><span class="p">:</span>
-            <span class="n">proj_hidden</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">normalize</span><span class="p">(</span><span class="n">proj_hidden</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">p</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
-            <span class="n">proj_target</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">normalize</span><span class="p">(</span><span class="n">proj_target</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">p</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
-
-        <span class="c1"># Compute loss</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">loss_type</span> <span class="o">==</span> <span class="s2">"cosine"</span><span class="p">:</span>
-            <span class="c1"># Negative cosine similarity (minimize to maximize similarity)</span>
-            <span class="c1"># Per-token similarity, averaged</span>
-            <span class="n">similarity</span> <span class="o">=</span> <span class="p">(</span><span class="n">proj_hidden</span> <span class="o">*</span> <span class="n">proj_target</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>  <span class="c1"># [masked_batch, seq]</span>
-            <span class="n">loss</span> <span class="o">=</span> <span class="o">-</span><span class="n">similarity</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
-        <span class="k">else</span><span class="p">:</span>  <span class="c1"># mse</span>
-            <span class="n">loss</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">mse_loss</span><span class="p">(</span><span class="n">proj_hidden</span><span class="p">,</span> <span class="n">proj_target</span><span class="p">)</span>
-
+        <span class="n">proj_hidden</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">projection</span><span class="p">(</span><span class="n">hidden_states</span><span class="p">[</span><span class="n">mask</span><span class="p">])</span>
+        <span class="n">loss</span> <span class="o">=</span> <span class="n">_alignment_loss</span><span class="p">(</span>
+            <span class="n">proj_hidden</span><span class="p">,</span> <span class="n">target_features</span><span class="p">[</span><span class="n">mask</span><span class="p">]</span><span class="o">.</span><span class="n">detach</span><span class="p">(),</span> <span class="bp">self</span><span class="o">.</span><span class="n">normalize</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">loss_type</span>
+        <span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">weight</span> <span class="o">*</span> <span class="n">loss</span></div>
 </div>
 
@@ -791,7 +731,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">mask</span> <span class="o">=</span> <span class="n">timesteps</span> <span class="o">&gt;</span> <span class="bp">self</span><span class="o">.</span><span class="n">timestep_threshold</span>
 
         <span class="k">if</span> <span class="ow">not</span> <span class="n">mask</span><span class="o">.</span><span class="n">any</span><span class="p">():</span>
-            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">student_attn</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">student_attn</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
+            <span class="k">return</span> <span class="n">student_attn</span><span class="o">.</span><span class="n">new_zeros</span><span class="p">(())</span>
 
         <span class="n">student_masked</span> <span class="o">=</span> <span class="n">student_attn</span><span class="p">[</span><span class="n">mask</span><span class="p">]</span>
         <span class="n">teacher_masked</span> <span class="o">=</span> <span class="n">teacher_attn</span><span class="p">[</span><span class="n">mask</span><span class="p">]</span>
@@ -873,6 +813,10 @@ window.runMermaid = runMermaid;</script>
     <span class="p">):</span>
         <span class="k">if</span> <span class="n">termination_step</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"termination_step must be positive, got </span><span class="si">{</span><span class="n">termination_step</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">termination_mode</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"hard"</span><span class="p">,</span> <span class="s2">"linear"</span><span class="p">,</span> <span class="s2">"cosine"</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"termination_mode must be 'hard', 'linear' or 'cosine', got </span><span class="si">{</span><span class="n">termination_mode</span><span class="si">}</span><span class="s2">"</span>
+            <span class="p">)</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">termination_step</span> <span class="o">=</span> <span class="n">termination_step</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">termination_mode</span> <span class="o">=</span> <span class="n">termination_mode</span>
@@ -916,11 +860,7 @@ window.runMermaid = runMermaid;</script>
             <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">initial_repa_weight</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">progress</span><span class="p">)</span>
 
         <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">termination_mode</span> <span class="o">==</span> <span class="s2">"cosine"</span><span class="p">:</span>
-            <span class="k">return</span> <span class="p">(</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">initial_repa_weight</span>
-                <span class="o">*</span> <span class="mf">0.5</span>
-                <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="n">torch</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="n">progress</span> <span class="o">*</span> <span class="mf">3.14159</span><span class="p">))</span><span class="o">.</span><span class="n">item</span><span class="p">())</span>
-            <span class="p">)</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">initial_repa_weight</span> <span class="o">*</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="n">math</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">math</span><span class="o">.</span><span class="n">pi</span> <span class="o">*</span> <span class="n">progress</span><span class="p">))</span>
 
         <span class="k">return</span> <span class="mf">0.0</span>
 
@@ -1036,28 +976,13 @@ window.runMermaid = runMermaid;</script>
         <span class="n">mask</span> <span class="o">=</span> <span class="n">timesteps</span> <span class="o">&gt;</span> <span class="bp">self</span><span class="o">.</span><span class="n">timestep_threshold</span>
 
         <span class="k">if</span> <span class="ow">not</span> <span class="n">mask</span><span class="o">.</span><span class="n">any</span><span class="p">():</span>
-            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">hidden_states</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">hidden_states</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
+            <span class="k">return</span> <span class="n">hidden_states</span><span class="o">.</span><span class="n">new_zeros</span><span class="p">(())</span>
 
         <span class="n">hidden_masked</span> <span class="o">=</span> <span class="n">hidden_states</span><span class="p">[</span><span class="n">mask</span><span class="p">]</span>
-
-        <span class="n">total_loss</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">hidden_states</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">hidden_states</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
-
-        <span class="k">for</span> <span class="n">projection</span><span class="p">,</span> <span class="n">target_features</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">projections</span><span class="p">,</span> <span class="n">target_features_list</span><span class="p">):</span>
-            <span class="n">target_masked</span> <span class="o">=</span> <span class="n">target_features</span><span class="p">[</span><span class="n">mask</span><span class="p">]</span>
-
-            <span class="c1"># Project both to alignment space</span>
-            <span class="n">proj_hidden</span> <span class="o">=</span> <span class="n">projection</span><span class="p">(</span><span class="n">hidden_masked</span><span class="p">)</span>
-            <span class="n">proj_target</span> <span class="o">=</span> <span class="n">projection</span><span class="o">.</span><span class="n">project_target</span><span class="p">(</span><span class="n">target_masked</span><span class="p">)</span>  <span class="c1"># type: ignore[operator]</span>
-
-            <span class="c1"># Normalize</span>
-            <span class="n">proj_hidden</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">normalize</span><span class="p">(</span><span class="n">proj_hidden</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">p</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
-            <span class="n">proj_target</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">normalize</span><span class="p">(</span><span class="n">proj_target</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">p</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
-
-            <span class="c1"># Cosine similarity loss</span>
-            <span class="n">similarity</span> <span class="o">=</span> <span class="p">(</span><span class="n">proj_hidden</span> <span class="o">*</span> <span class="n">proj_target</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-            <span class="n">loss</span> <span class="o">=</span> <span class="o">-</span><span class="n">similarity</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
-
-            <span class="n">total_loss</span> <span class="o">=</span> <span class="n">total_loss</span> <span class="o">+</span> <span class="n">loss</span>
+        <span class="n">total_loss</span> <span class="o">=</span> <span class="nb">sum</span><span class="p">(</span>
+            <span class="n">_alignment_loss</span><span class="p">(</span><span class="n">projection</span><span class="p">(</span><span class="n">hidden_masked</span><span class="p">),</span> <span class="n">target_features</span><span class="p">[</span><span class="n">mask</span><span class="p">]</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span>
+            <span class="k">for</span> <span class="n">projection</span><span class="p">,</span> <span class="n">target_features</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">projections</span><span class="p">,</span> <span class="n">target_features_list</span><span class="p">)</span>
+        <span class="p">)</span>
 
         <span class="c1"># Average over encoders</span>
         <span class="n">total_loss</span> <span class="o">=</span> <span class="n">total_loss</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_encoders</span>

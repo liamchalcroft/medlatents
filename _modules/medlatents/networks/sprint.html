@@ -474,25 +474,14 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.networks.sprint</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""SPRINT: Sparse-Dense Residual Fusion for Efficient Diffusion Transformers.</span>
+<span></span><span class="sd">"""SPRINT-style token dropping for DiTs.</span>
 
-<span class="sd">Implements token dropping with sparse-dense residual fusion for efficient DiT training.</span>
-<span class="sd">Early layers process all tokens, deep layers process sparse subset, outputs are fused.</span>
+<span class="sd">The first ``dense_layers`` blocks see every token; the remaining blocks see only a kept</span>
+<span class="sd">subset (each kept token keeps its own RoPE position); the sparse output is then fused back</span>
+<span class="sd">into the dense activations before the final layer.</span>
 
-<span class="sd">Key features:</span>
-<span class="sd">- Up to 75% token dropping during training (9.8x training savings)</span>
-<span class="sd">- Sparse-dense residual fusion preserves quality</span>
-<span class="sd">- Path-Drop Guidance (PDG) for efficient inference (nearly halves FLOPs)</span>
-<span class="sd">- Two-stage training: masked pre-training + full-token fine-tuning</span>
-
-<span class="sd">Reference:</span>
-<span class="sd">    Park et al., "Sprint: Sparse-Dense Residual Fusion for Efficient Diffusion Transformers"</span>
-<span class="sd">    arXiv:2510.21986</span>
-
-<span class="sd">Architecture:</span>
-<span class="sd">    Early blocks (dense): Process all tokens for local detail</span>
-<span class="sd">    Deep blocks (sparse): Process subset of tokens for efficiency</span>
-<span class="sd">    Fusion: Residual connection between dense and sparse paths</span>
+<span class="sd">Reference: "Sprint: Sparse-Dense Residual Fusion for Efficient Diffusion Transformers"</span>
+<span class="sd">(arXiv:2510.21986).</span>
 <span class="sd">"""</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
@@ -527,14 +516,15 @@ window.runMermaid = runMermaid;</script>
 <span class="w">    </span><span class="sd">"""Configuration for SPRINT token dropping.</span>
 
 <span class="sd">    Attributes:</span>
-<span class="sd">        drop_ratio: Fraction of tokens to drop (0.0-0.75 typical)</span>
-<span class="sd">        dense_layers: Number of initial layers that process all tokens</span>
-<span class="sd">        sparse_layers: Number of deep layers that process sparse tokens</span>
-<span class="sd">        fusion_method: How to fuse sparse and dense outputs</span>
-<span class="sd">        drop_schedule: How drop ratio changes during training</span>
-<span class="sd">        importance_type: How to select which tokens to keep</span>
-<span class="sd">        path_drop_guidance: Whether to use Path-Drop Guidance at inference</span>
-<span class="sd">        pdg_scale: Scale factor for Path-Drop Guidance</span>
+<span class="sd">        drop_ratio: Fraction of tokens dropped in the sparse blocks.</span>
+<span class="sd">        dense_layers: Number of initial blocks that see all tokens.</span>
+<span class="sd">        sparse_layers: Number of sparse blocks; only used when the wrapped model has no</span>
+<span class="sd">            ``blocks`` attribute (otherwise every block after ``dense_layers`` is sparse).</span>
+<span class="sd">        fusion_method: See :class:`TokenRestorer`.</span>
+<span class="sd">        drop_schedule: Not read by :class:`SPRINTDiT`; see :class:`SPRINTScheduler`.</span>
+<span class="sd">        importance_type: See :class:`TokenSelector`.</span>
+<span class="sd">        path_drop_guidance: Not read by :class:`SPRINTDiT`.</span>
+<span class="sd">        pdg_scale: Default scale for :meth:`SPRINTDiT.forward_with_pdg`.</span>
 <span class="sd">    """</span>
 
     <span class="n">drop_ratio</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.5</span>
@@ -545,7 +535,7 @@ window.runMermaid = runMermaid;</script>
     <span class="n">drop_schedule</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"constant"</span><span class="p">,</span> <span class="s2">"linear"</span><span class="p">,</span> <span class="s2">"cosine"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"constant"</span>
 
     <span class="c1"># Token selection</span>
-    <span class="n">importance_type</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"random"</span><span class="p">,</span> <span class="s2">"attention"</span><span class="p">,</span> <span class="s2">"gradient"</span><span class="p">,</span> <span class="s2">"learned"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"random"</span>
+    <span class="n">importance_type</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"random"</span><span class="p">,</span> <span class="s2">"attention"</span><span class="p">,</span> <span class="s2">"learned"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"random"</span>
 
     <span class="c1"># Path-Drop Guidance (inference)</span>
     <span class="n">path_drop_guidance</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
@@ -556,13 +546,13 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="TokenSelector">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.TokenSelector">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">TokenSelector</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Selects which tokens to keep based on importance.</span>
+<span class="w">    </span><span class="sd">"""Selects which tokens the sparse blocks see.</span>
 
-<span class="sd">    Supports multiple selection strategies:</span>
-<span class="sd">    - random: Uniform random selection</span>
-<span class="sd">    - attention: Keep tokens with highest attention scores</span>
-<span class="sd">    - gradient: Keep tokens with highest gradient magnitudes</span>
-<span class="sd">    - learned: Use a learned scoring network</span>
+<span class="sd">    - ``random``: independent uniform subset per sample.</span>
+<span class="sd">    - ``attention``: top-k of ``attention_scores`` summed over heads and queries; falls back</span>
+<span class="sd">      to ``random`` when no scores are given (``SPRINTDiT`` never passes them).</span>
+<span class="sd">    - ``learned``: top-k of an MLP score. The hard top-k passes no gradient to the scorer,</span>
+<span class="sd">      so it is only trained if its scores are used elsewhere.</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="TokenSelector.__init__">
@@ -611,23 +601,15 @@ window.runMermaid = runMermaid;</script>
         <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span><span class="p">,</span> <span class="n">hidden</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">shape</span>
         <span class="n">num_keep</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="nb">int</span><span class="p">(</span><span class="n">seq_len</span> <span class="o">*</span> <span class="n">keep_ratio</span><span class="p">))</span>
 
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">importance_type</span> <span class="o">==</span> <span class="s2">"random"</span><span class="p">:</span>
-            <span class="c1"># Random selection</span>
-            <span class="n">indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span>
-                <span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">randperm</span><span class="p">(</span><span class="n">seq_len</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">device</span><span class="p">)[:</span><span class="n">num_keep</span><span class="p">]</span> <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">batch_size</span><span class="p">)]</span>
-            <span class="p">)</span>
+        <span class="n">use_random</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">importance_type</span> <span class="o">==</span> <span class="s2">"random"</span> <span class="ow">or</span> <span class="p">(</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">importance_type</span> <span class="o">==</span> <span class="s2">"attention"</span> <span class="ow">and</span> <span class="n">attention_scores</span> <span class="ow">is</span> <span class="kc">None</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="n">use_random</span><span class="p">:</span>
+            <span class="n">indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">device</span><span class="p">)</span><span class="o">.</span><span class="n">argsort</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)[:,</span> <span class="p">:</span><span class="n">num_keep</span><span class="p">]</span>
 
         <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">importance_type</span> <span class="o">==</span> <span class="s2">"attention"</span><span class="p">:</span>
-            <span class="c1"># Select based on attention scores</span>
-            <span class="k">if</span> <span class="n">attention_scores</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-                <span class="c1"># Fall back to random if no attention scores</span>
-                <span class="n">indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span>
-                    <span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">randperm</span><span class="p">(</span><span class="n">seq_len</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">device</span><span class="p">)[:</span><span class="n">num_keep</span><span class="p">]</span> <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">batch_size</span><span class="p">)]</span>
-                <span class="p">)</span>
-            <span class="k">else</span><span class="p">:</span>
-                <span class="c1"># Sum attention across heads and select top-k</span>
-                <span class="n">importance</span> <span class="o">=</span> <span class="n">attention_scores</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>  <span class="c1"># [batch, seq_len]</span>
-                <span class="n">_</span><span class="p">,</span> <span class="n">indices</span> <span class="o">=</span> <span class="n">importance</span><span class="o">.</span><span class="n">topk</span><span class="p">(</span><span class="n">num_keep</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+            <span class="n">importance</span> <span class="o">=</span> <span class="n">attention_scores</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>  <span class="c1"># [batch, seq_len]</span>
+            <span class="n">_</span><span class="p">,</span> <span class="n">indices</span> <span class="o">=</span> <span class="n">importance</span><span class="o">.</span><span class="n">topk</span><span class="p">(</span><span class="n">num_keep</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
 
         <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">importance_type</span> <span class="o">==</span> <span class="s2">"learned"</span><span class="p">:</span>
             <span class="c1"># Use learned scorer</span>
@@ -656,10 +638,13 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="TokenRestorer">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.TokenRestorer">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">TokenRestorer</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Restores full sequence from sparse tokens.</span>
+<span class="w">    </span><span class="sd">"""Writes the sparse-path output back into the dense activations.</span>
 
-<span class="sd">    Uses various fusion strategies to combine sparse token outputs</span>
-<span class="sd">    with the original dense representation.</span>
+<span class="sd">    - ``residual``: kept positions take the sparse output (which already carries the dense</span>
+<span class="sd">      activations through the blocks' residual connections); dropped positions keep the</span>
+<span class="sd">      dense activations.</span>
+<span class="sd">    - ``gate``: kept positions take ``g * sparse + (1 - g) * dense`` with a learned gate.</span>
+<span class="sd">    - ``concat``: kept positions take ``Linear([sparse, dense])``.</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="TokenRestorer.__init__">
@@ -707,7 +692,6 @@ window.runMermaid = runMermaid;</script>
         <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span><span class="p">,</span> <span class="n">hidden</span> <span class="o">=</span> <span class="n">dense_residual</span><span class="o">.</span><span class="n">shape</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">fusion_method</span> <span class="o">==</span> <span class="s2">"residual"</span><span class="p">:</span>
-            <span class="c1"># Simple residual: scatter sparse output back, add dense residual</span>
             <span class="n">output</span> <span class="o">=</span> <span class="n">dense_residual</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
             <span class="n">indices_expanded</span> <span class="o">=</span> <span class="n">indices</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">hidden</span><span class="p">)</span>
             <span class="n">output</span><span class="o">.</span><span class="n">scatter_</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">indices_expanded</span><span class="p">,</span> <span class="n">sparse_output</span><span class="p">)</span>
@@ -778,24 +762,16 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">            x: Input tokens [batch, seq_len, hidden] or [batch, num_keep, hidden]</span>
 <span class="sd">            c: Conditioning [batch, hidden]</span>
 <span class="sd">            freqs_cis: RoPE frequencies</span>
-<span class="sd">            indices: Token indices if sparse mode (for RoPE adjustment)</span>
+<span class="sd">            indices: ``[batch, num_keep]`` kept positions (sparse mode), used to pick each</span>
+<span class="sd">                token's RoPE rotation</span>
 <span class="sd">            **kwargs: Additional block arguments</span>
 
 <span class="sd">        Returns:</span>
 <span class="sd">            Output tokens</span>
 <span class="sd">        """</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_sparse</span> <span class="ow">and</span> <span class="n">indices</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="c1"># Adjust RoPE frequencies for sparse tokens</span>
-            <span class="c1"># Select frequencies corresponding to kept token positions</span>
-
-            <span class="c1"># freqs_cis: [seq_len, head_dim//2]</span>
-            <span class="c1"># indices: [batch, num_keep]</span>
-            <span class="c1"># We need to select the right frequencies for each position</span>
-            <span class="n">freqs_sparse</span> <span class="o">=</span> <span class="n">freqs_cis</span><span class="p">[</span><span class="n">indices</span><span class="p">[</span><span class="mi">0</span><span class="p">]]</span>  <span class="c1"># Assume same indices across batch</span>
-
-            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">block</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">c</span><span class="p">,</span> <span class="n">freqs_sparse</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">block</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">c</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
+            <span class="n">freqs_cis</span> <span class="o">=</span> <span class="n">freqs_cis</span><span class="p">[</span><span class="n">indices</span><span class="p">]</span>  <span class="c1"># [batch, num_keep, head_dim // 2]</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">block</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">c</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
 
 
 <div class="viewcode-block" id="SPRINTDiT">
@@ -913,45 +889,32 @@ window.runMermaid = runMermaid;</script>
         <span class="n">dit</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">dit</span>
 
         <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">dit</span><span class="p">,</span> <span class="s2">"x_embedder"</span><span class="p">):</span>
-            <span class="n">x_embedder</span> <span class="o">=</span> <span class="n">dit</span><span class="o">.</span><span class="n">x_embedder</span>
-            <span class="n">x</span> <span class="o">=</span> <span class="n">x_embedder</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-
-        <span class="n">t_emb</span> <span class="o">=</span> <span class="kc">None</span>
-        <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">dit</span><span class="p">,</span> <span class="s2">"t_embedder"</span><span class="p">):</span>
-            <span class="n">t_embedder</span> <span class="o">=</span> <span class="n">dit</span><span class="o">.</span><span class="n">t_embedder</span>
-            <span class="n">t_emb</span> <span class="o">=</span> <span class="n">t_embedder</span><span class="p">(</span><span class="n">t</span><span class="p">)</span>
-
-        <span class="n">c</span> <span class="o">=</span> <span class="n">t_emb</span>
-        <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">dit</span><span class="p">,</span> <span class="s2">"y_embedder"</span><span class="p">)</span> <span class="ow">and</span> <span class="n">y</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">y_embedder</span> <span class="o">=</span> <span class="n">dit</span><span class="o">.</span><span class="n">y_embedder</span>
-            <span class="n">y_emb</span> <span class="o">=</span> <span class="n">y_embedder</span><span class="p">(</span><span class="n">y</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">training</span><span class="p">)</span>
-            <span class="n">c</span> <span class="o">=</span> <span class="n">t_emb</span> <span class="o">+</span> <span class="n">y_emb</span> <span class="k">if</span> <span class="n">t_emb</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">y_emb</span>
+            <span class="n">x</span> <span class="o">=</span> <span class="n">dit</span><span class="o">.</span><span class="n">x_embedder</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
+        <span class="n">c</span> <span class="o">=</span> <span class="n">dit</span><span class="o">.</span><span class="n">t_embedder</span><span class="p">(</span><span class="n">t</span><span class="p">)</span> <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">dit</span><span class="p">,</span> <span class="s2">"t_embedder"</span><span class="p">)</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">dit</span><span class="p">,</span> <span class="s2">"y_embedder"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">y</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">y_emb</span> <span class="o">=</span> <span class="n">dit</span><span class="o">.</span><span class="n">y_embedder</span><span class="p">(</span><span class="n">y</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">training</span><span class="p">)</span>
+            <span class="n">c</span> <span class="o">=</span> <span class="n">y_emb</span> <span class="k">if</span> <span class="n">c</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">c</span> <span class="o">+</span> <span class="n">y_emb</span>
 
         <span class="n">freqs_cis</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">dit</span><span class="p">,</span> <span class="s2">"freqs_cis"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">freqs_cis</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">freqs_cis</span> <span class="o">=</span> <span class="n">freqs_cis</span><span class="p">[:</span> <span class="n">x</span><span class="o">.</span><span class="n">size</span><span class="p">(</span><span class="mi">1</span><span class="p">)]</span>
 
         <span class="n">blocks</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">dit</span><span class="p">,</span> <span class="s2">"blocks"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">blocks</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">for</span> <span class="n">idx</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">dense_block_indices</span><span class="p">:</span>
-                <span class="n">block</span> <span class="o">=</span> <span class="n">blocks</span><span class="p">[</span><span class="n">idx</span><span class="p">]</span>
-                <span class="n">x</span> <span class="o">=</span> <span class="n">block</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">c</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">)</span>
+                <span class="n">x</span> <span class="o">=</span> <span class="n">blocks</span><span class="p">[</span><span class="n">idx</span><span class="p">](</span><span class="n">x</span><span class="p">,</span> <span class="n">c</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">)</span>
 
-        <span class="n">dense_residual</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
-
-        <span class="n">keep_ratio</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="n">drop_ratio</span>
-        <span class="n">sparse_x</span><span class="p">,</span> <span class="n">indices</span><span class="p">,</span> <span class="n">mask</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">token_selector</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">keep_ratio</span><span class="p">)</span>
+        <span class="n">sparse_x</span><span class="p">,</span> <span class="n">indices</span><span class="p">,</span> <span class="n">mask</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">token_selector</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="n">drop_ratio</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="n">blocks</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">sparse_freqs</span> <span class="o">=</span> <span class="n">freqs_cis</span><span class="p">[</span><span class="n">indices</span><span class="p">]</span> <span class="k">if</span> <span class="n">freqs_cis</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
             <span class="k">for</span> <span class="n">idx</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">sparse_block_indices</span><span class="p">:</span>
-                <span class="n">block</span> <span class="o">=</span> <span class="n">blocks</span><span class="p">[</span><span class="n">idx</span><span class="p">]</span>
-                <span class="n">sparse_freqs</span> <span class="o">=</span> <span class="n">freqs_cis</span><span class="p">[</span><span class="n">indices</span><span class="p">[</span><span class="mi">0</span><span class="p">]]</span> <span class="k">if</span> <span class="n">freqs_cis</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
-                <span class="n">sparse_x</span> <span class="o">=</span> <span class="n">block</span><span class="p">(</span><span class="n">sparse_x</span><span class="p">,</span> <span class="n">c</span><span class="p">,</span> <span class="n">sparse_freqs</span><span class="p">)</span>
+                <span class="n">sparse_x</span> <span class="o">=</span> <span class="n">blocks</span><span class="p">[</span><span class="n">idx</span><span class="p">](</span><span class="n">sparse_x</span><span class="p">,</span> <span class="n">c</span><span class="p">,</span> <span class="n">sparse_freqs</span><span class="p">)</span>
 
-        <span class="n">x</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">token_restorer</span><span class="p">(</span><span class="n">sparse_x</span><span class="p">,</span> <span class="n">dense_residual</span><span class="p">,</span> <span class="n">indices</span><span class="p">,</span> <span class="n">mask</span><span class="p">)</span>
+        <span class="n">x</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">token_restorer</span><span class="p">(</span><span class="n">sparse_x</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">indices</span><span class="p">,</span> <span class="n">mask</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">dit</span><span class="p">,</span> <span class="s2">"final_layer"</span><span class="p">):</span>
-            <span class="n">final_layer</span> <span class="o">=</span> <span class="n">dit</span><span class="o">.</span><span class="n">final_layer</span>
-            <span class="n">x</span> <span class="o">=</span> <span class="n">final_layer</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-
+            <span class="n">x</span> <span class="o">=</span> <span class="n">dit</span><span class="o">.</span><span class="n">final_layer</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">x</span>
 
 <div class="viewcode-block" id="SPRINTDiT.forward_with_pdg">
@@ -964,31 +927,15 @@ window.runMermaid = runMermaid;</script>
         <span class="n">cfg_scale</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1.5</span><span class="p">,</span>
         <span class="n">pdg_scale</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Forward with Path-Drop Guidance (PDG) for efficient inference.</span>
+<span class="w">        </span><span class="sd">"""Return ``dense + pdg_scale * (dense - sparse)``.</span>
 
-<span class="sd">        PDG uses both sparse and dense paths, combining them similar to CFG</span>
-<span class="sd">        but across paths instead of conditional/unconditional.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            x: Input tensor</span>
-<span class="sd">            t: Timesteps</span>
-<span class="sd">            y: Optional class labels</span>
-<span class="sd">            cfg_scale: Standard CFG scale</span>
-<span class="sd">            pdg_scale: Path-Drop Guidance scale (default: config value)</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            PDG-guided output</span>
+<span class="sd">        ``dense`` is the full forward pass and ``sparse`` the token-dropped pass with</span>
+<span class="sd">        ``config.drop_ratio`` (random tokens), so this extrapolates from the sparse to the</span>
+<span class="sd">        dense prediction at the cost of two forward passes. ``cfg_scale`` is ignored.</span>
 <span class="sd">        """</span>
         <span class="n">pdg_scale</span> <span class="o">=</span> <span class="n">pdg_scale</span> <span class="k">if</span> <span class="n">pdg_scale</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">pdg_scale</span>
-
-        <span class="c1"># Dense path (full computation)</span>
         <span class="n">dense_out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_forward_full</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
-
-        <span class="c1"># Sparse path (efficient computation)</span>
-        <span class="n">sparse_out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_forward_with_dropping</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="n">drop_ratio</span><span class="o">=</span><span class="mf">0.5</span><span class="p">)</span>
-
-        <span class="c1"># PDG combination: similar to CFG but for paths</span>
-        <span class="c1"># output = dense + pdg_scale * (dense - sparse)</span>
+        <span class="n">sparse_out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_forward_with_dropping</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="n">drop_ratio</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">drop_ratio</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">dense_out</span> <span class="o">+</span> <span class="n">pdg_scale</span> <span class="o">*</span> <span class="p">(</span><span class="n">dense_out</span> <span class="o">-</span> <span class="n">sparse_out</span><span class="p">)</span></div>
 </div>
 

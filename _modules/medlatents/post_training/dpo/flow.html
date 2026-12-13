@@ -474,18 +474,9 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.post_training.dpo.flow</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""DPO for flow matching models (discrete and continuous).</span>
-
-<span class="sd">This module implements DPO for flow matching generative models. Flow matching</span>
-<span class="sd">provides a flexible framework where likelihood can be computed via:</span>
-
-<span class="sd">1. Probability flow ODE: Exact likelihood via trace computation</span>
-<span class="sd">2. Trajectory-based: Approximate likelihood from flow matching loss</span>
-<span class="sd">3. Endpoint matching: Use cross-entropy at t=1 as surrogate</span>
-
-<span class="sd">For discrete flows (MixtureDiscreteProbPath), we use trajectory-based</span>
-<span class="sd">likelihood similar to how diffusion DPO works.</span>
-<span class="sd">"""</span>
+<span></span><span class="sd">"""DPO for discrete flow matching models (mixture paths from a mask/source</span>
+<span class="sd">distribution at t=0 to data at t=1), scoring samples by a cross-entropy surrogate</span>
+<span class="sd">for log-likelihood."""</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
 
@@ -499,32 +490,28 @@ window.runMermaid = runMermaid;</script>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">...flow_matching.core</span><span class="w"> </span><span class="kn">import</span> <span class="n">MixtureDiscreteProbPath</span><span class="p">,</span> <span class="n">PolynomialConvexScheduler</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..configs</span><span class="w"> </span><span class="kn">import</span> <span class="n">PostTrainingConfig</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">..dpo.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseDPOTrainer</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseDPOTrainer</span>
 
 
 <div class="viewcode-block" id="DiscreteFlowDPOTrainer">
 <a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.DiscreteFlowDPOTrainer">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">DiscreteFlowDPOTrainer</span><span class="p">(</span><span class="n">BaseDPOTrainer</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""DPO trainer for discrete flow matching models.</span>
+<span class="w">    </span><span class="sd">"""DPO for discrete flow matching, with log p(x_1) replaced by a surrogate.</span>
 
-<span class="sd">    For discrete flow matching with mixture paths, we compute likelihood as:</span>
-<span class="sd">        log p(x_1) ≈ -E_t[L_flow(x_1, t)]</span>
+<span class="sd">    The surrogate is ``-E_t[CE(model(x_t, t), x_1)]``, the cross-entropy of the</span>
+<span class="sd">    model's x_1 prediction summed over all positions, with</span>
+<span class="sd">    ``x_t ~ path.sample(t, x_0, x_1)`` and ``x_0`` from ``source_distribution``</span>
+<span class="sd">    (default: all mask tokens). ``likelihood_strategy``:</span>
 
-<span class="sd">    where L_flow is the flow matching loss at timestep t. This provides</span>
-<span class="sd">    a tractable surrogate for the true likelihood.</span>
+<span class="sd">    - ``"trajectory"``: average over ``num_timestep_samples`` uniform t in</span>
+<span class="sd">      [time_eps, 1 - time_eps].</span>
+<span class="sd">    - ``"endpoint"``: a single t = time_eps, i.e. predicting x_1 from (almost)</span>
+<span class="sd">      pure source; cheap but only sees the factorised marginals.</span>
+<span class="sd">    - ``"importance"``: kept for backward compatibility; same as ``"trajectory"``</span>
+<span class="sd">      (no importance weighting is implemented).</span>
 
-<span class="sd">    We support different estimation strategies:</span>
-<span class="sd">    1. "trajectory": Sample timesteps and average flow loss</span>
-<span class="sd">    2. "endpoint": Use only t=1 prediction (fast but less accurate)</span>
-<span class="sd">    3. "importance": Importance-weighted sampling of timesteps</span>
-
-<span class="sd">    Example:</span>
-<span class="sd">        &gt;&gt;&gt; from medlatents.flow_matching import MixtureDiscreteProbPath</span>
-<span class="sd">        &gt;&gt;&gt; path = MixtureDiscreteProbPath(PolynomialConvexScheduler(n=1.0))</span>
-<span class="sd">        &gt;&gt;&gt; model = DiscreteDiT(vocab_size=1024, ...)</span>
-<span class="sd">        &gt;&gt;&gt; ref_model = copy.deepcopy(model)</span>
-<span class="sd">        &gt;&gt;&gt; trainer = DiscreteFlowDPOTrainer(model, ref_model, config, path=path)</span>
-<span class="sd">        &gt;&gt;&gt; trainer.train(preference_dataset)</span>
+<span class="sd">    The model is called as ``model(x=x_t, t=t)`` and must return logits over</span>
+<span class="sd">    ``vocab_size`` classes.</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="DiscreteFlowDPOTrainer.__init__">
@@ -542,226 +529,72 @@ window.runMermaid = runMermaid;</script>
         <span class="n">likelihood_strategy</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"trajectory"</span><span class="p">,</span> <span class="s2">"endpoint"</span><span class="p">,</span> <span class="s2">"importance"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"trajectory"</span><span class="p">,</span>
         <span class="n">time_eps</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-3</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Initialize discrete flow DPO trainer.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            model: Flow matching model to train</span>
-<span class="sd">            ref_model: Frozen reference model</span>
-<span class="sd">            config: Training configuration</span>
-<span class="sd">            path: Discrete probability path (e.g., MixtureDiscreteProbPath)</span>
-<span class="sd">            source_distribution: Source distribution for flow (mask/uniform)</span>
-<span class="sd">            accelerator: Optional pre-configured accelerator</span>
-<span class="sd">            vocab_size: Vocabulary size</span>
-<span class="sd">            num_timestep_samples: Number of timesteps for trajectory estimation</span>
-<span class="sd">            likelihood_strategy: How to estimate likelihood</span>
-<span class="sd">            time_eps: Small epsilon to avoid t=0 or t=1 exactly</span>
-<span class="sd">        """</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">ref_model</span><span class="p">,</span> <span class="n">config</span><span class="p">,</span> <span class="n">accelerator</span><span class="p">)</span>
-
         <span class="bp">self</span><span class="o">.</span><span class="n">path</span> <span class="o">=</span> <span class="n">path</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">source_distribution</span> <span class="o">=</span> <span class="n">source_distribution</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">num_timestep_samples</span> <span class="o">=</span> <span class="n">num_timestep_samples</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">likelihood_strategy</span> <span class="o">=</span> <span class="n">likelihood_strategy</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">time_eps</span> <span class="o">=</span> <span class="n">time_eps</span>
 
-        <span class="c1"># Get vocab size from model if not provided</span>
         <span class="k">if</span> <span class="n">vocab_size</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="s2">"vocab_size"</span><span class="p">):</span>
-                <span class="n">vocab_size</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">vocab_size</span>
-            <span class="k">else</span><span class="p">:</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="s2">"vocab_size"</span><span class="p">):</span>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"vocab_size must be provided"</span><span class="p">)</span>
+            <span class="n">vocab_size</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">vocab_size</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">=</span> <span class="n">vocab_size</span>
 
-        <span class="c1"># Get mask token for source distribution</span>
         <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="s2">"mask_token"</span><span class="p">):</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">mask_token</span>
-        <span class="k">elif</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="s2">"special_tokens"</span><span class="p">)</span> <span class="ow">and</span> <span class="n">model</span><span class="o">.</span><span class="n">special_tokens</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">elif</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="s2">"special_tokens"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">special_tokens</span><span class="o">.</span><span class="n">mask</span>
         <span class="k">else</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span> <span class="o">=</span> <span class="n">vocab_size</span>  <span class="c1"># Default convention</span></div>
+            <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span> <span class="o">=</span> <span class="n">vocab_size</span></div>
 
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_sample_source</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">target</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Sample from source distribution.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            target: Target tensor to match shape [batch, seq_len]</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Source tokens [batch, seq_len]</span>
-<span class="sd">        """</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">source_distribution</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">source_distribution</span><span class="o">.</span><span class="n">sample_like</span><span class="p">(</span><span class="n">target</span><span class="p">)</span>
-
-        <span class="c1"># Default: all mask tokens</span>
         <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">target</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span><span class="p">)</span>
 
 <div class="viewcode-block" id="DiscreteFlowDPOTrainer.compute_logprobs">
 <a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.DiscreteFlowDPOTrainer.compute_logprobs">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">compute_logprobs</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span>
-        <span class="n">samples</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Compute flow-based log-probability.</span>
-
-<span class="sd">        Uses the specified strategy to estimate log p(x_1).</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            model: Flow matching model</span>
-<span class="sd">            samples: Target token sequences (x_1) [batch, seq_len]</span>
-<span class="sd">            **kwargs: Additional model arguments</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Log-probabilities [batch]</span>
-<span class="sd">        """</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">likelihood_strategy</span> <span class="o">==</span> <span class="s2">"trajectory"</span><span class="p">:</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">compute_logprobs</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span> <span class="n">samples</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">likelihood_strategy</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"trajectory"</span><span class="p">,</span> <span class="s2">"importance"</span><span class="p">):</span>
             <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_trajectory_likelihood</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">samples</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
-        <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">likelihood_strategy</span> <span class="o">==</span> <span class="s2">"endpoint"</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">likelihood_strategy</span> <span class="o">==</span> <span class="s2">"endpoint"</span><span class="p">:</span>
             <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_endpoint_likelihood</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">samples</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
-        <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">likelihood_strategy</span> <span class="o">==</span> <span class="s2">"importance"</span><span class="p">:</span>
-            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_importance_likelihood</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">samples</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unknown likelihood strategy: </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">likelihood_strategy</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span></div>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unknown likelihood strategy: </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">likelihood_strategy</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span></div>
 
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_neg_cross_entropy</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""-CE(model(x_t, t), x_1) summed over the sequence, with x_t drawn from the path."""</span>
+        <span class="n">x_t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_sample_source</span><span class="p">(</span><span class="n">x_1</span><span class="p">),</span> <span class="n">x_1</span><span class="p">)</span><span class="o">.</span><span class="n">x_t</span>
+        <span class="n">logits</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
+        <span class="n">nll</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">cross_entropy</span><span class="p">(</span>
+            <span class="n">logits</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">),</span> <span class="n">x_1</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="n">reduction</span><span class="o">=</span><span class="s2">"none"</span>
+        <span class="p">)</span>
+        <span class="k">return</span> <span class="o">-</span><span class="n">nll</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="o">-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_compute_trajectory_likelihood</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span>
-        <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Compute likelihood by averaging flow loss over trajectory."""</span>
-        <span class="n">batch_size</span> <span class="o">=</span> <span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-        <span class="n">device</span> <span class="o">=</span> <span class="n">x_1</span><span class="o">.</span><span class="n">device</span>
-
-        <span class="c1"># Sample source</span>
-        <span class="n">x_0</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_sample_source</span><span class="p">(</span><span class="n">x_1</span><span class="p">)</span>
-
-        <span class="n">total_loss</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
-
+        <span class="n">total</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">x_1</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
         <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">num_timestep_samples</span><span class="p">):</span>
-            <span class="c1"># Sample random timestep</span>
-            <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="mi">2</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">time_eps</span><span class="p">)</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">time_eps</span>
+            <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">x_1</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+            <span class="n">t</span> <span class="o">=</span> <span class="n">t</span> <span class="o">*</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="mi">2</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">time_eps</span><span class="p">)</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">time_eps</span>
+            <span class="n">total</span> <span class="o">=</span> <span class="n">total</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">_neg_cross_entropy</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">total</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_timestep_samples</span>
 
-            <span class="c1"># Get interpolated state from path</span>
-            <span class="n">path_sample</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">)</span>
-            <span class="n">x_t</span> <span class="o">=</span> <span class="n">path_sample</span><span class="o">.</span><span class="n">x_t</span>
-
-            <span class="c1"># Get model prediction</span>
-            <span class="n">logits</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>  <span class="c1"># [batch, seq, vocab]</span>
-
-            <span class="c1"># Compute cross-entropy loss (predicting x_1)</span>
-            <span class="n">loss</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">F</span><span class="o">.</span><span class="n">cross_entropy</span><span class="p">(</span>
-                    <span class="n">logits</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">),</span>
-                    <span class="n">x_1</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span>
-                    <span class="n">reduction</span><span class="o">=</span><span class="s2">"none"</span><span class="p">,</span>
-                <span class="p">)</span>
-                <span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">)</span>
-                <span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-            <span class="p">)</span>  <span class="c1"># [batch]</span>
-
-            <span class="n">total_loss</span> <span class="o">+=</span> <span class="n">loss</span>
-
-        <span class="c1"># Average and negate (lower loss = higher likelihood)</span>
-        <span class="n">avg_loss</span> <span class="o">=</span> <span class="n">total_loss</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_timestep_samples</span>
-        <span class="k">return</span> <span class="o">-</span><span class="n">avg_loss</span>
-
-    <span class="k">def</span><span class="w"> </span><span class="nf">_compute_endpoint_likelihood</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span>
-        <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Compute likelihood using only endpoint (t close to 0)."""</span>
-        <span class="n">batch_size</span> <span class="o">=</span> <span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-        <span class="n">device</span> <span class="o">=</span> <span class="n">x_1</span><span class="o">.</span><span class="n">device</span>
-
-        <span class="c1"># Sample source</span>
-        <span class="n">x_0</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_sample_source</span><span class="p">(</span><span class="n">x_1</span><span class="p">)</span>
-
-        <span class="c1"># Use t close to 0 (mostly source, predict target)</span>
-        <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="n">batch_size</span><span class="p">,),</span> <span class="bp">self</span><span class="o">.</span><span class="n">time_eps</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
-
-        <span class="c1"># Get state at t (mostly x_0)</span>
-        <span class="n">path_sample</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">)</span>
-        <span class="n">x_t</span> <span class="o">=</span> <span class="n">path_sample</span><span class="o">.</span><span class="n">x_t</span>
-
-        <span class="c1"># Get model prediction</span>
-        <span class="n">logits</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
-
-        <span class="c1"># Cross-entropy as negative log-likelihood</span>
-        <span class="n">loss</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="n">F</span><span class="o">.</span><span class="n">cross_entropy</span><span class="p">(</span>
-                <span class="n">logits</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">),</span>
-                <span class="n">x_1</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span>
-                <span class="n">reduction</span><span class="o">=</span><span class="s2">"none"</span><span class="p">,</span>
-            <span class="p">)</span>
-            <span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">)</span>
-            <span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-        <span class="p">)</span>
-
-        <span class="k">return</span> <span class="o">-</span><span class="n">loss</span>
-
-    <span class="k">def</span><span class="w"> </span><span class="nf">_compute_importance_likelihood</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span>
-        <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Compute likelihood with importance-weighted timestep sampling.</span>
-
-<span class="sd">        Uses more samples near t=0 and t=1 where the flow is more informative.</span>
-<span class="sd">        """</span>
-        <span class="n">batch_size</span> <span class="o">=</span> <span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-        <span class="n">device</span> <span class="o">=</span> <span class="n">x_1</span><span class="o">.</span><span class="n">device</span>
-
-        <span class="n">x_0</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_sample_source</span><span class="p">(</span><span class="n">x_1</span><span class="p">)</span>
-
-        <span class="n">total_loss</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
-
-        <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">num_timestep_samples</span><span class="p">):</span>
-            <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">time_eps</span><span class="p">,</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">time_eps</span><span class="p">)</span>
-
-            <span class="n">path_sample</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">)</span>
-            <span class="n">x_t</span> <span class="o">=</span> <span class="n">path_sample</span><span class="o">.</span><span class="n">x_t</span>
-
-            <span class="n">logits</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
-            <span class="n">loss</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">F</span><span class="o">.</span><span class="n">cross_entropy</span><span class="p">(</span>
-                    <span class="n">logits</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">),</span>
-                    <span class="n">x_1</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span>
-                    <span class="n">reduction</span><span class="o">=</span><span class="s2">"none"</span><span class="p">,</span>
-                <span class="p">)</span>
-                <span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">)</span>
-                <span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-            <span class="p">)</span>
-            <span class="n">total_loss</span> <span class="o">+=</span> <span class="n">loss</span>
-
-        <span class="n">avg_loss</span> <span class="o">=</span> <span class="n">total_loss</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_timestep_samples</span>
-        <span class="k">return</span> <span class="o">-</span><span class="n">avg_loss</span></div>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_compute_endpoint_likelihood</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],),</span> <span class="bp">self</span><span class="o">.</span><span class="n">time_eps</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_1</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_neg_cross_entropy</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span></div>
 
 
 
 <div class="viewcode-block" id="FlowDPOTrainer">
 <a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.FlowDPOTrainer">[docs]</a>
-<span class="k">class</span><span class="w"> </span><span class="nc">FlowDPOTrainer</span><span class="p">(</span><span class="n">BaseDPOTrainer</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Unified DPO trainer for flow matching models.</span>
-
-<span class="sd">    This is a convenience class that handles discrete flow matching</span>
-<span class="sd">    and can be extended for continuous flow matching (rectified flows).</span>
-
-<span class="sd">    Example:</span>
-<span class="sd">        &gt;&gt;&gt; trainer = FlowDPOTrainer(</span>
-<span class="sd">        ...     model=flow_model,</span>
-<span class="sd">        ...     ref_model=ref_flow,</span>
-<span class="sd">        ...     config=config,</span>
-<span class="sd">        ...     path=mixture_path,</span>
-<span class="sd">        ... )</span>
-<span class="sd">        &gt;&gt;&gt; trainer.train(preference_dataset)</span>
-<span class="sd">    """</span>
+<span class="k">class</span><span class="w"> </span><span class="nc">FlowDPOTrainer</span><span class="p">(</span><span class="n">DiscreteFlowDPOTrainer</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">""":class:`DiscreteFlowDPOTrainer` whose ``path`` defaults to the linear</span>
+<span class="sd">    mixture path ``MixtureDiscreteProbPath(PolynomialConvexScheduler(n=1.0))``."""</span>
 
 <div class="viewcode-block" id="FlowDPOTrainer.__init__">
 <a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.FlowDPOTrainer.__init__">[docs]</a>
@@ -778,90 +611,18 @@ window.runMermaid = runMermaid;</script>
         <span class="n">likelihood_strategy</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"trajectory"</span><span class="p">,</span> <span class="s2">"endpoint"</span><span class="p">,</span> <span class="s2">"importance"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"trajectory"</span><span class="p">,</span>
         <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Initialize flow DPO trainer.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            model: Flow matching model to train</span>
-<span class="sd">            ref_model: Frozen reference model</span>
-<span class="sd">            config: Training configuration</span>
-<span class="sd">            path: Discrete probability path (creates default if None)</span>
-<span class="sd">            source_distribution: Source distribution</span>
-<span class="sd">            accelerator: Optional pre-configured accelerator</span>
-<span class="sd">            vocab_size: Vocabulary size</span>
-<span class="sd">            num_timestep_samples: Number of timesteps for estimation</span>
-<span class="sd">            likelihood_strategy: Likelihood estimation strategy</span>
-<span class="sd">            **kwargs: Additional arguments</span>
-<span class="sd">        """</span>
-        <span class="c1"># Create default path if not provided</span>
-        <span class="k">if</span> <span class="n">path</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">path</span> <span class="o">=</span> <span class="n">MixtureDiscreteProbPath</span><span class="p">(</span><span class="n">PolynomialConvexScheduler</span><span class="p">(</span><span class="n">n</span><span class="o">=</span><span class="mf">1.0</span><span class="p">))</span>
-
-        <span class="c1"># Create internal discrete flow trainer</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span> <span class="o">=</span> <span class="n">DiscreteFlowDPOTrainer</span><span class="p">(</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span>
             <span class="n">model</span><span class="o">=</span><span class="n">model</span><span class="p">,</span>
             <span class="n">ref_model</span><span class="o">=</span><span class="n">ref_model</span><span class="p">,</span>
             <span class="n">config</span><span class="o">=</span><span class="n">config</span><span class="p">,</span>
-            <span class="n">path</span><span class="o">=</span><span class="n">path</span><span class="p">,</span>
+            <span class="n">path</span><span class="o">=</span><span class="n">path</span> <span class="ow">or</span> <span class="n">MixtureDiscreteProbPath</span><span class="p">(</span><span class="n">PolynomialConvexScheduler</span><span class="p">(</span><span class="n">n</span><span class="o">=</span><span class="mf">1.0</span><span class="p">)),</span>
             <span class="n">source_distribution</span><span class="o">=</span><span class="n">source_distribution</span><span class="p">,</span>
             <span class="n">accelerator</span><span class="o">=</span><span class="n">accelerator</span><span class="p">,</span>
             <span class="n">vocab_size</span><span class="o">=</span><span class="n">vocab_size</span><span class="p">,</span>
             <span class="n">num_timestep_samples</span><span class="o">=</span><span class="n">num_timestep_samples</span><span class="p">,</span>
             <span class="n">likelihood_strategy</span><span class="o">=</span><span class="n">likelihood_strategy</span><span class="p">,</span>
             <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
-        <span class="p">)</span>
-
-        <span class="c1"># Copy attributes</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">model</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">model</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">ref_model</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">ref_model</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">config</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">config</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">accelerator</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">optimizer</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">optimizer</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">ema</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">ema</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">loss_fn</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">loss_fn</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">reference_free</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">reference_free</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">global_step</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">global_step</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">best_accuracy</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">best_accuracy</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">path</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">path</span></div>
-
-
-<div class="viewcode-block" id="FlowDPOTrainer.compute_logprobs">
-<a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.FlowDPOTrainer.compute_logprobs">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">compute_logprobs</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span>
-        <span class="n">samples</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Delegate to internal trainer."""</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">compute_logprobs</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">samples</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span></div>
-
-
-<div class="viewcode-block" id="FlowDPOTrainer.train">
-<a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.FlowDPOTrainer.train">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">train</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">):</span>
-<span class="w">        </span><span class="sd">"""Delegate training to internal trainer."""</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">train</span><span class="p">(</span><span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span></div>
-
-
-<div class="viewcode-block" id="FlowDPOTrainer.validate">
-<a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.FlowDPOTrainer.validate">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">validate</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">):</span>
-<span class="w">        </span><span class="sd">"""Delegate validation to internal trainer."""</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">validate</span><span class="p">(</span><span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span></div>
-
-
-<div class="viewcode-block" id="FlowDPOTrainer.save_checkpoint">
-<a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.FlowDPOTrainer.save_checkpoint">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">save_checkpoint</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">):</span>
-<span class="w">        </span><span class="sd">"""Delegate checkpoint saving."""</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">save_checkpoint</span><span class="p">(</span><span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span></div>
-
-
-<div class="viewcode-block" id="FlowDPOTrainer.load_checkpoint">
-<a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.FlowDPOTrainer.load_checkpoint">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">load_checkpoint</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">):</span>
-<span class="w">        </span><span class="sd">"""Delegate checkpoint loading."""</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_trainer</span><span class="o">.</span><span class="n">load_checkpoint</span><span class="p">(</span><span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span></div>
+        <span class="p">)</span></div>
 </div>
 
 

@@ -537,7 +537,9 @@ window.runMermaid = runMermaid;</script>
 <span class="w">    </span><span class="sd">"""Collate function for conditional training data.</span>
 
 <span class="sd">    Handles variable-length sequences with padding and stacks all</span>
-<span class="sd">    conditioning modalities into a single batch dict.</span>
+<span class="sd">    conditioning modalities into a single batch dict. When token sequences</span>
+<span class="sd">    have different lengths, ``"tokens_mask"`` (``True`` = real token) is</span>
+<span class="sd">    added, since ``pad_token_id`` may coincide with a real codebook index.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        batch: List of sample dicts from dataset</span>
@@ -555,6 +557,10 @@ window.runMermaid = runMermaid;</script>
     <span class="k">if</span> <span class="n">config</span><span class="o">.</span><span class="n">tokens_key</span> <span class="ow">in</span> <span class="n">batch</span><span class="p">[</span><span class="mi">0</span><span class="p">]:</span>
         <span class="n">tokens</span> <span class="o">=</span> <span class="p">[</span><span class="n">b</span><span class="p">[</span><span class="n">config</span><span class="o">.</span><span class="n">tokens_key</span><span class="p">]</span> <span class="k">for</span> <span class="n">b</span> <span class="ow">in</span> <span class="n">batch</span><span class="p">]</span>
         <span class="n">result</span><span class="p">[</span><span class="s2">"tokens"</span><span class="p">]</span> <span class="o">=</span> <span class="n">_stack_or_pad</span><span class="p">(</span><span class="n">tokens</span><span class="p">,</span> <span class="n">config</span><span class="o">.</span><span class="n">pad_token_id</span><span class="p">,</span> <span class="n">config</span><span class="o">.</span><span class="n">max_seq_length</span><span class="p">)</span>
+        <span class="n">lengths</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="nb">min</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">t</span><span class="p">),</span> <span class="n">result</span><span class="p">[</span><span class="s2">"tokens"</span><span class="p">]</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">])</span> <span class="k">for</span> <span class="n">t</span> <span class="ow">in</span> <span class="n">tokens</span><span class="p">])</span>
+        <span class="k">if</span> <span class="p">(</span><span class="n">lengths</span> <span class="o">!=</span> <span class="n">result</span><span class="p">[</span><span class="s2">"tokens"</span><span class="p">]</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">])</span><span class="o">.</span><span class="n">any</span><span class="p">():</span>
+            <span class="n">positions</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">result</span><span class="p">[</span><span class="s2">"tokens"</span><span class="p">]</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">])</span>
+            <span class="n">result</span><span class="p">[</span><span class="s2">"tokens_mask"</span><span class="p">]</span> <span class="o">=</span> <span class="n">positions</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span> <span class="o">&lt;</span> <span class="n">lengths</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
 
     <span class="c1"># Stack class labels if present</span>
     <span class="k">if</span> <span class="n">config</span><span class="o">.</span><span class="n">class_key</span> <span class="ow">and</span> <span class="n">config</span><span class="o">.</span><span class="n">class_key</span> <span class="ow">in</span> <span class="n">batch</span><span class="p">[</span><span class="mi">0</span><span class="p">]:</span>

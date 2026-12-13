@@ -474,7 +474,19 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.autoregressive.speculative.medusa</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""Medusa: Multi-Head Speculative Decoding.</span>
+<span></span><span class="sd">"""Medusa: extra decoding heads that propose several future tokens at once.</span>
+
+<span class="sd">Head ``k`` (offset ``k + 1``) reads the base model's final features at position</span>
+<span class="sd">``t`` and predicts token ``t + k + 1``; the base model itself predicts ``t + 1``.</span>
+<span class="sd">At generation time the base model samples the next token and the heads propose</span>
+<span class="sd">the following ones as a single chain. The proposals are verified with the</span>
+<span class="sd">speculative sampling rule (a head proposal is a point-mass draft), so the</span>
+<span class="sd">output follows the base model's distribution exactly. Tree attention and the</span>
+<span class="sd">"typical acceptance" heuristic of the paper are not implemented.</span>
+
+<span class="sd">The base model must provide ``forward_features(ids) -&gt; [batch, seq, hidden]``</span>
+<span class="sd">and ``lm_head(features) -&gt; logits``, as</span>
+<span class="sd">:class:`~medlatents.autoregressive.AutoregressiveTransformer` does.</span>
 
 <span class="sd">Reference:</span>
 <span class="sd">- Cai et al., "Medusa: Simple LLM Inference Acceleration Framework with</span>
@@ -487,21 +499,20 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">nn</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn.functional</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">F</span>
 
+<span class="kn">from</span><span class="w"> </span><span class="nn">.decoder</span><span class="w"> </span><span class="kn">import</span> <span class="n">filtered_probs</span><span class="p">,</span> <span class="n">speculative_accept</span>
+
 
 <div class="viewcode-block" id="MedusaHead">
 <a class="viewcode-back" href="../../../../api/autoregressive.html#medlatents.autoregressive.MedusaHead">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">MedusaHead</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""A single Medusa prediction head.</span>
-
-<span class="sd">    Each head predicts tokens at a specific offset ahead of the current position.</span>
-<span class="sd">    The base model predicts the next token, while Medusa heads predict</span>
-<span class="sd">    further ahead (e.g., +2, +4, +8 tokens).</span>
+<span class="w">    </span><span class="sd">"""One Medusa head: an MLP from base features to vocabulary logits.</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        hidden_size: Hidden dimension of the base model</span>
-<span class="sd">        vocab_size: Size of the vocabulary</span>
-<span class="sd">        offset: How many tokens ahead this head predicts (1 = next token)</span>
-<span class="sd">        dropout: Dropout probability</span>
+<span class="sd">        hidden_size: feature dimension the head reads</span>
+<span class="sd">        vocab_size: vocabulary size</span>
+<span class="sd">        offset: how many tokens ahead of the current position this head predicts</span>
+<span class="sd">            (the base model's own head has offset 1)</span>
+<span class="sd">        dropout: dropout probability</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="MedusaHead.__init__">
@@ -510,7 +521,7 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">hidden_size</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
         <span class="n">vocab_size</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
-        <span class="n">offset</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">1</span><span class="p">,</span>
+        <span class="n">offset</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">2</span><span class="p">,</span>
         <span class="n">dropout</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.0</span><span class="p">,</span>
     <span class="p">):</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
@@ -526,18 +537,8 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="MedusaHead.forward">
 <a class="viewcode-back" href="../../../../api/autoregressive.html#medlatents.autoregressive.MedusaHead.forward">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">hidden_states</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Args:</span>
-<span class="sd">            hidden_states: [batch, seq_len, hidden_size] from base model</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            logits: [batch, seq_len, vocab_size] predictions</span>
-<span class="sd">        """</span>
-        <span class="n">x</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">fc1</span><span class="p">(</span><span class="n">hidden_states</span><span class="p">)</span>
-        <span class="n">x</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">act</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-        <span class="n">x</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">dropout</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-        <span class="n">x</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">fc2</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-        <span class="k">return</span> <span class="n">x</span></div>
+<span class="w">        </span><span class="sd">"""[batch, seq, hidden] features -&gt; [batch, seq, vocab] logits."""</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">fc2</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dropout</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">act</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">fc1</span><span class="p">(</span><span class="n">hidden_states</span><span class="p">))))</span></div>
 </div>
 
 
@@ -545,17 +546,17 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="MedusaModel">
 <a class="viewcode-back" href="../../../../guides/autoregressive.html#medlatents.autoregressive.MedusaModel">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">MedusaModel</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Autoregressive model with Medusa speculative decoding heads.</span>
-
-<span class="sd">    Wraps a base autoregressive model with multiple prediction heads</span>
-<span class="sd">    for parallel speculative decoding.</span>
+<span class="w">    </span><span class="sd">"""Autoregressive base model plus Medusa heads.</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        base_model: Base autoregressive transformer</span>
-<span class="sd">        num_medusa_heads: Number of Medusa heads (default 4)</span>
-<span class="sd">        medusa_hidden_size: Hidden size for Medusa heads (default same as base)</span>
-<span class="sd">        medusa_dropout: Dropout for Medusa heads</span>
-<span class="sd">        medusa_offsets: Custom offsets for each head (default powers of 2)</span>
+<span class="sd">        base_model: model with ``forward_features`` and ``lm_head``</span>
+<span class="sd">        num_medusa_heads: number of heads</span>
+<span class="sd">        medusa_hidden_size: feature size the heads read (projected from the base</span>
+<span class="sd">            hidden size if different)</span>
+<span class="sd">        medusa_dropout: dropout in the heads</span>
+<span class="sd">        medusa_offsets: prediction offset of each head; defaults to</span>
+<span class="sd">            ``[2, 3, ..., num_medusa_heads + 1]``. Speculative generation needs</span>
+<span class="sd">            exactly these consecutive offsets.</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="MedusaModel.__init__">
@@ -571,24 +572,15 @@ window.runMermaid = runMermaid;</script>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">base_model</span> <span class="o">=</span> <span class="n">base_model</span>
 
-        <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">base_model</span><span class="p">,</span> <span class="s2">"vocab_size"</span><span class="p">):</span>
-            <span class="n">vocab_size</span> <span class="o">=</span> <span class="n">base_model</span><span class="o">.</span><span class="n">vocab_size</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">vocab_size</span> <span class="o">=</span> <span class="n">base_model</span><span class="o">.</span><span class="n">lm_head</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-
-        <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">base_model</span><span class="p">,</span> <span class="s2">"hidden_size"</span><span class="p">):</span>
-            <span class="n">hidden_size</span> <span class="o">=</span> <span class="n">base_model</span><span class="o">.</span><span class="n">hidden_size</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">hidden_size</span> <span class="o">=</span> <span class="n">base_model</span><span class="o">.</span><span class="n">lm_head</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span>
-
+        <span class="n">vocab_size</span> <span class="o">=</span> <span class="n">base_model</span><span class="o">.</span><span class="n">lm_head</span><span class="o">.</span><span class="n">out_features</span>
+        <span class="n">hidden_size</span> <span class="o">=</span> <span class="n">base_model</span><span class="o">.</span><span class="n">lm_head</span><span class="o">.</span><span class="n">in_features</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">=</span> <span class="n">vocab_size</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">medusa_hidden_size</span> <span class="o">=</span> <span class="n">medusa_hidden_size</span> <span class="ow">or</span> <span class="n">hidden_size</span>
 
         <span class="k">if</span> <span class="n">medusa_offsets</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">medusa_offsets</span> <span class="o">=</span> <span class="p">[</span><span class="mi">2</span><span class="o">**</span><span class="n">i</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_medusa_heads</span><span class="p">)]</span>
+            <span class="n">medusa_offsets</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="nb">range</span><span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="n">num_medusa_heads</span> <span class="o">+</span> <span class="mi">2</span><span class="p">))</span>
         <span class="k">else</span><span class="p">:</span>
-            <span class="n">medusa_offsets</span> <span class="o">=</span> <span class="n">medusa_offsets</span><span class="p">[:</span><span class="n">num_medusa_heads</span><span class="p">]</span>
-
+            <span class="n">medusa_offsets</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">medusa_offsets</span><span class="p">[:</span><span class="n">num_medusa_heads</span><span class="p">])</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">medusa_offsets</span> <span class="o">=</span> <span class="n">medusa_offsets</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">num_medusa_heads</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">medusa_offsets</span><span class="p">)</span>
 
@@ -612,51 +604,19 @@ window.runMermaid = runMermaid;</script>
 
 <div class="viewcode-block" id="MedusaModel.forward">
 <a class="viewcode-back" href="../../../../guides/autoregressive.html#medlatents.autoregressive.MedusaModel.forward">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">input_ids</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
-        <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Forward pass with both base model and Medusa predictions.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            input_ids: [batch, seq_len] input token IDs</span>
-<span class="sd">            **kwargs: Additional arguments for base model</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">input_ids</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Return base logits, per-head logits and the base features.</span>
 
 <span class="sd">        Returns:</span>
-<span class="sd">            Dict with:</span>
-<span class="sd">                base_logits: [batch, seq_len, vocab_size] base model predictions</span>
-<span class="sd">                medusa_logits: List of [batch, seq_len, vocab_size] for each head</span>
+<span class="sd">            Dict with ``base_logits`` [batch, seq, vocab], ``medusa_logits`` (list of</span>
+<span class="sd">            [batch, seq, vocab], one per head) and ``hidden_states`` [batch, seq, hidden].</span>
 <span class="sd">        """</span>
-        <span class="n">base_output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">base_model</span><span class="p">(</span><span class="n">input_ids</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
-
-        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">base_output</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
-            <span class="n">hidden_states</span> <span class="o">=</span> <span class="n">base_output</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"hidden_states"</span><span class="p">)</span>
-            <span class="n">base_logits</span> <span class="o">=</span> <span class="n">base_output</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"logits"</span><span class="p">)</span>
-        <span class="k">elif</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">base_output</span><span class="p">,</span> <span class="s2">"last_hidden_state"</span><span class="p">):</span>
-            <span class="n">hidden_states</span> <span class="o">=</span> <span class="n">base_output</span><span class="o">.</span><span class="n">last_hidden_state</span>
-            <span class="n">base_logits</span> <span class="o">=</span> <span class="n">base_output</span><span class="o">.</span><span class="n">logits</span> <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">base_output</span><span class="p">,</span> <span class="s2">"logits"</span><span class="p">)</span> <span class="k">else</span> <span class="kc">None</span>
-        <span class="k">elif</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">base_output</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">):</span>
-            <span class="n">hidden_states</span> <span class="o">=</span> <span class="n">base_output</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-            <span class="n">base_logits</span> <span class="o">=</span> <span class="n">base_output</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">base_output</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="k">else</span> <span class="kc">None</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">hidden_states</span> <span class="o">=</span> <span class="kc">None</span>
-            <span class="n">base_logits</span> <span class="o">=</span> <span class="n">base_output</span>
-
-        <span class="k">if</span> <span class="n">hidden_states</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">medusa_hidden</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">hidden_proj</span><span class="p">(</span><span class="n">hidden_states</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">medusa_hidden</span> <span class="o">=</span> <span class="kc">None</span>
-
-        <span class="n">medusa_logits</span> <span class="o">=</span> <span class="p">[]</span>
-        <span class="k">if</span> <span class="n">medusa_hidden</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="k">for</span> <span class="n">head</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">medusa_heads</span><span class="p">:</span>
-                <span class="n">medusa_logits</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">head</span><span class="p">(</span><span class="n">medusa_hidden</span><span class="p">))</span>
-
+        <span class="n">hidden_states</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">base_model</span><span class="o">.</span><span class="n">forward_features</span><span class="p">(</span><span class="n">input_ids</span><span class="p">)</span>
+        <span class="n">base_logits</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">base_model</span><span class="o">.</span><span class="n">lm_head</span><span class="p">(</span><span class="n">hidden_states</span><span class="p">)</span>
+        <span class="n">medusa_hidden</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">hidden_proj</span><span class="p">(</span><span class="n">hidden_states</span><span class="p">)</span>
         <span class="k">return</span> <span class="p">{</span>
             <span class="s2">"base_logits"</span><span class="p">:</span> <span class="n">base_logits</span><span class="p">,</span>
-            <span class="s2">"medusa_logits"</span><span class="p">:</span> <span class="n">medusa_logits</span><span class="p">,</span>
+            <span class="s2">"medusa_logits"</span><span class="p">:</span> <span class="p">[</span><span class="n">head</span><span class="p">(</span><span class="n">medusa_hidden</span><span class="p">)</span> <span class="k">for</span> <span class="n">head</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">medusa_heads</span><span class="p">],</span>
             <span class="s2">"hidden_states"</span><span class="p">:</span> <span class="n">hidden_states</span><span class="p">,</span>
         <span class="p">}</span></div>
 
@@ -673,8 +633,18 @@ window.runMermaid = runMermaid;</script>
         <span class="n">top_p</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">max_medusa_tokens</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">4</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="nb">dict</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Generate using speculative decoding with Medusa heads."""</span>
-        <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span> <span class="o">=</span> <span class="n">input_ids</span><span class="o">.</span><span class="n">shape</span>
+<span class="w">        </span><span class="sd">"""Generate up to ``max_length`` total tokens with Medusa proposals.</span>
+
+<span class="sd">        Each step samples the next token from the base model, takes the argmax of</span>
+<span class="sd">        each head as a chain of proposals, and verifies them in one base forward.</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">medusa_offsets</span> <span class="o">!=</span> <span class="nb">list</span><span class="p">(</span><span class="nb">range</span><span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_medusa_heads</span> <span class="o">+</span> <span class="mi">2</span><span class="p">)):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"Speculative generation needs head offsets [2, 3, ...]; got </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">medusa_offsets</span><span class="si">}</span><span class="s2">"</span>
+            <span class="p">)</span>
+
+        <span class="k">def</span><span class="w"> </span><span class="nf">probs</span><span class="p">(</span><span class="n">logits</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">filtered_probs</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">temperature</span><span class="p">,</span> <span class="n">top_k</span><span class="p">,</span> <span class="n">top_p</span><span class="p">)</span>
 
         <span class="n">generated</span> <span class="o">=</span> <span class="n">input_ids</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
         <span class="n">metrics</span> <span class="o">=</span> <span class="p">{</span>
@@ -685,77 +655,36 @@ window.runMermaid = runMermaid;</script>
         <span class="p">}</span>
 
         <span class="k">while</span> <span class="n">generated</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">&lt;</span> <span class="n">max_length</span><span class="p">:</span>
+            <span class="n">remaining</span> <span class="o">=</span> <span class="n">max_length</span> <span class="o">-</span> <span class="n">generated</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span>
             <span class="n">outputs</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">forward</span><span class="p">(</span><span class="n">generated</span><span class="p">)</span>
-            <span class="n">base_logits</span> <span class="o">=</span> <span class="n">outputs</span><span class="p">[</span><span class="s2">"base_logits"</span><span class="p">]</span>
-            <span class="n">medusa_logits</span> <span class="o">=</span> <span class="n">outputs</span><span class="p">[</span><span class="s2">"medusa_logits"</span><span class="p">]</span>
-
             <span class="n">metrics</span><span class="p">[</span><span class="s2">"base_model_calls"</span><span class="p">]</span> <span class="o">+=</span> <span class="mi">1</span>
 
-            <span class="n">base_probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">base_logits</span><span class="p">[:,</span> <span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">/</span> <span class="n">temperature</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-
-            <span class="k">if</span> <span class="n">top_k</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                <span class="n">v</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">topk</span><span class="p">(</span><span class="n">base_probs</span><span class="p">,</span> <span class="n">top_k</span><span class="p">)</span>
-                <span class="n">base_probs</span><span class="p">[</span><span class="n">base_probs</span> <span class="o">&lt;</span> <span class="n">v</span><span class="p">[:,</span> <span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]]]</span> <span class="o">=</span> <span class="mi">0</span>
-                <span class="n">base_probs</span> <span class="o">=</span> <span class="n">base_probs</span> <span class="o">/</span> <span class="n">base_probs</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-
-            <span class="k">if</span> <span class="n">top_p</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                <span class="n">sorted_probs</span><span class="p">,</span> <span class="n">sorted_indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sort</span><span class="p">(</span><span class="n">base_probs</span><span class="p">,</span> <span class="n">descending</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-                <span class="n">cumulative_probs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="n">sorted_probs</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-                <span class="n">sorted_indices_to_remove</span> <span class="o">=</span> <span class="n">cumulative_probs</span> <span class="o">&gt;</span> <span class="n">top_p</span>
-                <span class="n">sorted_indices_to_remove</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="mi">1</span><span class="p">:]</span> <span class="o">=</span> <span class="n">sorted_indices_to_remove</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="p">:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
-                <span class="n">sorted_indices_to_remove</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="mi">0</span><span class="p">]</span> <span class="o">=</span> <span class="mi">0</span>
-                <span class="n">indices_to_remove</span> <span class="o">=</span> <span class="n">sorted_indices_to_remove</span><span class="o">.</span><span class="n">scatter</span><span class="p">(</span>
-                    <span class="mi">1</span><span class="p">,</span> <span class="n">sorted_indices</span><span class="p">,</span> <span class="n">sorted_indices_to_remove</span>
-                <span class="p">)</span>
-                <span class="n">base_probs</span><span class="p">[</span><span class="n">indices_to_remove</span><span class="p">]</span> <span class="o">=</span> <span class="mi">0</span>
-                <span class="n">base_probs</span> <span class="o">=</span> <span class="n">base_probs</span> <span class="o">/</span> <span class="n">base_probs</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-
-            <span class="n">next_token</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">base_probs</span><span class="p">,</span> <span class="n">num_samples</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-
-            <span class="n">medusa_tokens</span> <span class="o">=</span> <span class="p">[]</span>
-            <span class="n">medusa_probs</span> <span class="o">=</span> <span class="p">[]</span>
-
-            <span class="k">for</span> <span class="n">head_logits</span> <span class="ow">in</span> <span class="n">medusa_logits</span><span class="p">:</span>
-                <span class="n">head_probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">head_logits</span><span class="p">[:,</span> <span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">/</span> <span class="n">temperature</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-                <span class="n">head_token</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">head_probs</span><span class="p">,</span> <span class="n">num_samples</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-                <span class="n">medusa_tokens</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">head_token</span><span class="p">)</span>
-                <span class="n">medusa_probs</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">head_probs</span><span class="p">)</span>
-
-            <span class="n">speculated_tokens</span> <span class="o">=</span> <span class="p">[</span><span class="n">next_token</span><span class="p">]</span>
-            <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="nb">min</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">medusa_tokens</span><span class="p">),</span> <span class="n">max_medusa_tokens</span><span class="p">)):</span>
-                <span class="n">speculated_tokens</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">medusa_tokens</span><span class="p">[</span><span class="n">i</span><span class="p">])</span>
-
-            <span class="n">verify_ids</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">generated</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span><span class="n">speculated_tokens</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)],</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-            <span class="n">verify_outputs</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">base_model</span><span class="p">(</span><span class="n">verify_ids</span><span class="p">)</span>
-            <span class="n">verify_logits</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">verify_outputs</span>
-                <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">verify_outputs</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span>
-                <span class="k">else</span> <span class="n">verify_outputs</span><span class="o">.</span><span class="n">logits</span>
-            <span class="p">)</span>
-
-            <span class="n">n_accepted</span> <span class="o">=</span> <span class="mi">0</span>
-            <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">speculated_tokens</span><span class="p">)):</span>
-                <span class="n">expected_logits</span> <span class="o">=</span> <span class="n">verify_logits</span><span class="p">[:,</span> <span class="n">generated</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">+</span> <span class="n">i</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span>
-                <span class="n">expected_token</span> <span class="o">=</span> <span class="n">expected_logits</span><span class="o">.</span><span class="n">argmax</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-
-                <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">all</span><span class="p">(</span><span class="n">speculated_tokens</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">==</span> <span class="n">expected_token</span><span class="p">):</span>
-                    <span class="n">n_accepted</span> <span class="o">+=</span> <span class="mi">1</span>
-                    <span class="n">metrics</span><span class="p">[</span><span class="s2">"medusa_accepts"</span><span class="p">]</span> <span class="o">+=</span> <span class="mi">1</span>
-                <span class="k">else</span><span class="p">:</span>
-                    <span class="k">break</span>
-
-            <span class="n">metrics</span><span class="p">[</span><span class="s2">"medusa_rejects"</span><span class="p">]</span> <span class="o">+=</span> <span class="nb">len</span><span class="p">(</span><span class="n">speculated_tokens</span><span class="p">)</span> <span class="o">-</span> <span class="n">n_accepted</span>
-
-            <span class="k">if</span> <span class="n">n_accepted</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
-                <span class="n">accepted</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">(</span><span class="n">speculated_tokens</span><span class="p">[:</span><span class="n">n_accepted</span><span class="p">],</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-                <span class="n">generated</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">generated</span><span class="p">,</span> <span class="n">accepted</span><span class="p">],</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-                <span class="n">metrics</span><span class="p">[</span><span class="s2">"total_tokens"</span><span class="p">]</span> <span class="o">+=</span> <span class="n">accepted</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span>
-            <span class="k">else</span><span class="p">:</span>
+            <span class="n">next_token</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">probs</span><span class="p">(</span><span class="n">outputs</span><span class="p">[</span><span class="s2">"base_logits"</span><span class="p">][:,</span> <span class="o">-</span><span class="mi">1</span><span class="p">]),</span> <span class="mi">1</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">remaining</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
                 <span class="n">generated</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">generated</span><span class="p">,</span> <span class="n">next_token</span><span class="p">],</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
                 <span class="n">metrics</span><span class="p">[</span><span class="s2">"total_tokens"</span><span class="p">]</span> <span class="o">+=</span> <span class="mi">1</span>
-
-            <span class="k">if</span> <span class="n">generated</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">&gt;=</span> <span class="n">max_length</span><span class="p">:</span>
                 <span class="k">break</span>
+
+            <span class="n">k</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">num_medusa_heads</span><span class="p">,</span> <span class="n">max_medusa_tokens</span><span class="p">,</span> <span class="n">remaining</span> <span class="o">-</span> <span class="mi">2</span><span class="p">)</span>
+            <span class="n">head_logits</span> <span class="o">=</span> <span class="n">outputs</span><span class="p">[</span><span class="s2">"medusa_logits"</span><span class="p">][:</span><span class="n">k</span><span class="p">]</span>
+            <span class="n">drafts</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">([</span><span class="n">h</span><span class="p">[:,</span> <span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">argmax</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span> <span class="k">for</span> <span class="n">h</span> <span class="ow">in</span> <span class="n">head_logits</span><span class="p">],</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">k</span>
+                <span class="k">else</span> <span class="n">next_token</span><span class="p">[:,</span> <span class="p">:</span><span class="mi">0</span><span class="p">]</span>
+            <span class="p">)</span>
+
+            <span class="n">prefix</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">generated</span><span class="p">,</span> <span class="n">next_token</span><span class="p">],</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+            <span class="n">verify_logits</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">base_model</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">prefix</span><span class="p">,</span> <span class="n">drafts</span><span class="p">],</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">))</span>
+            <span class="n">metrics</span><span class="p">[</span><span class="s2">"base_model_calls"</span><span class="p">]</span> <span class="o">+=</span> <span class="mi">1</span>
+            <span class="n">target_probs</span> <span class="o">=</span> <span class="n">probs</span><span class="p">(</span><span class="n">verify_logits</span><span class="p">[:,</span> <span class="n">prefix</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">-</span> <span class="mi">1</span> <span class="p">:])</span>
+
+            <span class="n">n</span><span class="p">,</span> <span class="n">last_token</span><span class="p">,</span> <span class="n">num_accepted</span> <span class="o">=</span> <span class="n">speculative_accept</span><span class="p">(</span>
+                <span class="n">drafts</span><span class="p">,</span> <span class="n">F</span><span class="o">.</span><span class="n">one_hot</span><span class="p">(</span><span class="n">drafts</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">target_probs</span><span class="o">.</span><span class="n">dtype</span><span class="p">),</span> <span class="n">target_probs</span>
+            <span class="p">)</span>
+            <span class="n">generated</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">prefix</span><span class="p">,</span> <span class="n">drafts</span><span class="p">[:,</span> <span class="p">:</span><span class="n">n</span><span class="p">],</span> <span class="n">last_token</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)],</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+            <span class="n">metrics</span><span class="p">[</span><span class="s2">"medusa_accepts"</span><span class="p">]</span> <span class="o">+=</span> <span class="nb">int</span><span class="p">(</span><span class="n">num_accepted</span><span class="o">.</span><span class="n">sum</span><span class="p">())</span>
+            <span class="n">metrics</span><span class="p">[</span><span class="s2">"medusa_rejects"</span><span class="p">]</span> <span class="o">+=</span> <span class="nb">int</span><span class="p">((</span><span class="n">k</span> <span class="o">-</span> <span class="n">num_accepted</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">())</span>
+            <span class="n">metrics</span><span class="p">[</span><span class="s2">"total_tokens"</span><span class="p">]</span> <span class="o">+=</span> <span class="n">n</span> <span class="o">+</span> <span class="mi">2</span>
 
         <span class="k">return</span> <span class="n">generated</span><span class="p">,</span> <span class="n">metrics</span></div>
 
@@ -773,7 +702,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">use_speculative</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
         <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Generate tokens (with or without speculative decoding)."""</span>
+<span class="w">        </span><span class="sd">"""Generate up to ``max_length`` total tokens, with or without the heads."""</span>
         <span class="k">if</span> <span class="n">use_speculative</span><span class="p">:</span>
             <span class="n">generated</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">generate_speculative</span><span class="p">(</span>
                 <span class="n">input_ids</span><span class="o">=</span><span class="n">input_ids</span><span class="p">,</span>
@@ -784,15 +713,11 @@ window.runMermaid = runMermaid;</script>
                 <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
             <span class="p">)</span>
             <span class="k">return</span> <span class="n">generated</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">base_model</span><span class="o">.</span><span class="n">generate</span><span class="p">(</span>
-                <span class="n">input_ids</span><span class="p">,</span>
-                <span class="n">max_length</span><span class="o">=</span><span class="n">max_length</span><span class="p">,</span>
-                <span class="n">temperature</span><span class="o">=</span><span class="n">temperature</span><span class="p">,</span>
-                <span class="n">top_k</span><span class="o">=</span><span class="n">top_k</span><span class="p">,</span>
-                <span class="n">top_p</span><span class="o">=</span><span class="n">top_p</span><span class="p">,</span>
-                <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
-            <span class="p">)</span></div>
+        <span class="k">if</span> <span class="n">top_p</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"top_p is only supported with use_speculative=True"</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">base_model</span><span class="o">.</span><span class="n">generate</span><span class="p">(</span>
+            <span class="n">input_ids</span><span class="p">,</span> <span class="n">max_length</span><span class="o">=</span><span class="n">max_length</span><span class="p">,</span> <span class="n">temperature</span><span class="o">=</span><span class="n">temperature</span><span class="p">,</span> <span class="n">top_k</span><span class="o">=</span><span class="n">top_k</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span>
+        <span class="p">)</span></div>
 </div>
 
 
@@ -800,17 +725,17 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="MultiTokenPredictionLoss">
 <a class="viewcode-back" href="../../../../api/autoregressive.html#medlatents.autoregressive.MultiTokenPredictionLoss">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">MultiTokenPredictionLoss</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Multi-token prediction auxiliary loss for training.</span>
+<span class="w">    </span><span class="sd">"""Next-token cross-entropy plus an auxiliary loss on later tokens.</span>
 
-<span class="sd">    Encourages the model to predict multiple future tokens simultaneously.</span>
-
-<span class="sd">    Reference: "Lookahead Decoding: Fast Language Model Inference with</span>
-<span class="sd">    Parallel Decoding" (Fu et al., 2023)</span>
+<span class="sd">    The auxiliary term asks the *same* logits at position t to also predict</span>
+<span class="sd">    tokens t + 2 ... t + 1 + num_future_tokens. It acts as a regulariser on</span>
+<span class="sd">    the next-token head; it is not the separate-head multi-token prediction of</span>
+<span class="sd">    Gloeckle et al. (2024).</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        vocab_size: Vocabulary size</span>
-<span class="sd">        num_future_tokens: Number of future tokens to predict (default 3)</span>
-<span class="sd">        loss_weight: Weight for auxiliary loss (default 0.1)</span>
+<span class="sd">        vocab_size: vocabulary size</span>
+<span class="sd">        num_future_tokens: number of later tokens in the auxiliary term</span>
+<span class="sd">        loss_weight: weight of the auxiliary term</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="MultiTokenPredictionLoss.__init__">
@@ -834,55 +759,39 @@ window.runMermaid = runMermaid;</script>
         <span class="n">logits</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
         <span class="n">targets</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="nb">dict</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Compute multi-token prediction loss.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            logits: [batch, seq_len, vocab_size] model predictions</span>
-<span class="sd">            targets: [batch, seq_len] target tokens</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            loss: Combined loss (base CE + multi-token auxiliary)</span>
-<span class="sd">            metrics: Dict with loss components</span>
-<span class="sd">        """</span>
-        <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span><span class="p">,</span> <span class="n">vocab_size</span> <span class="o">=</span> <span class="n">logits</span><span class="o">.</span><span class="n">shape</span>
+<span class="w">        </span><span class="sd">"""Return (total loss, metrics) for logits [batch, seq, vocab] and targets [batch, seq]."""</span>
+        <span class="n">vocab_size</span> <span class="o">=</span> <span class="n">logits</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">2</span><span class="p">]</span>
 
         <span class="n">base_ce</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">cross_entropy</span><span class="p">(</span>
             <span class="n">logits</span><span class="p">[:,</span> <span class="p">:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">),</span>
             <span class="n">targets</span><span class="p">[:,</span> <span class="mi">1</span><span class="p">:]</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span>
         <span class="p">)</span>
-
-        <span class="n">aux_losses</span> <span class="o">=</span> <span class="p">[]</span>
-        <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_future_tokens</span> <span class="o">+</span> <span class="mi">1</span><span class="p">):</span>
-            <span class="k">if</span> <span class="n">seq_len</span> <span class="o">&gt;</span> <span class="n">i</span><span class="p">:</span>
-                <span class="n">pred_logits</span> <span class="o">=</span> <span class="n">logits</span><span class="p">[:,</span> <span class="p">:</span> <span class="o">-</span><span class="p">(</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)]</span>
-                <span class="n">future_targets</span> <span class="o">=</span> <span class="n">targets</span><span class="p">[:,</span> <span class="p">(</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span> <span class="p">:]</span>
-
-                <span class="k">if</span> <span class="n">pred_logits</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">future_targets</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
-                    <span class="n">min_len</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="n">pred_logits</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="n">future_targets</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">])</span>
-                    <span class="n">pred_logits</span> <span class="o">=</span> <span class="n">pred_logits</span><span class="p">[:,</span> <span class="p">:</span><span class="n">min_len</span><span class="p">]</span>
-                    <span class="n">future_targets</span> <span class="o">=</span> <span class="n">future_targets</span><span class="p">[:,</span> <span class="p">:</span><span class="n">min_len</span><span class="p">]</span>
-
-                    <span class="n">aux_loss</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">cross_entropy</span><span class="p">(</span>
-                        <span class="n">pred_logits</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">),</span>
-                        <span class="n">future_targets</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span>
-                    <span class="p">)</span>
-                    <span class="n">aux_losses</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">aux_loss</span><span class="p">)</span>
-
-        <span class="k">if</span> <span class="n">aux_losses</span><span class="p">:</span>
-            <span class="n">aux_loss</span> <span class="o">=</span> <span class="nb">sum</span><span class="p">(</span><span class="n">aux_losses</span><span class="p">)</span> <span class="o">/</span> <span class="nb">len</span><span class="p">(</span><span class="n">aux_losses</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">aux_loss</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">logits</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-
+        <span class="n">aux_loss</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">auxiliary_loss</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">targets</span><span class="p">)</span>
         <span class="n">total_loss</span> <span class="o">=</span> <span class="n">base_ce</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">loss_weight</span> <span class="o">*</span> <span class="n">aux_loss</span>
-
         <span class="n">metrics</span> <span class="o">=</span> <span class="p">{</span>
             <span class="s2">"base_ce"</span><span class="p">:</span> <span class="n">base_ce</span><span class="o">.</span><span class="n">item</span><span class="p">(),</span>
             <span class="s2">"aux_loss"</span><span class="p">:</span> <span class="n">aux_loss</span><span class="o">.</span><span class="n">item</span><span class="p">(),</span>
             <span class="s2">"total_loss"</span><span class="p">:</span> <span class="n">total_loss</span><span class="o">.</span><span class="n">item</span><span class="p">(),</span>
         <span class="p">}</span>
-
         <span class="k">return</span> <span class="n">total_loss</span><span class="p">,</span> <span class="n">metrics</span></div>
+
+
+<div class="viewcode-block" id="MultiTokenPredictionLoss.auxiliary_loss">
+<a class="viewcode-back" href="../../../../api/autoregressive.html#medlatents.autoregressive.MultiTokenPredictionLoss.auxiliary_loss">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">auxiliary_loss</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">logits</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">targets</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Unweighted mean cross-entropy of the logits against the later tokens."""</span>
+        <span class="n">seq_len</span><span class="p">,</span> <span class="n">vocab_size</span> <span class="o">=</span> <span class="n">logits</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="n">logits</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">2</span><span class="p">]</span>
+        <span class="n">aux_losses</span> <span class="o">=</span> <span class="p">[</span>
+            <span class="n">F</span><span class="o">.</span><span class="n">cross_entropy</span><span class="p">(</span>
+                <span class="n">logits</span><span class="p">[:,</span> <span class="p">:</span> <span class="o">-</span><span class="p">(</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)]</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">),</span>
+                <span class="n">targets</span><span class="p">[:,</span> <span class="n">i</span> <span class="o">+</span> <span class="mi">1</span> <span class="p">:]</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span>
+            <span class="p">)</span>
+            <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_future_tokens</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">seq_len</span> <span class="o">&gt;</span> <span class="n">i</span> <span class="o">+</span> <span class="mi">1</span>
+        <span class="p">]</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">aux_losses</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">logits</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="k">return</span> <span class="nb">sum</span><span class="p">(</span><span class="n">aux_losses</span><span class="p">)</span> <span class="o">/</span> <span class="nb">len</span><span class="p">(</span><span class="n">aux_losses</span><span class="p">)</span></div>
 </div>
 
 
@@ -890,14 +799,15 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="MedusaTrainer">
 <a class="viewcode-back" href="../../../../api/autoregressive.html#medlatents.autoregressive.MedusaTrainer">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">MedusaTrainer</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Training wrapper for Medusa models.</span>
+<span class="w">    </span><span class="sd">"""Loss for joint training of the base model and the Medusa heads.</span>
 
-<span class="sd">    Handles the joint training of base model and Medusa heads.</span>
+<span class="sd">    The base model is not frozen; freeze its parameters yourself to train the</span>
+<span class="sd">    heads only (Medusa-1).</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        model: MedusaModel to train</span>
-<span class="sd">        medusa_loss_weight: Weight for Medusa head losses</span>
-<span class="sd">        multi_token_loss: Optional multi-token prediction loss</span>
+<span class="sd">        medusa_loss_weight: weight of the mean head loss</span>
+<span class="sd">        multi_token_loss: optional auxiliary loss on the base logits</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="MedusaTrainer.__init__">
@@ -921,66 +831,47 @@ window.runMermaid = runMermaid;</script>
         <span class="n">input_ids</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
         <span class="n">targets</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Compute training loss.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            input_ids: [batch, seq_len] input tokens</span>
-<span class="sd">            targets: [batch, seq_len] target tokens (default: input_ids shifted)</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Dict with loss and metrics</span>
-<span class="sd">        """</span>
+<span class="w">        </span><span class="sd">"""Compute losses; ``targets`` defaults to ``input_ids`` (shifted internally)."""</span>
         <span class="k">if</span> <span class="n">targets</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">targets</span> <span class="o">=</span> <span class="n">input_ids</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
+            <span class="n">targets</span> <span class="o">=</span> <span class="n">input_ids</span>
 
         <span class="n">outputs</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="n">input_ids</span><span class="p">)</span>
         <span class="n">base_logits</span> <span class="o">=</span> <span class="n">outputs</span><span class="p">[</span><span class="s2">"base_logits"</span><span class="p">]</span>
-        <span class="n">medusa_logits</span> <span class="o">=</span> <span class="n">outputs</span><span class="p">[</span><span class="s2">"medusa_logits"</span><span class="p">]</span>
+        <span class="n">vocab_size</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">vocab_size</span>
 
         <span class="n">base_ce</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">cross_entropy</span><span class="p">(</span>
-            <span class="n">base_logits</span><span class="p">[:,</span> <span class="p">:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">),</span>
+            <span class="n">base_logits</span><span class="p">[:,</span> <span class="p">:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">),</span>
             <span class="n">targets</span><span class="p">[:,</span> <span class="mi">1</span><span class="p">:]</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span>
         <span class="p">)</span>
 
-        <span class="n">medusa_losses</span> <span class="o">=</span> <span class="p">[]</span>
-        <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">head_logits</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">medusa_logits</span><span class="p">):</span>
-            <span class="n">offset</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">medusa_offsets</span><span class="p">[</span><span class="n">i</span><span class="p">]</span>
-            <span class="k">if</span> <span class="n">targets</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">&gt;</span> <span class="n">offset</span><span class="p">:</span>
-                <span class="n">pred_logits</span> <span class="o">=</span> <span class="n">head_logits</span><span class="p">[:,</span> <span class="p">:</span><span class="o">-</span><span class="p">(</span><span class="n">offset</span><span class="p">)]</span>
-                <span class="n">future_targets</span> <span class="o">=</span> <span class="n">targets</span><span class="p">[:,</span> <span class="n">offset</span><span class="p">:]</span>
-
-                <span class="n">min_len</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="n">pred_logits</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="n">future_targets</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">])</span>
-                <span class="k">if</span> <span class="n">min_len</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
-                    <span class="n">pred_logits</span> <span class="o">=</span> <span class="n">pred_logits</span><span class="p">[:,</span> <span class="p">:</span><span class="n">min_len</span><span class="p">]</span>
-                    <span class="n">future_targets</span> <span class="o">=</span> <span class="n">future_targets</span><span class="p">[:,</span> <span class="p">:</span><span class="n">min_len</span><span class="p">]</span>
-
-                    <span class="n">medusa_losses</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
-                        <span class="n">F</span><span class="o">.</span><span class="n">cross_entropy</span><span class="p">(</span>
-                            <span class="n">pred_logits</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">),</span>
-                            <span class="n">future_targets</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span>
-                        <span class="p">)</span>
-                    <span class="p">)</span>
-
+        <span class="c1"># head with offset k at position t predicts targets[t + k]</span>
+        <span class="n">medusa_losses</span> <span class="o">=</span> <span class="p">[</span>
+            <span class="n">F</span><span class="o">.</span><span class="n">cross_entropy</span><span class="p">(</span>
+                <span class="n">head_logits</span><span class="p">[:,</span> <span class="p">:</span><span class="o">-</span><span class="n">offset</span><span class="p">]</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">),</span>
+                <span class="n">targets</span><span class="p">[:,</span> <span class="n">offset</span><span class="p">:]</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span>
+            <span class="p">)</span>
+            <span class="k">for</span> <span class="n">head_logits</span><span class="p">,</span> <span class="n">offset</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">outputs</span><span class="p">[</span><span class="s2">"medusa_logits"</span><span class="p">],</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">medusa_offsets</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">targets</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">&gt;</span> <span class="n">offset</span>
+        <span class="p">]</span>
         <span class="k">if</span> <span class="n">medusa_losses</span><span class="p">:</span>
             <span class="n">medusa_loss</span> <span class="o">=</span> <span class="nb">sum</span><span class="p">(</span><span class="n">medusa_losses</span><span class="p">)</span> <span class="o">/</span> <span class="nb">len</span><span class="p">(</span><span class="n">medusa_losses</span><span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="n">medusa_loss</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">base_logits</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
 
+        <span class="c1"># base_ce is already counted above, so only the weighted auxiliary term is added</span>
+        <span class="n">aux_loss</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">base_logits</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">multi_token_loss</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">aux_ce</span><span class="p">,</span> <span class="n">aux_metrics</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">multi_token_loss</span><span class="p">(</span><span class="n">base_logits</span><span class="p">,</span> <span class="n">targets</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">aux_ce</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">base_logits</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-            <span class="n">aux_metrics</span> <span class="o">=</span> <span class="p">{}</span>
+            <span class="n">aux_loss</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">multi_token_loss</span><span class="o">.</span><span class="n">loss_weight</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">multi_token_loss</span><span class="o">.</span><span class="n">auxiliary_loss</span><span class="p">(</span>
+                <span class="n">base_logits</span><span class="p">,</span> <span class="n">targets</span>
+            <span class="p">)</span>
 
-        <span class="n">total_loss</span> <span class="o">=</span> <span class="n">base_ce</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">medusa_loss_weight</span> <span class="o">*</span> <span class="n">medusa_loss</span> <span class="o">+</span> <span class="n">aux_ce</span>
+        <span class="n">total_loss</span> <span class="o">=</span> <span class="n">base_ce</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">medusa_loss_weight</span> <span class="o">*</span> <span class="n">medusa_loss</span> <span class="o">+</span> <span class="n">aux_loss</span>
 
         <span class="k">return</span> <span class="p">{</span>
             <span class="s2">"loss"</span><span class="p">:</span> <span class="n">total_loss</span><span class="p">,</span>
             <span class="s2">"base_ce"</span><span class="p">:</span> <span class="n">base_ce</span><span class="p">,</span>
             <span class="s2">"medusa_loss"</span><span class="p">:</span> <span class="n">medusa_loss</span><span class="p">,</span>
-            <span class="s2">"aux_loss"</span><span class="p">:</span> <span class="n">aux_ce</span><span class="p">,</span>
-            <span class="o">**</span><span class="n">aux_metrics</span><span class="p">,</span>
+            <span class="s2">"aux_loss"</span><span class="p">:</span> <span class="n">aux_loss</span><span class="p">,</span>
         <span class="p">}</span></div>
 </div>
 

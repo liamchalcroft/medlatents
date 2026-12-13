@@ -474,198 +474,575 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.diffusion.sedd</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""Score Entropy Discrete Diffusion (SEDD) and MDLM objectives.</span>
+<span></span><span class="sd">"""Masked and uniform discrete diffusion: SEDD and MDLM.</span>
 
-<span class="sd">SEDD models the probability ratio p(y|x)/p(x) instead of the full distribution,</span>
-<span class="sd">achieving 25-75% perplexity reduction while being theoretically principled.</span>
+<span class="sd">- ``SEDD``: score entropy discrete diffusion (Lou et al., ICML 2024). The network</span>
+<span class="sd">  outputs log concentration ratios ``log s(x_t)_y ~ log p_t(y) / p_t(x_t)``; training</span>
+<span class="sd">  minimises the denoising score entropy (DSE), an upper bound on -log p(x_0).</span>
+<span class="sd">  Absorbing and uniform graphs; log-linear and geometric noise; Euler (tau-leaping)</span>
+<span class="sd">  and analytic ("Tweedie") samplers. Follows the official implementation</span>
+<span class="sd">  (github.com/louaaron/Score-Entropy-Discrete-Diffusion).</span>
+<span class="sd">- ``MDLM``: masked diffusion language model (Sahoo et al., NeurIPS 2024) with the</span>
+<span class="sd">  SUBS parameterisation, the continuous-time Rao-Blackwellised NELBO and the</span>
+<span class="sd">  ancestral sampler with caching. The ``"cosine"`` schedule is MD4's (Shi et al., 2024).</span>
 
-<span class="sd">MDLM provides a Rao-Blackwellized objective for masked diffusion that eliminates</span>
-<span class="sd">variance from the discrete sampling process.</span>
+<span class="sd">Both take models ``model(x_t, t) -&gt; [B, L, C]`` (e.g. ``DiscreteDiT``; use</span>
+<span class="sd">``masked=True`` for absorbing/MDLM so ``C = vocab_size + 1``), with ``t`` in [0, 1]</span>
+<span class="sd">and t=0 the data. ``compute_loss`` returns the NELBO per token in nats (a Monte</span>
+<span class="sd">Carlo estimate over one t per sequence), so values are comparable across models.</span>
 
-<span class="sd">References:</span>
-<span class="sd">- "Discrete Diffusion Modeling by Estimating the Ratios of the Data Distribution" (ICML 2024 Best Paper)</span>
-<span class="sd">- "Simple and Effective Masked Diffusion Language Models" (arXiv:2406.07524)</span>
-<span class="sd">- "Score Entropy Discrete Diffusion" (arXiv:2310.16834)</span>
+<span class="sd">For an absorbing graph with ``posterior`` parameterisation SEDD's DSE reduces exactly</span>
+<span class="sd">to MDLM's NELBO, ``sigma(t) / (e^{sigma_bar(t)} - 1) * CE`` on masked tokens.</span>
 <span class="sd">"""</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">warnings</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">nn</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn.functional</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">F</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
+
+<span class="c1"># ---------------------------------------------------------------------------</span>
+<span class="c1"># Noise schedules: sigma_bar(t) = total noise, sigma(t) = d sigma_bar / dt.</span>
+
+<span class="n">_MAX_TOTAL_NOISE</span> <span class="o">=</span> <span class="mf">50.0</span>  <span class="c1"># e^{-50} ~ 2e-22: numerically "fully noised"</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">LogLinearNoise</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""``sigma_bar(t) = -log(1 - (1 - eps) t)``; masking probability ``(1 - eps) t``."""</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">eps</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-3</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="mf">0.0</span> <span class="o">&lt;=</span> <span class="n">eps</span> <span class="o">&lt;</span> <span class="mf">1.0</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"eps must be in [0, 1), got </span><span class="si">{</span><span class="n">eps</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">eps</span> <span class="o">=</span> <span class="n">eps</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">total</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">return</span> <span class="p">(</span><span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">log1p</span><span class="p">(</span><span class="o">-</span><span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">eps</span><span class="p">)</span> <span class="o">*</span> <span class="n">t</span><span class="p">))</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">max</span><span class="o">=</span><span class="n">_MAX_TOTAL_NOISE</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">rate</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">return</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">eps</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">eps</span><span class="p">)</span> <span class="o">*</span> <span class="n">t</span><span class="p">)</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="mf">1e-12</span><span class="p">)</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">GeometricNoise</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""``sigma_bar(t) = sigma_min^(1-t) sigma_max^t`` (SEDD's default for uniform graphs)."""</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">sigma_min</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-4</span><span class="p">,</span> <span class="n">sigma_max</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">20.0</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="mf">0.0</span> <span class="o">&lt;</span> <span class="n">sigma_min</span> <span class="o">&lt;</span> <span class="n">sigma_max</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"need 0 &lt; sigma_min &lt; sigma_max"</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">sigma_min</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">sigma_max</span> <span class="o">=</span> <span class="n">sigma_min</span><span class="p">,</span> <span class="n">sigma_max</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">total</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">sigma_min</span> <span class="o">**</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">t</span><span class="p">)</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">sigma_max</span><span class="o">**</span><span class="n">t</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">rate</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">total</span><span class="p">(</span><span class="n">t</span><span class="p">)</span> <span class="o">*</span> <span class="n">math</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">sigma_max</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">sigma_min</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_get_noise</span><span class="p">(</span><span class="n">noise</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="n">LogLinearNoise</span> <span class="o">|</span> <span class="n">GeometricNoise</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">LogLinearNoise</span> <span class="o">|</span> <span class="n">GeometricNoise</span><span class="p">:</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">noise</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
+        <span class="k">if</span> <span class="n">noise</span> <span class="o">==</span> <span class="s2">"loglinear"</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">LogLinearNoise</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">noise</span> <span class="o">==</span> <span class="s2">"geometric"</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">GeometricNoise</span><span class="p">()</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unknown noise schedule: </span><span class="si">{</span><span class="n">noise</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">noise</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_sample_categorical</span><span class="p">(</span><span class="n">probs</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Sample from unnormalised non-negative weights along the last dim."""</span>
+    <span class="n">probs</span> <span class="o">=</span> <span class="n">probs</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
+    <span class="n">gumbel</span> <span class="o">=</span> <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">rand_like</span><span class="p">(</span><span class="n">probs</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="mf">1e-10</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">)))</span>
+    <span class="k">return</span> <span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">log</span><span class="p">()</span> <span class="o">+</span> <span class="n">gumbel</span><span class="p">)</span><span class="o">.</span><span class="n">argmax</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_expand</span><span class="p">(</span><span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">like</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+    <span class="k">return</span> <span class="n">x</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">*</span><span class="p">([</span><span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="p">(</span><span class="n">like</span><span class="o">.</span><span class="n">ndim</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)))</span>
+
+
+<span class="c1"># ---------------------------------------------------------------------------</span>
+<span class="c1"># Graphs (forward CTMC generators Q, scaled by sigma(t)).</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">AbsorbingGraph</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Every token jumps to the mask state ``vocab_size`` at unit rate."""</span>
+
+    <span class="n">absorb</span> <span class="o">=</span> <span class="kc">True</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">=</span> <span class="n">vocab_size</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">dim</span> <span class="o">=</span> <span class="n">vocab_size</span> <span class="o">+</span> <span class="mi">1</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span> <span class="o">=</span> <span class="n">vocab_size</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">sample_limit</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">shape</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">],</span> <span class="n">device</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">(</span><span class="n">shape</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">q_sample</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">sigma_bar</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="n">move</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">x_0</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="p">)</span> <span class="o">&lt;</span> <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="o">-</span><span class="n">_expand</span><span class="p">(</span><span class="n">sigma_bar</span><span class="p">,</span> <span class="n">x_0</span><span class="p">))</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">move</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span><span class="p">,</span> <span class="n">x_0</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">score_entropy</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">log_score</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">sigma_bar</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Per-token sum over y != x_t of ``Q(x_t, y)[s_y - a_y log s_y + K(a_y)]``.</span>
+
+<span class="sd">        Only masked tokens contribute; for them ``a_y = 1 / (e^{sigma_bar} - 1)`` at</span>
+<span class="sd">        ``y = x_0`` and 0 otherwise.</span>
+<span class="sd">        """</span>
+        <span class="n">masked</span> <span class="o">=</span> <span class="n">x_t</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span>
+        <span class="n">ratio</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">/</span> <span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="n">_expand</span><span class="p">(</span><span class="n">sigma_bar</span><span class="p">,</span> <span class="n">x_t</span><span class="p">))</span><span class="o">.</span><span class="n">expand_as</span><span class="p">(</span><span class="n">x_t</span><span class="p">)</span>
+        <span class="n">pos</span> <span class="o">=</span> <span class="n">log_score</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">]</span><span class="o">.</span><span class="n">exp</span><span class="p">()</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">neg</span> <span class="o">=</span> <span class="n">ratio</span> <span class="o">*</span> <span class="n">log_score</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x_0</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">const</span> <span class="o">=</span> <span class="n">ratio</span> <span class="o">*</span> <span class="p">(</span><span class="n">ratio</span><span class="o">.</span><span class="n">log</span><span class="p">()</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">masked</span><span class="p">,</span> <span class="n">pos</span> <span class="o">-</span> <span class="n">neg</span> <span class="o">+</span> <span class="n">const</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">pos</span><span class="p">))</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">transp_rate</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Column ``x_t`` of Q: rates into ``x_t`` from every y, with -total on the diagonal."""</span>
+        <span class="n">edge</span> <span class="o">=</span> <span class="o">-</span><span class="n">F</span><span class="o">.</span><span class="n">one_hot</span><span class="p">(</span><span class="n">x_t</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
+        <span class="n">edge</span><span class="p">[</span><span class="n">x_t</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span><span class="p">]</span> <span class="o">+=</span> <span class="mi">1</span>
+        <span class="k">return</span> <span class="n">edge</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">transp_transition</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">sigma</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""``exp(sigma Q)[y, x_t]`` for every y."""</span>
+        <span class="n">sigma</span> <span class="o">=</span> <span class="n">_expand</span><span class="p">(</span><span class="n">sigma</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">edge</span> <span class="o">=</span> <span class="p">(</span><span class="o">-</span><span class="n">sigma</span><span class="p">)</span><span class="o">.</span><span class="n">exp</span><span class="p">()</span> <span class="o">*</span> <span class="n">F</span><span class="o">.</span><span class="n">one_hot</span><span class="p">(</span><span class="n">x_t</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
+        <span class="n">edge</span> <span class="o">=</span> <span class="n">edge</span> <span class="o">+</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+            <span class="p">(</span><span class="n">x_t</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span><span class="p">)</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="o">-</span><span class="n">sigma</span><span class="p">),</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">sigma</span><span class="p">)</span>
+        <span class="p">)</span>
+        <span class="k">return</span> <span class="n">edge</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">staggered_score</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">score</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">dsigma</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""``exp(-dsigma Q) s`` (the score propagated back by ``dsigma``)."""</span>
+        <span class="n">dsigma</span> <span class="o">=</span> <span class="n">_expand</span><span class="p">(</span><span class="n">dsigma</span><span class="p">,</span> <span class="n">score</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="mi">0</span><span class="p">])</span>
+        <span class="n">extra</span> <span class="o">=</span> <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="n">dsigma</span><span class="p">)</span> <span class="o">*</span> <span class="n">score</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">score</span> <span class="o">=</span> <span class="n">score</span> <span class="o">*</span> <span class="n">dsigma</span><span class="o">.</span><span class="n">exp</span><span class="p">()</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">score</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">+=</span> <span class="n">extra</span>
+        <span class="k">return</span> <span class="n">score</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">UniformGraph</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Every token jumps to a uniformly random token at rate 1 (``Q = 11^T / N - I``)."""</span>
+
+    <span class="n">absorb</span> <span class="o">=</span> <span class="kc">False</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">=</span> <span class="n">vocab_size</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">dim</span> <span class="o">=</span> <span class="n">vocab_size</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span> <span class="o">=</span> <span class="kc">None</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">sample_limit</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">shape</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">],</span> <span class="n">device</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">randint</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">,</span> <span class="n">shape</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">q_sample</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">sigma_bar</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="n">move</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">x_0</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="p">)</span> <span class="o">&lt;</span> <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="o">-</span><span class="n">_expand</span><span class="p">(</span><span class="n">sigma_bar</span><span class="p">,</span> <span class="n">x_0</span><span class="p">))</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">move</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">randint_like</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">),</span> <span class="n">x_0</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">score_entropy</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">log_score</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">sigma_bar</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Per-token ``(1/N) sum_{y != x_t} [s_y - a_y log s_y + K(a_y)]``.</span>
+
+<span class="sd">        With ``e = e^{sigma_bar} - 1``: if ``x_t = x_0`` every ``a_y = e / (e + N)``;</span>
+<span class="sd">        otherwise ``a_{x_0} = 1 + N / e`` and ``a_y = 1`` for the other ``N - 2`` states.</span>
+<span class="sd">        """</span>
+        <span class="n">n</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span>
+        <span class="n">em1</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="n">_expand</span><span class="p">(</span><span class="n">sigma_bar</span><span class="p">,</span> <span class="n">x_t</span><span class="p">))</span><span class="o">.</span><span class="n">expand_as</span><span class="p">(</span><span class="n">x_t</span><span class="p">)</span>
+        <span class="n">same</span> <span class="o">=</span> <span class="n">x_t</span> <span class="o">==</span> <span class="n">x_0</span>
+        <span class="n">score_xt</span> <span class="o">=</span> <span class="n">log_score</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x_t</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">score_x0</span> <span class="o">=</span> <span class="n">log_score</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x_0</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+
+        <span class="n">pos</span> <span class="o">=</span> <span class="p">(</span><span class="n">log_score</span><span class="o">.</span><span class="n">exp</span><span class="p">()</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span> <span class="o">-</span> <span class="n">score_xt</span><span class="o">.</span><span class="n">exp</span><span class="p">())</span> <span class="o">/</span> <span class="n">n</span>
+        <span class="n">sum_log</span> <span class="o">=</span> <span class="p">(</span><span class="n">log_score</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span> <span class="o">-</span> <span class="n">score_xt</span><span class="p">)</span> <span class="o">/</span> <span class="n">n</span>  <span class="c1"># (1/N) sum_{y != x_t} log s_y</span>
+        <span class="n">ratio_same</span> <span class="o">=</span> <span class="n">em1</span> <span class="o">/</span> <span class="p">(</span><span class="n">em1</span> <span class="o">+</span> <span class="n">n</span><span class="p">)</span>
+        <span class="n">neg</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">same</span><span class="p">,</span> <span class="n">ratio_same</span> <span class="o">*</span> <span class="n">sum_log</span><span class="p">,</span> <span class="n">sum_log</span> <span class="o">+</span> <span class="n">score_x0</span> <span class="o">/</span> <span class="n">em1</span><span class="p">)</span>
+
+        <span class="k">def</span><span class="w"> </span><span class="nf">k</span><span class="p">(</span><span class="n">a</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">a</span> <span class="o">*</span> <span class="p">(</span><span class="n">a</span><span class="o">.</span><span class="n">log</span><span class="p">()</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
+
+        <span class="n">const</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">same</span><span class="p">,</span> <span class="p">(</span><span class="n">n</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span> <span class="o">/</span> <span class="n">n</span> <span class="o">*</span> <span class="n">k</span><span class="p">(</span><span class="n">ratio_same</span><span class="p">),</span> <span class="p">(</span><span class="n">k</span><span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="n">n</span> <span class="o">/</span> <span class="n">em1</span><span class="p">)</span> <span class="o">-</span> <span class="p">(</span><span class="n">n</span> <span class="o">-</span> <span class="mi">2</span><span class="p">))</span> <span class="o">/</span> <span class="n">n</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">pos</span> <span class="o">-</span> <span class="n">neg</span> <span class="o">+</span> <span class="n">const</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">transp_rate</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="n">edge</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="o">*</span><span class="n">x_t</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">),</span> <span class="mf">1.0</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_t</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">edge</span><span class="o">.</span><span class="n">scatter</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x_t</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="o">-</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dim</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">transp_transition</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">sigma</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="n">sigma</span> <span class="o">=</span> <span class="n">_expand</span><span class="p">(</span><span class="n">sigma</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">trans</span> <span class="o">=</span> <span class="p">(</span><span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="o">-</span><span class="n">sigma</span><span class="p">)</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">)</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="o">*</span><span class="n">x_t</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">)</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
+        <span class="n">trans</span> <span class="o">=</span> <span class="n">trans</span><span class="o">.</span><span class="n">scatter</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x_t</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="mf">0.0</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">trans</span><span class="o">.</span><span class="n">scatter</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x_t</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="mi">1</span> <span class="o">-</span> <span class="n">trans</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">))</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">staggered_score</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">score</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">dsigma</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="n">epow</span> <span class="o">=</span> <span class="p">(</span><span class="o">-</span><span class="n">_expand</span><span class="p">(</span><span class="n">dsigma</span><span class="p">,</span> <span class="n">score</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="mi">0</span><span class="p">]))</span><span class="o">.</span><span class="n">exp</span><span class="p">()</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="k">return</span> <span class="p">(</span><span class="n">epow</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dim</span> <span class="o">*</span> <span class="n">epow</span><span class="p">)</span> <span class="o">*</span> <span class="n">score</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span> <span class="o">+</span> <span class="n">score</span> <span class="o">/</span> <span class="n">epow</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">prior_kl</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">sigma_bar_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""KL(p_1(. | x_0) || Uniform) per token (independent of x_0)."""</span>
+        <span class="n">n</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span>
+        <span class="n">keep</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="n">sigma_bar_1</span><span class="p">)</span>
+        <span class="n">p_same</span> <span class="o">=</span> <span class="n">keep</span> <span class="o">+</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">keep</span><span class="p">)</span> <span class="o">/</span> <span class="n">n</span>
+        <span class="n">p_other</span> <span class="o">=</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">keep</span><span class="p">)</span> <span class="o">/</span> <span class="n">n</span>
+        <span class="n">kl</span> <span class="o">=</span> <span class="n">p_same</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">p_same</span> <span class="o">*</span> <span class="n">n</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">kl</span> <span class="o">+</span> <span class="p">(</span><span class="n">n</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span> <span class="o">*</span> <span class="n">p_other</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">((</span><span class="n">p_other</span> <span class="o">*</span> <span class="n">n</span><span class="p">)</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="mf">1e-30</span><span class="p">))</span>
+
+
+<span class="c1"># ---------------------------------------------------------------------------</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_model_call</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+    <span class="k">return</span> <span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">SEDD</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Score entropy discrete diffusion (Lou et al., 2024).</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        vocab_size: Number of data tokens ``V``. Absorbing graphs add mask id ``V``.</span>
+<span class="sd">        graph: ``"absorbing"`` or ``"uniform"``.</span>
+<span class="sd">        noise: ``"loglinear"`` (default for absorbing), ``"geometric"`` (default for</span>
+<span class="sd">            uniform) or a noise object.</span>
+<span class="sd">        absorbing_param: For absorbing graphs, how network outputs map to log-scores at</span>
+<span class="sd">            masked positions. ``"posterior"``: ``log_softmax`` over data tokens minus</span>
+<span class="sd">            ``log(e^{sigma_bar} - 1)``, i.e. the network predicts p(x_0 | x_t) and the</span>
+<span class="sd">            score is exact for an exact posterior. ``"scaled"``: the official code,</span>
+<span class="sd">            ``logits - log(e^{sigma_bar} - 1) - log V`` without normalisation.</span>
+<span class="sd">        t_min: Training times are drawn from ``U(t_min, 1)``.</span>
+<span class="sd">    """</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span>
+        <span class="n">vocab_size</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
+        <span class="n">graph</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"absorbing"</span><span class="p">,</span>
+        <span class="n">noise</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="n">LogLinearNoise</span> <span class="o">|</span> <span class="n">GeometricNoise</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">absorbing_param</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"posterior"</span><span class="p">,</span>
+        <span class="n">t_min</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-4</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">graph</span> <span class="o">==</span> <span class="s2">"absorbing"</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">graph</span> <span class="o">=</span> <span class="n">AbsorbingGraph</span><span class="p">(</span><span class="n">vocab_size</span><span class="p">)</span>
+        <span class="k">elif</span> <span class="n">graph</span> <span class="o">==</span> <span class="s2">"uniform"</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">graph</span> <span class="o">=</span> <span class="n">UniformGraph</span><span class="p">(</span><span class="n">vocab_size</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unknown graph: </span><span class="si">{</span><span class="n">graph</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">absorbing_param</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">{</span><span class="s2">"posterior"</span><span class="p">,</span> <span class="s2">"scaled"</span><span class="p">}:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unknown absorbing_param: </span><span class="si">{</span><span class="n">absorbing_param</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">noise</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">noise</span> <span class="o">=</span> <span class="s2">"loglinear"</span> <span class="k">if</span> <span class="n">graph</span> <span class="o">==</span> <span class="s2">"absorbing"</span> <span class="k">else</span> <span class="s2">"geometric"</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">noise</span> <span class="o">=</span> <span class="n">_get_noise</span><span class="p">(</span><span class="n">noise</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">=</span> <span class="n">vocab_size</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">num_classes</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">dim</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">mask_token</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">absorbing_param</span> <span class="o">=</span> <span class="n">absorbing_param</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">t_min</span> <span class="o">=</span> <span class="n">t_min</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">q_sample</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">q_sample</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">noise</span><span class="o">.</span><span class="n">total</span><span class="p">(</span><span class="n">t</span><span class="p">))</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">log_score</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">model</span><span class="p">,</span> <span class="n">x_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Log-scores ``[B, L, dim]``; the entry at ``x_t`` itself is 0 (ratio 1).</span>
+
+<span class="sd">        For absorbing graphs only the first ``vocab_size`` outputs are used (a</span>
+<span class="sd">        ``DiscreteDiT(masked=True)`` returns exactly these); the mask entry is 0.</span>
+<span class="sd">        """</span>
+        <span class="n">logits</span> <span class="o">=</span> <span class="n">_model_call</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="p">)[</span><span class="o">...</span><span class="p">,</span> <span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">dim</span><span class="p">]</span>
+        <span class="n">sigma_bar</span> <span class="o">=</span> <span class="n">_expand</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">noise</span><span class="o">.</span><span class="n">total</span><span class="p">(</span><span class="n">t</span><span class="p">),</span> <span class="n">logits</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">absorb</span><span class="p">:</span>
+            <span class="n">v</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span>
+            <span class="n">log_em1</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="n">sigma_bar</span><span class="p">))</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">absorbing_param</span> <span class="o">==</span> <span class="s2">"posterior"</span><span class="p">:</span>
+                <span class="n">data</span> <span class="o">=</span> <span class="n">logits</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="p">:</span><span class="n">v</span><span class="p">]</span><span class="o">.</span><span class="n">log_softmax</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span> <span class="o">-</span> <span class="n">log_em1</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">data</span> <span class="o">=</span> <span class="n">logits</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="p">:</span><span class="n">v</span><span class="p">]</span> <span class="o">-</span> <span class="n">log_em1</span> <span class="o">-</span> <span class="n">math</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">v</span><span class="p">)</span>
+            <span class="n">logits</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">data</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">data</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="p">:</span><span class="mi">1</span><span class="p">])],</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">logits</span><span class="o">.</span><span class="n">scatter</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x_t</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="mf">0.0</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">compute_loss</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">model</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="n">reduction</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"mean"</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""DSE loss: ``sigma(t) * score_entropy`` per token, in nats.</span>
+
+<span class="sd">        ``reduction="none"`` returns ``[B, L]``. Its expectation over t ~ U(0, 1) plus</span>
+<span class="sd">        ``prior_term()`` upper-bounds -log p(x_0) per token.</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="n">t</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">t_min</span> <span class="o">+</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">t_min</span><span class="p">)</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">x_0</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="n">x_t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">q_sample</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+        <span class="n">log_score</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">log_score</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+        <span class="n">entropy</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">score_entropy</span><span class="p">(</span><span class="n">log_score</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">noise</span><span class="o">.</span><span class="n">total</span><span class="p">(</span><span class="n">t</span><span class="p">),</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">x_0</span><span class="p">)</span>
+        <span class="n">loss</span> <span class="o">=</span> <span class="n">_expand</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">noise</span><span class="o">.</span><span class="n">rate</span><span class="p">(</span><span class="n">t</span><span class="p">),</span> <span class="n">entropy</span><span class="p">)</span> <span class="o">*</span> <span class="n">entropy</span>
+        <span class="k">if</span> <span class="n">reduction</span> <span class="o">==</span> <span class="s2">"none"</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">loss</span>
+        <span class="k">if</span> <span class="n">reduction</span> <span class="o">==</span> <span class="s2">"sum"</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">loss</span><span class="o">.</span><span class="n">sum</span><span class="p">()</span>
+        <span class="k">return</span> <span class="n">loss</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">prior_term</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Per-token KL(p_1(. | x_0) || base). Zero for absorbing graphs only when</span>
+<span class="sd">        ``sigma_bar(1) = inf`` (log-linear with ``eps=0``); with ``eps &gt; 0`` the</span>
+<span class="sd">        missing term, at most ``eps * log V``, is omitted."""</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">absorb</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">((),</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">prior_kl</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">noise</span><span class="o">.</span><span class="n">total</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">ones</span><span class="p">((),</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)))</span>
+
+    <span class="nd">@torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">()</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">nelbo</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">model</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">num_t</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">16</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Per-sequence NELBO per token in nats ``[B]``, using ``num_t`` stratified times."""</span>
+        <span class="n">b</span> <span class="o">=</span> <span class="n">x_0</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+        <span class="n">total</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">b</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="n">u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">b</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">k</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_t</span><span class="p">):</span>
+            <span class="n">t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">t_min</span> <span class="o">+</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">t_min</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="n">k</span> <span class="o">+</span> <span class="n">u</span><span class="p">)</span> <span class="o">/</span> <span class="n">num_t</span>
+            <span class="n">total</span> <span class="o">+=</span> <span class="bp">self</span><span class="o">.</span><span class="n">compute_loss</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x_0</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">reduction</span><span class="o">=</span><span class="s2">"none"</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="k">return</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">t_min</span><span class="p">)</span> <span class="o">*</span> <span class="n">total</span> <span class="o">/</span> <span class="n">num_t</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">prior_term</span><span class="p">(</span><span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+
+    <span class="nd">@torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">()</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">sample</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span>
+        <span class="n">model</span><span class="p">,</span>
+        <span class="n">shape</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">],</span>
+        <span class="n">num_steps</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">128</span><span class="p">,</span>
+        <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"tweedie"</span><span class="p">,</span>
+        <span class="n">eps</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
+        <span class="n">denoise</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+        <span class="n">device</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Sample ``shape`` tokens by integrating the reverse CTMC from t=1 to ``eps``.</span>
+
+<span class="sd">        ``method="euler"`` is SEDD's Euler / tau-leaping step (each token jumps with</span>
+<span class="sd">        probabilities ``dt * sigma(t) * Q(y, x_t) s_y``); ``"tweedie"`` is the analytic</span>
+<span class="sd">        step ``exp(-dsigma Q) s * exp(dsigma Q)[., x_t]``. ``denoise`` finishes with</span>
+<span class="sd">        an analytic step from ``eps`` to 0 (never emitting the mask token).</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="n">method</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">{</span><span class="s2">"euler"</span><span class="p">,</span> <span class="s2">"tweedie"</span><span class="p">}:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unknown method: </span><span class="si">{</span><span class="n">method</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">device</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">device</span> <span class="o">=</span> <span class="nb">next</span><span class="p">(</span><span class="n">model</span><span class="o">.</span><span class="n">parameters</span><span class="p">())</span><span class="o">.</span><span class="n">device</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">)</span> <span class="k">else</span> <span class="s2">"cpu"</span>
+        <span class="n">was_training</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="s2">"training"</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">was_training</span><span class="p">:</span>
+            <span class="n">model</span><span class="o">.</span><span class="n">eval</span><span class="p">()</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">x</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">sample_limit</span><span class="p">(</span><span class="n">shape</span><span class="p">,</span> <span class="n">device</span><span class="p">)</span>
+            <span class="n">times</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">linspace</span><span class="p">(</span><span class="mf">1.0</span><span class="p">,</span> <span class="n">eps</span><span class="p">,</span> <span class="n">num_steps</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+            <span class="n">ones</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+            <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_steps</span><span class="p">):</span>
+                <span class="n">t</span><span class="p">,</span> <span class="n">s</span> <span class="o">=</span> <span class="n">times</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">*</span> <span class="n">ones</span><span class="p">,</span> <span class="n">times</span><span class="p">[</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="n">ones</span>
+                <span class="n">score</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">log_score</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span><span class="o">.</span><span class="n">exp</span><span class="p">()</span>
+                <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">"euler"</span><span class="p">:</span>
+                    <span class="n">rate</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">transp_rate</span><span class="p">(</span><span class="n">x</span><span class="p">)</span> <span class="o">*</span> <span class="n">score</span>
+                    <span class="n">rate</span> <span class="o">=</span> <span class="n">rate</span><span class="o">.</span><span class="n">scatter</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="mf">0.0</span><span class="p">)</span>
+                    <span class="n">rate</span> <span class="o">=</span> <span class="n">rate</span><span class="o">.</span><span class="n">scatter</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="o">-</span><span class="n">rate</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">))</span>
+                    <span class="n">dt</span> <span class="o">=</span> <span class="p">(</span><span class="n">t</span> <span class="o">-</span> <span class="n">s</span><span class="p">)</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">noise</span><span class="o">.</span><span class="n">rate</span><span class="p">(</span><span class="n">t</span><span class="p">)</span>
+                    <span class="n">probs</span> <span class="o">=</span> <span class="p">(</span>
+                        <span class="n">F</span><span class="o">.</span><span class="n">one_hot</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">dim</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">()</span> <span class="o">+</span> <span class="n">_expand</span><span class="p">(</span><span class="n">dt</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span> <span class="o">*</span> <span class="n">rate</span>
+                    <span class="p">)</span>
+                <span class="k">else</span><span class="p">:</span>
+                    <span class="n">dsigma</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">noise</span><span class="o">.</span><span class="n">total</span><span class="p">(</span><span class="n">t</span><span class="p">)</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">noise</span><span class="o">.</span><span class="n">total</span><span class="p">(</span><span class="n">s</span><span class="p">)</span>
+                    <span class="n">probs</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">staggered_score</span><span class="p">(</span>
+                        <span class="n">score</span><span class="p">,</span> <span class="n">dsigma</span>
+                    <span class="p">)</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">transp_transition</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">dsigma</span><span class="p">)</span>
+                <span class="n">x</span> <span class="o">=</span> <span class="n">_sample_categorical</span><span class="p">(</span><span class="n">probs</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">denoise</span><span class="p">:</span>
+                <span class="n">t</span> <span class="o">=</span> <span class="n">times</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="n">ones</span>
+                <span class="n">sigma</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">noise</span><span class="o">.</span><span class="n">total</span><span class="p">(</span><span class="n">t</span><span class="p">)</span>
+                <span class="n">score</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">log_score</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span><span class="o">.</span><span class="n">exp</span><span class="p">()</span>
+                <span class="n">probs</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">staggered_score</span><span class="p">(</span><span class="n">score</span><span class="p">,</span> <span class="n">sigma</span><span class="p">)</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">transp_transition</span><span class="p">(</span>
+                    <span class="n">x</span><span class="p">,</span> <span class="n">sigma</span>
+                <span class="p">)</span>
+                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">absorb</span><span class="p">:</span>
+                    <span class="n">probs</span> <span class="o">=</span> <span class="n">probs</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">]</span>
+                <span class="n">x</span> <span class="o">=</span> <span class="n">_sample_categorical</span><span class="p">(</span><span class="n">probs</span><span class="p">)</span>
+        <span class="k">finally</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">was_training</span><span class="p">:</span>
+                <span class="n">model</span><span class="o">.</span><span class="n">train</span><span class="p">()</span>
+        <span class="k">return</span> <span class="n">x</span>
+
+
+<span class="c1"># ---------------------------------------------------------------------------</span>
+<span class="c1"># MDLM</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">MDLM</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Masked diffusion LM (Sahoo et al., 2024) with the SUBS parameterisation.</span>
+
+<span class="sd">    ``alpha(t)`` is the probability a token is still unmasked at time t:</span>
+<span class="sd">    ``"loglinear"``: ``1 - (1 - eps) t`` (MDLM); ``"linear"``: ``1 - t``;</span>
+<span class="sd">    ``"cosine"``: ``1 - cos(pi/2 (1 - t))`` (MD4).</span>
+
+<span class="sd">    SUBS: the mask logit is set to ``-inf`` and unmasked tokens are copied, so</span>
+<span class="sd">    ``p_theta(x_0 | x_t)`` is a distribution over data tokens.</span>
+<span class="sd">    """</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">schedule</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"loglinear"</span><span class="p">,</span> <span class="n">eps</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-3</span><span class="p">,</span> <span class="n">t_min</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-4</span>
+    <span class="p">):</span>
+        <span class="k">if</span> <span class="n">schedule</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">{</span><span class="s2">"loglinear"</span><span class="p">,</span> <span class="s2">"linear"</span><span class="p">,</span> <span class="s2">"cosine"</span><span class="p">}:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unknown schedule: </span><span class="si">{</span><span class="n">schedule</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">=</span> <span class="n">vocab_size</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">num_classes</span> <span class="o">=</span> <span class="n">vocab_size</span> <span class="o">+</span> <span class="mi">1</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span> <span class="o">=</span> <span class="n">vocab_size</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">schedule</span> <span class="o">=</span> <span class="n">schedule</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">eps</span> <span class="o">=</span> <span class="n">eps</span> <span class="k">if</span> <span class="n">schedule</span> <span class="o">==</span> <span class="s2">"loglinear"</span> <span class="k">else</span> <span class="mf">0.0</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">t_min</span> <span class="o">=</span> <span class="n">t_min</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">alpha</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">schedule</span> <span class="o">==</span> <span class="s2">"cosine"</span><span class="p">:</span>
+            <span class="k">return</span> <span class="mi">1</span> <span class="o">-</span> <span class="n">torch</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">math</span><span class="o">.</span><span class="n">pi</span> <span class="o">/</span> <span class="mi">2</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">t</span><span class="p">))</span>
+        <span class="k">return</span> <span class="mi">1</span> <span class="o">-</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">eps</span><span class="p">)</span> <span class="o">*</span> <span class="n">t</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">d_alpha</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">schedule</span> <span class="o">==</span> <span class="s2">"cosine"</span><span class="p">:</span>
+            <span class="k">return</span> <span class="o">-</span><span class="n">math</span><span class="o">.</span><span class="n">pi</span> <span class="o">/</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="n">math</span><span class="o">.</span><span class="n">pi</span> <span class="o">/</span> <span class="mi">2</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">t</span><span class="p">))</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="o">-</span><span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">eps</span><span class="p">))</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">q_sample</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="n">masked</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">x_0</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="p">)</span> <span class="o">&gt;=</span> <span class="n">_expand</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">alpha</span><span class="p">(</span><span class="n">t</span><span class="p">),</span> <span class="n">x_0</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">masked</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span><span class="p">,</span> <span class="n">x_0</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">subs_log_probs</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">logits</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""SUBS log p(x_0 | x_t) over data tokens ``[B, L, V]``."""</span>
+        <span class="n">log_p</span> <span class="o">=</span> <span class="n">logits</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">]</span><span class="o">.</span><span class="n">float</span><span class="p">()</span><span class="o">.</span><span class="n">log_softmax</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">carry</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">log_p</span><span class="p">,</span> <span class="o">-</span><span class="mf">1e9</span><span class="p">)</span><span class="o">.</span><span class="n">scatter</span><span class="p">(</span>
+            <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x_t</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">max</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="mf">0.0</span>
+        <span class="p">)</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">((</span><span class="n">x_t</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span><span class="p">)</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="n">log_p</span><span class="p">,</span> <span class="n">carry</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">compute_loss</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">model</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span> <span class="n">reduction</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"mean"</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Continuous-time NELBO per token in nats:</span>
+<span class="sd">        ``alpha'(t) / (1 - alpha(t)) * log p_theta(x_0 | x_t)`` on masked tokens."""</span>
+        <span class="k">if</span> <span class="n">t</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">t_min</span> <span class="o">+</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">t_min</span><span class="p">)</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">x_0</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="n">x_t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">q_sample</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+        <span class="n">log_p</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">subs_log_probs</span><span class="p">(</span><span class="n">_model_call</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="p">),</span> <span class="n">x_t</span><span class="p">)</span>
+        <span class="n">nll</span> <span class="o">=</span> <span class="o">-</span><span class="n">log_p</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x_0</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">weight</span> <span class="o">=</span> <span class="o">-</span><span class="bp">self</span><span class="o">.</span><span class="n">d_alpha</span><span class="p">(</span><span class="n">t</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">alpha</span><span class="p">(</span><span class="n">t</span><span class="p">))</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="mf">1e-12</span><span class="p">)</span>
+        <span class="n">loss</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+            <span class="n">x_t</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span><span class="p">,</span> <span class="n">_expand</span><span class="p">(</span><span class="n">weight</span><span class="p">,</span> <span class="n">nll</span><span class="p">)</span> <span class="o">*</span> <span class="n">nll</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">nll</span><span class="p">)</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="n">reduction</span> <span class="o">==</span> <span class="s2">"none"</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">loss</span>
+        <span class="k">if</span> <span class="n">reduction</span> <span class="o">==</span> <span class="s2">"sum"</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">loss</span><span class="o">.</span><span class="n">sum</span><span class="p">()</span>
+        <span class="k">return</span> <span class="n">loss</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
+
+    <span class="nd">@torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">()</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">nelbo</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">model</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">num_t</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">16</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Per-sequence NELBO per token in nats ``[B]`` (stratified over t).</span>
+
+<span class="sd">        With ``schedule="loglinear"`` and ``eps &gt; 0``, tokens unmasked at t=1</span>
+<span class="sd">        (probability ``eps``) are not accounted for; the omitted term is at most</span>
+<span class="sd">        ``eps * log V``.</span>
+<span class="sd">        """</span>
+        <span class="n">b</span> <span class="o">=</span> <span class="n">x_0</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+        <span class="n">total</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">b</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="n">u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">b</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">k</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_t</span><span class="p">):</span>
+            <span class="n">t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">t_min</span> <span class="o">+</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">t_min</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="n">k</span> <span class="o">+</span> <span class="n">u</span><span class="p">)</span> <span class="o">/</span> <span class="n">num_t</span>
+            <span class="n">total</span> <span class="o">+=</span> <span class="bp">self</span><span class="o">.</span><span class="n">compute_loss</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x_0</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">reduction</span><span class="o">=</span><span class="s2">"none"</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="k">return</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">t_min</span><span class="p">)</span> <span class="o">*</span> <span class="n">total</span> <span class="o">/</span> <span class="n">num_t</span>
+
+    <span class="nd">@torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">()</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">sample</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span>
+        <span class="n">model</span><span class="p">,</span>
+        <span class="n">shape</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">],</span>
+        <span class="n">num_steps</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">128</span><span class="p">,</span>
+        <span class="n">cache</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+        <span class="n">temperature</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1.0</span><span class="p">,</span>
+        <span class="n">device</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Ancestral sampling from t=1 to 0.</span>
+
+<span class="sd">        From t to s a masked token becomes y with probability</span>
+<span class="sd">        ``(alpha_s - alpha_t) / (1 - alpha_t) * p_theta(y | x_t)`` and stays masked</span>
+<span class="sd">        otherwise. With ``cache=True`` the model is re-evaluated only after some token</span>
+<span class="sd">        changed; this is exact only for denoisers that ignore t (MDLM's default).</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="n">device</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">device</span> <span class="o">=</span> <span class="nb">next</span><span class="p">(</span><span class="n">model</span><span class="o">.</span><span class="n">parameters</span><span class="p">())</span><span class="o">.</span><span class="n">device</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">)</span> <span class="k">else</span> <span class="s2">"cpu"</span>
+        <span class="n">was_training</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="s2">"training"</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">was_training</span><span class="p">:</span>
+            <span class="n">model</span><span class="o">.</span><span class="n">eval</span><span class="p">()</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">x</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">(</span><span class="n">shape</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+            <span class="n">times</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">linspace</span><span class="p">(</span><span class="mf">1.0</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">,</span> <span class="n">num_steps</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+            <span class="n">ones</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+            <span class="n">p_x0</span> <span class="o">=</span> <span class="kc">None</span>
+            <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_steps</span><span class="p">):</span>
+                <span class="n">t</span><span class="p">,</span> <span class="n">s</span> <span class="o">=</span> <span class="n">times</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">*</span> <span class="n">ones</span><span class="p">,</span> <span class="n">times</span><span class="p">[</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="n">ones</span>
+                <span class="k">if</span> <span class="n">p_x0</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">cache</span><span class="p">:</span>
+                    <span class="n">logits</span> <span class="o">=</span> <span class="n">_model_call</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span> <span class="o">/</span> <span class="n">temperature</span>
+                    <span class="n">p_x0</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">subs_log_probs</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">exp</span><span class="p">()</span>
+                <span class="n">a_t</span><span class="p">,</span> <span class="n">a_s</span> <span class="o">=</span> <span class="n">_expand</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">alpha</span><span class="p">(</span><span class="n">t</span><span class="p">),</span> <span class="n">x</span><span class="p">),</span> <span class="n">_expand</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">alpha</span><span class="p">(</span><span class="n">s</span><span class="p">),</span> <span class="n">x</span><span class="p">)</span>
+                <span class="n">unmask</span> <span class="o">=</span> <span class="p">((</span><span class="n">a_s</span> <span class="o">-</span> <span class="n">a_t</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">a_t</span><span class="p">))</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+                <span class="n">probs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">p_x0</span> <span class="o">*</span> <span class="n">unmask</span><span class="p">,</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">unmask</span><span class="p">)</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="o">*</span><span class="n">shape</span><span class="p">,</span> <span class="mi">1</span><span class="p">)],</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+                <span class="n">x_new</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">x</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span><span class="p">,</span> <span class="n">_sample_categorical</span><span class="p">(</span><span class="n">probs</span><span class="p">),</span> <span class="n">x</span><span class="p">)</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">equal</span><span class="p">(</span><span class="n">x_new</span><span class="p">,</span> <span class="n">x</span><span class="p">):</span>
+                    <span class="n">p_x0</span> <span class="o">=</span> <span class="kc">None</span>
+                <span class="n">x</span> <span class="o">=</span> <span class="n">x_new</span>
+        <span class="k">finally</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">was_training</span><span class="p">:</span>
+                <span class="n">model</span><span class="o">.</span><span class="n">train</span><span class="p">()</span>
+        <span class="k">return</span> <span class="n">x</span>
 
 
 <div class="viewcode-block" id="SEDDLoss">
 <a class="viewcode-back" href="../../../api/diffusion.html#medlatents.diffusion.SEDDLoss">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">SEDDLoss</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Score Entropy Discrete Diffusion loss.</span>
+<span class="w">    </span><span class="sd">"""``nn.Module`` wrapper around ``SEDD`` DSE for an externally sampled ``x_t``.</span>
 
-<span class="sd">    SEDD models the ratio score: s(x) = log(p(y)/p(x)) for all y ≠ x,</span>
-<span class="sd">    instead of modeling the full distribution. This is more efficient</span>
-<span class="sd">    because we only need to predict K-1 values instead of K.</span>
-
-<span class="sd">    The key insight is that for discrete diffusion, we can decompose:</span>
-<span class="sd">        L_SEDD = E_t,x [sum_{y≠x} q(y|x,t) * (s(y,x) - log(q(x|y,t)/q(y|x,t)))^2]</span>
-
-<span class="sd">    Where s(y,x) = log(p(y)/p(x)) is the ratio score we're learning.</span>
-
-<span class="sd">    Reference:</span>
-<span class="sd">        Lou et al., "Discrete Diffusion Modeling by Estimating the Ratios</span>
-<span class="sd">        of the Data Distribution" (ICML 2024 Best Paper)</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        vocab_size: Number of discrete classes</span>
-<span class="sd">        noise_schedule: Type of noise schedule ('uniform', 'absorbing')</span>
-<span class="sd">        hybrid_coeff: Weight for auxiliary cross-entropy loss (default 0.001)</span>
+<span class="sd">    ``x_t`` must come from ``SEDD.q_sample`` with the same ``t`` (log-linear noise);</span>
+<span class="sd">    ``vocab_size`` includes the mask token for absorbing graphs. ``hybrid_coeff``</span>
+<span class="sd">    adds cross-entropy of ``x_0`` under the data-token logits (not part of the ELBO).</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="SEDDLoss.__init__">
 <a class="viewcode-back" href="../../../api/diffusion.html#medlatents.diffusion.SEDDLoss.__init__">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">vocab_size</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
-        <span class="n">noise_schedule</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"uniform"</span><span class="p">,</span>
-        <span class="n">hybrid_coeff</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.001</span><span class="p">,</span>
-    <span class="p">):</span>
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">noise_schedule</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"uniform"</span><span class="p">,</span> <span class="n">hybrid_coeff</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.0</span><span class="p">):</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">noise_schedule</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">{</span><span class="s2">"uniform"</span><span class="p">,</span> <span class="s2">"absorbing"</span><span class="p">}:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unknown noise schedule: </span><span class="si">{</span><span class="n">noise_schedule</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="n">data_vocab</span> <span class="o">=</span> <span class="n">vocab_size</span> <span class="o">-</span> <span class="mi">1</span> <span class="k">if</span> <span class="n">noise_schedule</span> <span class="o">==</span> <span class="s2">"absorbing"</span> <span class="k">else</span> <span class="n">vocab_size</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">sedd</span> <span class="o">=</span> <span class="n">SEDD</span><span class="p">(</span><span class="n">data_vocab</span><span class="p">,</span> <span class="n">graph</span><span class="o">=</span><span class="n">noise_schedule</span><span class="p">,</span> <span class="n">noise</span><span class="o">=</span><span class="s2">"loglinear"</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">=</span> <span class="n">vocab_size</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">noise_schedule</span> <span class="o">=</span> <span class="n">noise_schedule</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">hybrid_coeff</span> <span class="o">=</span> <span class="n">hybrid_coeff</span></div>
-
-
-<div class="viewcode-block" id="SEDDLoss.compute_transition_rates">
-<a class="viewcode-back" href="../../../api/diffusion.html#medlatents.diffusion.SEDDLoss.compute_transition_rates">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">compute_transition_rates</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">t</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">x_t</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Compute transition rates q(y|x,t) for the forward process.</span>
-
-<span class="sd">        For uniform noise: q(y|x,t) = beta(t)/K for y ≠ x</span>
-<span class="sd">        For absorbing: q(y|x,t) = beta(t) * (y == mask)</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            t: Time values [batch]</span>
-<span class="sd">            x_t: Current states [batch, seq_len]</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            rates: [batch, seq_len, vocab_size] transition rates</span>
-<span class="sd">        """</span>
-        <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span> <span class="o">=</span> <span class="n">x_t</span><span class="o">.</span><span class="n">shape</span>
-        <span class="n">device</span> <span class="o">=</span> <span class="n">x_t</span><span class="o">.</span><span class="n">device</span>
-
-        <span class="c1"># Time-dependent rate</span>
-        <span class="c1"># beta(t) increases from 0 to infinity as t goes from 0 to 1</span>
-        <span class="c1"># Using log-linear schedule: beta(t) = exp(log_beta_min + t * (log_beta_max - log_beta_min))</span>
-        <span class="n">log_beta_min</span> <span class="o">=</span> <span class="o">-</span><span class="mf">5.0</span>
-        <span class="n">log_beta_max</span> <span class="o">=</span> <span class="mf">5.0</span>
-        <span class="n">beta_t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">log_beta_min</span> <span class="o">+</span> <span class="n">t</span> <span class="o">*</span> <span class="p">(</span><span class="n">log_beta_max</span> <span class="o">-</span> <span class="n">log_beta_min</span><span class="p">))</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span>
-
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">noise_schedule</span> <span class="o">==</span> <span class="s2">"uniform"</span><span class="p">:</span>
-            <span class="c1"># Uniform: equal probability to all other states</span>
-            <span class="c1"># Note: beta_t is [batch, 1, 1], we expand it to the full rate tensor</span>
-            <span class="n">rates</span> <span class="o">=</span> <span class="n">beta_t</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">)</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span>
-            <span class="n">rates</span> <span class="o">=</span> <span class="n">rates</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>  <span class="c1"># Make writeable</span>
-            <span class="c1"># Zero out rate to stay in current state</span>
-            <span class="n">x_t_expanded</span> <span class="o">=</span> <span class="n">x_t</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
-            <span class="n">rates</span> <span class="o">=</span> <span class="n">rates</span><span class="o">.</span><span class="n">scatter</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x_t_expanded</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">)</span>
-
-        <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">noise_schedule</span> <span class="o">==</span> <span class="s2">"absorbing"</span><span class="p">:</span>
-            <span class="c1"># Absorbing: only transition to mask state</span>
-            <span class="n">rates</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">((</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">),</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
-            <span class="c1"># Mask token is last token</span>
-            <span class="n">mask_idx</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">-</span> <span class="mi">1</span>
-            <span class="n">rates</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="n">mask_idx</span><span class="p">]</span> <span class="o">=</span> <span class="n">beta_t</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span><span class="p">)</span>
-            <span class="c1"># Zero out if already at mask</span>
-            <span class="n">is_mask</span> <span class="o">=</span> <span class="n">x_t</span> <span class="o">==</span> <span class="n">mask_idx</span>
-            <span class="n">rates</span><span class="p">[</span><span class="n">is_mask</span><span class="p">,</span> <span class="n">mask_idx</span><span class="p">]</span> <span class="o">=</span> <span class="mf">0.0</span>
-
-        <span class="k">else</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unknown noise schedule: </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">noise_schedule</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
-
-        <span class="k">return</span> <span class="n">rates</span></div>
 
 
 <div class="viewcode-block" id="SEDDLoss.forward">
 <a class="viewcode-back" href="../../../api/diffusion.html#medlatents.diffusion.SEDDLoss.forward">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">score_logits</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">x_0</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">x_t</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">t</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Compute SEDD loss.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            score_logits: [batch, seq_len, vocab_size] predicted ratio scores</span>
-<span class="sd">                          where score_logits[..., y] = log(p(y)/p(x)) for y ≠ x</span>
-<span class="sd">            x_0: [batch, seq_len] original clean data</span>
-<span class="sd">            x_t: [batch, seq_len] noisy data at time t</span>
-<span class="sd">            t: [batch] time values in [0, 1]</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            loss: Scalar SEDD loss</span>
-<span class="sd">        """</span>
-        <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span> <span class="o">=</span> <span class="n">x_t</span><span class="o">.</span><span class="n">shape</span>
-
-        <span class="c1"># Get transition rates</span>
-        <span class="n">rates</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">compute_transition_rates</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span>
-
-        <span class="c1"># Compute target ratio scores from true data distribution</span>
-        <span class="c1"># For denoising score matching: target = log(p(x_0)/p(x_t))</span>
-        <span class="c1"># We approximate this using the posterior q(x_0|x_t)</span>
-
-        <span class="c1"># Target scores: should point from x_t toward x_0</span>
-        <span class="c1"># log(p(y)/p(x_t)) where y = x_0</span>
-        <span class="n">target_scores</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">score_logits</span><span class="p">)</span>
-        <span class="c1"># Set high score for the correct target</span>
-        <span class="n">target_scores</span><span class="o">.</span><span class="n">scatter_</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x_0</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="mf">10.0</span><span class="p">)</span>
-        <span class="c1"># Set low score for current state</span>
-        <span class="n">target_scores</span><span class="o">.</span><span class="n">scatter_</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x_t</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="mf">0.0</span><span class="p">)</span>
-
-        <span class="c1"># Compute score matching loss</span>
-        <span class="c1"># Weighted by transition rates</span>
-        <span class="n">diff</span> <span class="o">=</span> <span class="n">score_logits</span> <span class="o">-</span> <span class="n">target_scores</span>
-        <span class="n">weighted_diff</span> <span class="o">=</span> <span class="n">rates</span> <span class="o">*</span> <span class="p">(</span><span class="n">diff</span><span class="o">**</span><span class="mi">2</span><span class="p">)</span>
-
-        <span class="c1"># Sum over vocabulary, mean over batch and sequence</span>
-        <span class="n">sedd_loss</span> <span class="o">=</span> <span class="n">weighted_diff</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
-
-        <span class="c1"># Optional: hybrid loss with cross-entropy for stability</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">score_logits</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="n">log_score</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">sedd</span><span class="o">.</span><span class="n">log_score</span><span class="p">(</span><span class="k">lambda</span> <span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">score_logits</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+        <span class="n">sedd</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">sedd</span>
+        <span class="n">entropy</span> <span class="o">=</span> <span class="n">sedd</span><span class="o">.</span><span class="n">graph</span><span class="o">.</span><span class="n">score_entropy</span><span class="p">(</span><span class="n">log_score</span><span class="p">,</span> <span class="n">sedd</span><span class="o">.</span><span class="n">noise</span><span class="o">.</span><span class="n">total</span><span class="p">(</span><span class="n">t</span><span class="p">),</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">x_0</span><span class="p">)</span>
+        <span class="n">loss</span> <span class="o">=</span> <span class="p">(</span><span class="n">_expand</span><span class="p">(</span><span class="n">sedd</span><span class="o">.</span><span class="n">noise</span><span class="o">.</span><span class="n">rate</span><span class="p">(</span><span class="n">t</span><span class="p">),</span> <span class="n">entropy</span><span class="p">)</span> <span class="o">*</span> <span class="n">entropy</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">hybrid_coeff</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
-            <span class="n">ce_loss</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">cross_entropy</span><span class="p">(</span>
-                <span class="n">score_logits</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">),</span>
-                <span class="n">x_0</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span>
+            <span class="n">v</span> <span class="o">=</span> <span class="n">sedd</span><span class="o">.</span><span class="n">vocab_size</span>
+            <span class="n">loss</span> <span class="o">=</span> <span class="n">loss</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">hybrid_coeff</span> <span class="o">*</span> <span class="n">F</span><span class="o">.</span><span class="n">cross_entropy</span><span class="p">(</span>
+                <span class="n">score_logits</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="p">:</span><span class="n">v</span><span class="p">]</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">v</span><span class="p">),</span> <span class="n">x_0</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
             <span class="p">)</span>
-            <span class="n">sedd_loss</span> <span class="o">=</span> <span class="n">sedd_loss</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">hybrid_coeff</span> <span class="o">*</span> <span class="n">ce_loss</span>
-
-        <span class="k">return</span> <span class="n">sedd_loss</span></div>
+        <span class="k">return</span> <span class="n">loss</span></div>
 </div>
 
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_deprecated</span><span class="p">(</span><span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="n">warnings</span><span class="o">.</span><span class="n">warn</span><span class="p">(</span>
+        <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> does not implement MDLM/SEDD and will be removed; use medlatents.diffusion.MDLM "</span>
+        <span class="s2">"or SEDD."</span><span class="p">,</span>
+        <span class="ne">DeprecationWarning</span><span class="p">,</span>
+        <span class="n">stacklevel</span><span class="o">=</span><span class="mi">3</span><span class="p">,</span>
+    <span class="p">)</span>
 
 
 <div class="viewcode-block" id="MDLMLoss">
 <a class="viewcode-back" href="../../../api/diffusion.html#medlatents.diffusion.MDLMLoss">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">MDLMLoss</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Masked Diffusion Language Model (MDLM) Rao-Blackwellized objective.</span>
+<span class="w">    </span><span class="sd">"""Cross-entropy on ``x_0`` over all tokens, weighted by ``t * w(t)``.</span>
 
-<span class="sd">    MDLM provides a variance-reduced objective for masked diffusion by</span>
-<span class="sd">    analytically marginalizing out the discrete sampling in the ELBO.</span>
-
-<span class="sd">    Key insight: Instead of sampling x_t and computing the loss,</span>
-<span class="sd">    we can directly compute the expected loss over all possible x_t values,</span>
-<span class="sd">    weighted by their probabilities under the forward process.</span>
-
-<span class="sd">    This Rao-Blackwellization eliminates variance from discrete sampling,</span>
-<span class="sd">    leading to faster and more stable training.</span>
-
-<span class="sd">    Reference:</span>
-<span class="sd">        Sahoo et al., "Simple and Effective Masked Diffusion Language Models"</span>
-<span class="sd">        (arXiv:2406.07524)</span>
+<span class="sd">    Not the MDLM objective: it does not know which tokens are masked (no ``x_t``)</span>
+<span class="sd">    and lacks the ``alpha'_t / (1 - alpha_t)`` ELBO weight.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        vocab_size: Number of discrete classes</span>
@@ -682,6 +1059,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">time_reweighting</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"uniform"</span><span class="p">,</span>
     <span class="p">):</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
+        <span class="n">_deprecated</span><span class="p">(</span><span class="s2">"MDLMLoss"</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">=</span> <span class="n">vocab_size</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span> <span class="o">=</span> <span class="n">mask_token</span> <span class="k">if</span> <span class="n">mask_token</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">vocab_size</span> <span class="o">-</span> <span class="mi">1</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">time_reweighting</span> <span class="o">=</span> <span class="n">time_reweighting</span></div>
@@ -775,12 +1153,11 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="ContinuousTimeMDLM">
 <a class="viewcode-back" href="../../../api/diffusion.html#medlatents.diffusion.ContinuousTimeMDLM">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">ContinuousTimeMDLM</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Continuous-time MDLM with proper ELBO derivation.</span>
+<span class="w">    </span><span class="sd">"""Cross-entropy on ``x_0`` over all tokens, weighted by ``1 - alpha(t)``.</span>
 
-<span class="sd">    Uses continuous-time formulation for tighter bounds and</span>
-<span class="sd">    proper handling of the diffusion process.</span>
-
-<span class="sd">    Reference: Sahoo et al., "Simple and Effective Masked Diffusion Language Models"</span>
+<span class="sd">    Normalised by the expected number of masked tokens. Not the MDLM ELBO: it</span>
+<span class="sd">    does not know which tokens are masked and lacks the ``alpha'_t / (1 - alpha_t)``</span>
+<span class="sd">    weight.</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="ContinuousTimeMDLM.__init__">
@@ -792,6 +1169,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">schedule_type</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"linear"</span><span class="p">,</span>
     <span class="p">):</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
+        <span class="n">_deprecated</span><span class="p">(</span><span class="s2">"ContinuousTimeMDLM"</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">=</span> <span class="n">vocab_size</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span> <span class="o">=</span> <span class="n">mask_token</span> <span class="k">if</span> <span class="n">mask_token</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">vocab_size</span> <span class="o">-</span> <span class="mi">1</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">schedule_type</span> <span class="o">=</span> <span class="n">schedule_type</span></div>
@@ -870,13 +1248,9 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="ScoreEntropyLoss">
 <a class="viewcode-back" href="../../../api/diffusion.html#medlatents.diffusion.ScoreEntropyLoss">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">ScoreEntropyLoss</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Pure score entropy loss for discrete diffusion.</span>
+<span class="w">    </span><span class="sd">"""Cross-entropy plus ``entropy_weight`` times the mean prediction entropy.</span>
 
-<span class="sd">    Directly minimizes the entropy of the predicted score distribution,</span>
-<span class="sd">    encouraging the model to be confident in its predictions.</span>
-
-<span class="sd">    This is a simpler alternative to full SEDD that still captures</span>
-<span class="sd">    the key benefits of score-based modeling.</span>
+<span class="sd">    Unrelated to SEDD's score entropy despite the name.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        vocab_size: Number of discrete classes</span>
@@ -893,6 +1267,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">temperature</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1.0</span><span class="p">,</span>
     <span class="p">):</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
+        <span class="n">_deprecated</span><span class="p">(</span><span class="s2">"ScoreEntropyLoss"</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">=</span> <span class="n">vocab_size</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">entropy_weight</span> <span class="o">=</span> <span class="n">entropy_weight</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">temperature</span> <span class="o">=</span> <span class="n">temperature</span></div>
@@ -945,6 +1320,12 @@ window.runMermaid = runMermaid;</script>
 
 
 <span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span>
+    <span class="s2">"SEDD"</span><span class="p">,</span>
+    <span class="s2">"MDLM"</span><span class="p">,</span>
+    <span class="s2">"AbsorbingGraph"</span><span class="p">,</span>
+    <span class="s2">"UniformGraph"</span><span class="p">,</span>
+    <span class="s2">"LogLinearNoise"</span><span class="p">,</span>
+    <span class="s2">"GeometricNoise"</span><span class="p">,</span>
     <span class="s2">"SEDDLoss"</span><span class="p">,</span>
     <span class="s2">"MDLMLoss"</span><span class="p">,</span>
     <span class="s2">"ContinuousTimeMDLM"</span><span class="p">,</span>

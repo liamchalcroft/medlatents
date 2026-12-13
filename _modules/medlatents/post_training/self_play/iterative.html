@@ -474,17 +474,13 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.post_training.self_play.iterative</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""Self-Play Iterative Training (SPIN-style).</span>
+<span></span><span class="sd">"""Self-Play Fine-Tuning (SPIN).</span>
 
-<span class="sd">Self-play methods improve models by training on their own generations,</span>
-<span class="sd">using the previous version as a negative example. This creates a</span>
-<span class="sd">curriculum where the model learns to distinguish its outputs from</span>
-<span class="sd">ground truth.</span>
+<span class="sd">Each iteration freezes a copy of the current model (the "opponent" p_{theta_t}),</span>
+<span class="sd">samples synthetic data from it, and trains the model with a DPO-style loss to</span>
+<span class="sd">prefer real data over the opponent's samples, using the opponent as reference:</span>
 
-<span class="sd">Key idea (SPIN):</span>
-<span class="sd">1. Generate samples from current model</span>
-<span class="sd">2. Train to prefer ground truth over model generations</span>
-<span class="sd">3. Iterate with the new model</span>
+<span class="sd">    L = loss(beta * [log p_theta(y)/p_t(y) - log p_theta(y')/p_t(y')]),  y real, y' ~ p_t</span>
 
 <span class="sd">Reference:</span>
 <span class="sd">- "Self-Play Fine-Tuning Converts Weak LMs to Strong LMs" (Chen et al., 2024)</span>
@@ -492,7 +488,9 @@ window.runMermaid = runMermaid;</script>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">copy</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">logging</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span>
@@ -507,6 +505,7 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch_ema</span><span class="w"> </span><span class="kn">import</span> <span class="n">ExponentialMovingAverage</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tqdm</span><span class="w"> </span><span class="kn">import</span> <span class="n">tqdm</span>
 
+<span class="kn">from</span><span class="w"> </span><span class="nn">.._common</span><span class="w"> </span><span class="kn">import</span> <span class="n">build_accelerator</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..configs</span><span class="w"> </span><span class="kn">import</span> <span class="n">PostTrainingConfig</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..dpo.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">DPOLoss</span>
 
@@ -516,25 +515,16 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="SPINTrainer">
 <a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.self_play.SPINTrainer">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">SPINTrainer</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Self-Play Iterative Training (SPIN) for generative models.</span>
+<span class="w">    </span><span class="sd">"""SPIN trainer: iterative DPO of real data (chosen) against samples from a</span>
+<span class="sd">    frozen copy of the model from the start of the iteration (rejected).</span>
 
-<span class="sd">    SPIN improves a model by creating a curriculum of increasingly</span>
-<span class="sd">    difficult discrimination tasks:</span>
-
-<span class="sd">    Iteration 1: Distinguish ground truth from weak model outputs</span>
-<span class="sd">    Iteration 2: Distinguish ground truth from stronger model outputs</span>
-<span class="sd">    ...</span>
-
-<span class="sd">    This is implemented as iterative DPO where:</span>
-<span class="sd">    - Chosen = ground truth data</span>
-<span class="sd">    - Rejected = model's own generations</span>
+<span class="sd">    Log-likelihoods: ``model_type="maskgit"`` uses a masked pseudo-likelihood over a</span>
+<span class="sd">    random subset of positions (the same positions for model and opponent);</span>
+<span class="sd">    otherwise ``model(x=y, t=0)`` is scored, which is only meaningful for models that</span>
+<span class="sd">    accept clean input at t=0.</span>
 
 <span class="sd">    Example:</span>
-<span class="sd">        &gt;&gt;&gt; trainer = SPINTrainer(</span>
-<span class="sd">        ...     model=model,</span>
-<span class="sd">        ...     config=config,</span>
-<span class="sd">        ...     vocab_size=1024,</span>
-<span class="sd">        ... )</span>
+<span class="sd">        &gt;&gt;&gt; trainer = SPINTrainer(model=model, config=config, vocab_size=1024)</span>
 <span class="sd">        &gt;&gt;&gt; trainer.train(data_loader, num_iterations=3)</span>
 <span class="sd">    """</span>
 
@@ -574,31 +564,7 @@ window.runMermaid = runMermaid;</script>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"vocab_size must be provided"</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">=</span> <span class="n">vocab_size</span>
 
-        <span class="c1"># Setup accelerator</span>
-        <span class="k">if</span> <span class="n">accelerator</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">fsdp_plugin</span> <span class="o">=</span> <span class="kc">None</span>
-            <span class="k">if</span> <span class="n">config</span><span class="o">.</span><span class="n">use_fsdp</span><span class="p">:</span>
-                <span class="kn">from</span><span class="w"> </span><span class="nn">accelerate</span><span class="w"> </span><span class="kn">import</span> <span class="n">FullyShardedDataParallelPlugin</span>
-                <span class="kn">from</span><span class="w"> </span><span class="nn">torch.distributed.fsdp.fully_sharded_data_parallel</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
-                    <span class="n">FullOptimStateDictConfig</span><span class="p">,</span>
-                    <span class="n">FullStateDictConfig</span><span class="p">,</span>
-                <span class="p">)</span>
-
-                <span class="n">fsdp_plugin</span> <span class="o">=</span> <span class="n">FullyShardedDataParallelPlugin</span><span class="p">(</span>
-                    <span class="n">state_dict_config</span><span class="o">=</span><span class="n">FullStateDictConfig</span><span class="p">(</span><span class="n">offload_to_cpu</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">rank0_only</span><span class="o">=</span><span class="kc">False</span><span class="p">),</span>
-                    <span class="n">optim_state_dict_config</span><span class="o">=</span><span class="n">FullOptimStateDictConfig</span><span class="p">(</span>
-                        <span class="n">offload_to_cpu</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">rank0_only</span><span class="o">=</span><span class="kc">False</span>
-                    <span class="p">),</span>
-                <span class="p">)</span>
-
-            <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span> <span class="o">=</span> <span class="n">Accelerator</span><span class="p">(</span>
-                <span class="n">gradient_accumulation_steps</span><span class="o">=</span><span class="n">config</span><span class="o">.</span><span class="n">gradient_accumulation_steps</span><span class="p">,</span>
-                <span class="n">log_with</span><span class="o">=</span><span class="s2">"wandb"</span> <span class="k">if</span> <span class="n">config</span><span class="o">.</span><span class="n">wandb_project</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
-                <span class="n">mixed_precision</span><span class="o">=</span><span class="n">config</span><span class="o">.</span><span class="n">mixed_precision</span><span class="p">,</span>
-                <span class="n">fsdp_plugin</span><span class="o">=</span><span class="n">fsdp_plugin</span><span class="p">,</span>
-            <span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span> <span class="o">=</span> <span class="n">accelerator</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span> <span class="o">=</span> <span class="n">accelerator</span> <span class="ow">or</span> <span class="n">build_accelerator</span><span class="p">(</span><span class="n">config</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="n">config</span><span class="o">.</span><span class="n">seed</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">set_seed</span><span class="p">(</span><span class="n">config</span><span class="o">.</span><span class="n">seed</span><span class="p">)</span>
@@ -615,12 +581,9 @@ window.runMermaid = runMermaid;</script>
         <span class="k">if</span> <span class="n">config</span><span class="o">.</span><span class="n">use_ema</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">ema</span> <span class="o">=</span> <span class="n">ExponentialMovingAverage</span><span class="p">(</span><span class="n">model</span><span class="o">.</span><span class="n">parameters</span><span class="p">(),</span> <span class="n">decay</span><span class="o">=</span><span class="n">config</span><span class="o">.</span><span class="n">ema_decay</span><span class="p">)</span>
 
-        <span class="c1"># DPO loss for preference learning</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">dpo_loss</span> <span class="o">=</span> <span class="n">DPOLoss</span><span class="p">(</span>
-            <span class="n">beta</span><span class="o">=</span><span class="n">config</span><span class="o">.</span><span class="n">beta</span><span class="p">,</span>
-            <span class="n">loss_type</span><span class="o">=</span><span class="n">config</span><span class="o">.</span><span class="n">loss_type</span><span class="p">,</span>
-            <span class="n">reference_free</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>  <span class="c1"># SPIN doesn't use reference model</span>
-        <span class="p">)</span>
+        <span class="c1"># The opponent (frozen previous iterate) is the DPO reference.</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">dpo_loss</span> <span class="o">=</span> <span class="n">DPOLoss</span><span class="p">(</span><span class="n">beta</span><span class="o">=</span><span class="n">config</span><span class="o">.</span><span class="n">beta</span><span class="p">,</span> <span class="n">loss_type</span><span class="o">=</span><span class="n">config</span><span class="o">.</span><span class="n">loss_type</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">opponent</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
 
         <span class="c1"># Prepare</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">optimizer</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">prepare</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">optimizer</span><span class="p">)</span>
@@ -633,123 +596,100 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">iteration</span> <span class="o">=</span> <span class="mi">0</span></div>
 
 
+<div class="viewcode-block" id="SPINTrainer.refresh_opponent">
+<a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.self_play.SPINTrainer.refresh_opponent">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">refresh_opponent</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Freeze a copy of the current model as the opponent (sampler and DPO reference)."""</span>
+        <span class="n">opponent</span> <span class="o">=</span> <span class="n">copy</span><span class="o">.</span><span class="n">deepcopy</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">unwrap_model</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">))</span>
+        <span class="n">opponent</span><span class="o">.</span><span class="n">eval</span><span class="p">()</span>
+        <span class="k">for</span> <span class="n">param</span> <span class="ow">in</span> <span class="n">opponent</span><span class="o">.</span><span class="n">parameters</span><span class="p">():</span>
+            <span class="n">param</span><span class="o">.</span><span class="n">requires_grad</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">opponent</span> <span class="o">=</span> <span class="n">opponent</span></div>
+
+
     <span class="nd">@torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">()</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">_generate_samples</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">batch_size</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
         <span class="n">seq_length</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
+        <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Generate samples from current model."""</span>
+<span class="w">        </span><span class="sd">"""Sample from ``model`` (default: the opponent, else the current model)."""</span>
         <span class="n">device</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">device</span>
+        <span class="k">if</span> <span class="n">model</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">model</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">opponent</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">opponent</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">generate_fn</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">generate_fn</span><span class="p">(</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">unwrap_model</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">),</span>
-                <span class="n">batch_size</span><span class="p">,</span>
-                <span class="n">seq_length</span><span class="p">,</span>
-            <span class="p">)</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">generate_fn</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">unwrap_model</span><span class="p">(</span><span class="n">model</span><span class="p">),</span> <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_length</span><span class="p">)</span>
 
-        <span class="c1"># Default generation based on model type</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">eval</span><span class="p">()</span>
+        <span class="n">was_training</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">training</span>
+        <span class="n">model</span><span class="o">.</span><span class="n">eval</span><span class="p">()</span>
+        <span class="n">mask_token</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="s2">"mask_token"</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">)</span>
+        <span class="n">x</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_length</span><span class="p">),</span> <span class="n">mask_token</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">model_type</span> <span class="o">==</span> <span class="s2">"maskgit"</span><span class="p">:</span>
-            <span class="n">mask_token</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">,</span> <span class="s2">"mask_token"</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">)</span>
-            <span class="n">x</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">(</span>
-                <span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_length</span><span class="p">),</span>
-                <span class="n">mask_token</span><span class="p">,</span>
-                <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">,</span>
-                <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span>
-            <span class="p">)</span>
-
-            <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">,</span> <span class="s2">"generate"</span><span class="p">):</span>
-                <span class="n">samples</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">generate</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">num_steps</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">num_generation_steps</span><span class="p">)</span>
+            <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="s2">"generate"</span><span class="p">):</span>
+                <span class="n">x</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">generate</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">num_steps</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">num_generation_steps</span><span class="p">)</span>
             <span class="k">else</span><span class="p">:</span>
-                <span class="c1"># Simple iterative unmasking</span>
-                <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">num_generation_steps</span><span class="p">):</span>
-                    <span class="n">mask</span> <span class="o">=</span> <span class="n">x</span> <span class="o">==</span> <span class="n">mask_token</span>
-                    <span class="k">if</span> <span class="ow">not</span> <span class="n">mask</span><span class="o">.</span><span class="n">any</span><span class="p">():</span>
+                <span class="c1"># Confidence-ordered unmasking that finishes within num_generation_steps.</span>
+                <span class="k">for</span> <span class="n">step</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">num_generation_steps</span><span class="p">):</span>
+                    <span class="n">masked</span> <span class="o">=</span> <span class="n">x</span> <span class="o">==</span> <span class="n">mask_token</span>
+                    <span class="n">num_masked</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">masked</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">sum</span><span class="p">())</span>
+                    <span class="k">if</span> <span class="n">num_masked</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
                         <span class="k">break</span>
-                    <span class="n">logits</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-                    <span class="n">probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-                    <span class="n">samples</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">),</span> <span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span>
-                        <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_length</span>
-                    <span class="p">)</span>
-
-                    <span class="c1"># Unmask highest confidence</span>
-                    <span class="n">confidences</span> <span class="o">=</span> <span class="n">probs</span><span class="o">.</span><span class="n">max</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">values</span>
-                    <span class="n">confidences</span> <span class="o">=</span> <span class="n">confidences</span><span class="o">.</span><span class="n">masked_fill</span><span class="p">(</span><span class="o">~</span><span class="n">mask</span><span class="p">,</span> <span class="o">-</span><span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">))</span>
-                    <span class="n">_</span><span class="p">,</span> <span class="n">best_pos</span> <span class="o">=</span> <span class="n">confidences</span><span class="o">.</span><span class="n">max</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-                    <span class="n">batch_idx</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
-                    <span class="n">x</span><span class="p">[</span><span class="n">batch_idx</span><span class="p">,</span> <span class="n">best_pos</span><span class="p">]</span> <span class="o">=</span> <span class="n">samples</span><span class="p">[</span><span class="n">batch_idx</span><span class="p">,</span> <span class="n">best_pos</span><span class="p">]</span>
-
-                <span class="n">samples</span> <span class="o">=</span> <span class="n">x</span>
-
+                    <span class="n">probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="p">),</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+                    <span class="n">sampled</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]),</span> <span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">view_as</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
+                    <span class="n">confidence</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="n">probs</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">sampled</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+                    <span class="n">confidence</span> <span class="o">=</span> <span class="n">confidence</span><span class="o">.</span><span class="n">masked_fill</span><span class="p">(</span><span class="o">~</span><span class="n">masked</span><span class="p">,</span> <span class="o">-</span><span class="mf">1.0</span><span class="p">)</span>
+                    <span class="n">k</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">ceil</span><span class="p">(</span><span class="n">num_masked</span> <span class="o">/</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">num_generation_steps</span> <span class="o">-</span> <span class="n">step</span><span class="p">))</span>
+                    <span class="n">idx</span> <span class="o">=</span> <span class="n">confidence</span><span class="o">.</span><span class="n">topk</span><span class="p">(</span><span class="n">k</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">indices</span>
+                    <span class="n">commit</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">masked</span><span class="p">)</span><span class="o">.</span><span class="n">scatter_</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">idx</span><span class="p">,</span> <span class="kc">True</span><span class="p">)</span>
+                    <span class="n">x</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">commit</span><span class="p">,</span> <span class="n">sampled</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
-            <span class="c1"># Flow/diffusion style</span>
-            <span class="n">mask_token</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">,</span> <span class="s2">"mask_token"</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">)</span>
-            <span class="n">x</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">(</span>
-                <span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_length</span><span class="p">),</span>
-                <span class="n">mask_token</span><span class="p">,</span>
-                <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">,</span>
-                <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span>
-            <span class="p">)</span>
-
+            <span class="c1"># Resample every token from the model's prediction at t = k/N.</span>
             <span class="k">for</span> <span class="n">step</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">num_generation_steps</span><span class="p">):</span>
-                <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">(</span>
-                    <span class="p">(</span><span class="n">batch_size</span><span class="p">,),</span>
-                    <span class="n">step</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_generation_steps</span><span class="p">,</span>
-                    <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span>
-                <span class="p">)</span>
-                <span class="n">logits</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">)</span>
-                <span class="n">probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-                <span class="n">x</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">),</span> <span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span>
-                    <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_length</span>
-                <span class="p">)</span>
+                <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="n">batch_size</span><span class="p">,),</span> <span class="n">step</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_generation_steps</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+                <span class="n">probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">),</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+                <span class="n">x</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]),</span> <span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">view_as</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
 
-            <span class="n">samples</span> <span class="o">=</span> <span class="n">x</span>
-
-        <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">train</span><span class="p">()</span>
-        <span class="k">return</span> <span class="n">samples</span>
+        <span class="n">model</span><span class="o">.</span><span class="n">train</span><span class="p">(</span><span class="n">was_training</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">x</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_compute_log_probs</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">samples</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
+        <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">positions</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Compute log probabilities for samples."""</span>
+<span class="w">        </span><span class="sd">"""Log-likelihood estimate of ``samples`` [B] under ``model`` (default: policy).</span>
+
+<span class="sd">        For maskgit, ``positions`` selects the masked positions of the pseudo-likelihood</span>
+<span class="sd">        (default: up to 16 random positions); pass the same positions when comparing</span>
+<span class="sd">        two models.</span>
+<span class="sd">        """</span>
+        <span class="n">model</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span> <span class="k">if</span> <span class="n">model</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">model</span>
         <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_length</span> <span class="o">=</span> <span class="n">samples</span><span class="o">.</span><span class="n">shape</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">model_type</span> <span class="o">==</span> <span class="s2">"maskgit"</span><span class="p">:</span>
-            <span class="c1"># Pseudo-likelihood: mask each position and predict</span>
+            <span class="k">if</span> <span class="n">positions</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">positions</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randperm</span><span class="p">(</span><span class="n">seq_length</span><span class="p">)[:</span> <span class="nb">min</span><span class="p">(</span><span class="mi">16</span><span class="p">,</span> <span class="n">seq_length</span><span class="p">)]</span>
+            <span class="n">mask_token</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="s2">"mask_token"</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">)</span>
             <span class="n">total_log_prob</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">samples</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-            <span class="n">mask_token</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">,</span> <span class="s2">"mask_token"</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">)</span>
-
-            <span class="c1"># Use random subset for efficiency</span>
-            <span class="n">num_positions</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="mi">16</span><span class="p">,</span> <span class="n">seq_length</span><span class="p">)</span>
-            <span class="n">positions</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randperm</span><span class="p">(</span><span class="n">seq_length</span><span class="p">)[:</span><span class="n">num_positions</span><span class="p">]</span>
-
             <span class="k">for</span> <span class="n">pos</span> <span class="ow">in</span> <span class="n">positions</span><span class="p">:</span>
                 <span class="n">masked</span> <span class="o">=</span> <span class="n">samples</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
                 <span class="n">masked</span><span class="p">[:,</span> <span class="n">pos</span><span class="p">]</span> <span class="o">=</span> <span class="n">mask_token</span>
                 <span class="n">mask</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">samples</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">bool</span><span class="p">)</span>
                 <span class="n">mask</span><span class="p">[:,</span> <span class="n">pos</span><span class="p">]</span> <span class="o">=</span> <span class="kc">True</span>
-
-                <span class="n">logits</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="n">masked</span><span class="p">,</span> <span class="n">mask</span><span class="o">=</span><span class="n">mask</span><span class="p">)</span>
+                <span class="n">logits</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="n">masked</span><span class="p">,</span> <span class="n">mask</span><span class="o">=</span><span class="n">mask</span><span class="p">)</span>
                 <span class="n">log_probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">log_softmax</span><span class="p">(</span><span class="n">logits</span><span class="p">[:,</span> <span class="n">pos</span><span class="p">],</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-                <span class="n">token_log_probs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="n">log_probs</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">samples</span><span class="p">[:,</span> <span class="n">pos</span> <span class="p">:</span> <span class="n">pos</span> <span class="o">+</span> <span class="mi">1</span><span class="p">])</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
-                <span class="n">total_log_prob</span> <span class="o">+=</span> <span class="n">token_log_probs</span>
+                <span class="n">total_log_prob</span> <span class="o">=</span> <span class="n">total_log_prob</span> <span class="o">+</span> <span class="n">torch</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span>
+                    <span class="n">log_probs</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">samples</span><span class="p">[:,</span> <span class="n">pos</span> <span class="p">:</span> <span class="n">pos</span> <span class="o">+</span> <span class="mi">1</span><span class="p">]</span>
+                <span class="p">)</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+            <span class="k">return</span> <span class="n">total_log_prob</span> <span class="o">*</span> <span class="p">(</span><span class="n">seq_length</span> <span class="o">/</span> <span class="nb">len</span><span class="p">(</span><span class="n">positions</span><span class="p">))</span>
 
-            <span class="c1"># Scale to full sequence</span>
-            <span class="n">total_log_prob</span> <span class="o">=</span> <span class="n">total_log_prob</span> <span class="o">*</span> <span class="p">(</span><span class="n">seq_length</span> <span class="o">/</span> <span class="n">num_positions</span><span class="p">)</span>
-
-        <span class="k">else</span><span class="p">:</span>
-            <span class="c1"># Flow/diffusion: use t=0 prediction</span>
-            <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">samples</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-            <span class="n">logits</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">samples</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">)</span>
-            <span class="n">log_probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">log_softmax</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-            <span class="n">token_log_probs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="n">log_probs</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">samples</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
-            <span class="n">total_log_prob</span> <span class="o">=</span> <span class="n">token_log_probs</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-
-        <span class="k">return</span> <span class="n">total_log_prob</span>
+        <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">samples</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="n">log_probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">log_softmax</span><span class="p">(</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">samples</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">),</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="n">log_probs</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">samples</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
 
 <div class="viewcode-block" id="SPINTrainer.train_step">
 <a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.self_play.SPINTrainer.train_step">[docs]</a>
@@ -757,30 +697,30 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">real_data</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""One SPIN training step.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            real_data: Ground truth samples (chosen)</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Metrics dictionary</span>
-<span class="sd">        """</span>
+<span class="w">        </span><span class="sd">"""One SPIN step: real data is chosen, an opponent sample is rejected."""</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">opponent</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">refresh_opponent</span><span class="p">()</span>
         <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_length</span> <span class="o">=</span> <span class="n">real_data</span><span class="o">.</span><span class="n">shape</span>
 
-        <span class="c1"># Generate synthetic samples (rejected)</span>
         <span class="n">synthetic</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_generate_samples</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_length</span><span class="p">)</span>
 
-        <span class="c1"># Compute log probs</span>
-        <span class="n">real_log_probs</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_log_probs</span><span class="p">(</span><span class="n">real_data</span><span class="p">)</span>
-        <span class="n">synthetic_log_probs</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_log_probs</span><span class="p">(</span><span class="n">synthetic</span><span class="p">)</span>
+        <span class="n">positions</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">model_type</span> <span class="o">==</span> <span class="s2">"maskgit"</span><span class="p">:</span>
+            <span class="n">positions</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randperm</span><span class="p">(</span><span class="n">seq_length</span><span class="p">)[:</span> <span class="nb">min</span><span class="p">(</span><span class="mi">16</span><span class="p">,</span> <span class="n">seq_length</span><span class="p">)]</span>
 
-        <span class="c1"># DPO loss: prefer real over synthetic</span>
+        <span class="n">real_log_probs</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_log_probs</span><span class="p">(</span><span class="n">real_data</span><span class="p">,</span> <span class="n">positions</span><span class="o">=</span><span class="n">positions</span><span class="p">)</span>
+        <span class="n">synthetic_log_probs</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_log_probs</span><span class="p">(</span><span class="n">synthetic</span><span class="p">,</span> <span class="n">positions</span><span class="o">=</span><span class="n">positions</span><span class="p">)</span>
+        <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
+            <span class="n">ref_real</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_log_probs</span><span class="p">(</span><span class="n">real_data</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">opponent</span><span class="p">,</span> <span class="n">positions</span><span class="p">)</span>
+            <span class="n">ref_synthetic</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_log_probs</span><span class="p">(</span><span class="n">synthetic</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">opponent</span><span class="p">,</span> <span class="n">positions</span><span class="p">)</span>
+
         <span class="n">output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">dpo_loss</span><span class="p">(</span>
             <span class="n">chosen_logprobs</span><span class="o">=</span><span class="n">real_log_probs</span><span class="p">,</span>
             <span class="n">rejected_logprobs</span><span class="o">=</span><span class="n">synthetic_log_probs</span><span class="p">,</span>
+            <span class="n">ref_chosen_logprobs</span><span class="o">=</span><span class="n">ref_real</span><span class="p">,</span>
+            <span class="n">ref_rejected_logprobs</span><span class="o">=</span><span class="n">ref_synthetic</span><span class="p">,</span>
         <span class="p">)</span>
 
-        <span class="c1"># Backward</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">backward</span><span class="p">(</span><span class="n">output</span><span class="o">.</span><span class="n">loss</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">sync_gradients</span><span class="p">:</span>
@@ -804,7 +744,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">data_loader</span><span class="p">:</span> <span class="n">DataLoader</span><span class="p">,</span>
         <span class="n">num_steps</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">list</span><span class="p">[</span><span class="nb">float</span><span class="p">]]:</span>
-<span class="w">        </span><span class="sd">"""Run one SPIN iteration.</span>
+<span class="w">        </span><span class="sd">"""Run one SPIN iteration against a freshly frozen opponent.</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            data_loader: DataLoader with ground truth data</span>
@@ -815,6 +755,7 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        """</span>
         <span class="n">num_steps</span> <span class="o">=</span> <span class="n">num_steps</span> <span class="ow">or</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">max_steps</span> <span class="o">//</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">num_self_play_iterations</span><span class="p">)</span>
 
+        <span class="bp">self</span><span class="o">.</span><span class="n">refresh_opponent</span><span class="p">()</span>
         <span class="n">data_loader</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">prepare</span><span class="p">(</span><span class="n">data_loader</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">train</span><span class="p">()</span>
 

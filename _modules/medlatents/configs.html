@@ -474,17 +474,13 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.configs</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""Shared configuration constants for medlatents models."""</span>
+<span></span><span class="sd">"""Model-size presets shared by the model families and training scripts."""</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span>
-
-<span class="c1"># ============================================================================</span>
-<span class="c1"># Model Size Configurations</span>
-<span class="c1"># ============================================================================</span>
 
 
 <div class="viewcode-block" id="ModelSize">
@@ -563,31 +559,6 @@ window.runMermaid = runMermaid;</script>
 
     <span class="k">return</span> <span class="n">variants</span></div>
 
-
-
-<span class="n">DEFAULT_ROPE_THETA</span> <span class="o">=</span> <span class="mf">10000.0</span>
-<span class="n">DEFAULT_MLP_RATIO</span> <span class="o">=</span> <span class="mf">4.0</span>
-
-<span class="c1"># Diffusion hyperparameters</span>
-<span class="n">DIFFUSION_CONFIGS</span> <span class="o">=</span> <span class="p">{</span>
-    <span class="s2">"num_timesteps"</span><span class="p">:</span> <span class="mi">1000</span><span class="p">,</span>
-    <span class="s2">"schedule_type"</span><span class="p">:</span> <span class="s2">"cosine"</span><span class="p">,</span>  <span class="c1"># 'linear', 'cosine', 'quadratic', 'sigmoid'</span>
-    <span class="s2">"transition_type"</span><span class="p">:</span> <span class="s2">"absorbing"</span><span class="p">,</span>  <span class="c1"># 'absorbing', 'uniform', 'gaussian'</span>
-    <span class="s2">"hybrid_loss_coeff"</span><span class="p">:</span> <span class="mf">0.001</span><span class="p">,</span>
-    <span class="s2">"loss_type"</span><span class="p">:</span> <span class="s2">"hybrid"</span><span class="p">,</span>  <span class="c1"># 'vb', 'hybrid', 'cross_entropy'</span>
-<span class="p">}</span>
-
-<span class="n">BAYESIAN_FLOW_CONFIGS</span> <span class="o">=</span> <span class="p">{</span>
-    <span class="s2">"num_steps"</span><span class="p">:</span> <span class="mi">1000</span><span class="p">,</span>
-    <span class="s2">"sigma_schedule"</span><span class="p">:</span> <span class="s2">"cosine"</span><span class="p">,</span>  <span class="c1"># 'linear', 'cosine', 'log'</span>
-    <span class="s2">"sigma_min"</span><span class="p">:</span> <span class="mf">1e-4</span><span class="p">,</span>
-    <span class="s2">"sigma_max"</span><span class="p">:</span> <span class="mf">1.0</span><span class="p">,</span>
-<span class="p">}</span>
-
-<span class="c1"># Training enhancements</span>
-<span class="n">EMA_DECAY</span> <span class="o">=</span> <span class="mf">0.9999</span>
-<span class="n">GRAD_CLIP_DEFAULT</span> <span class="o">=</span> <span class="mf">1.0</span>
-<span class="n">WEIGHT_DECAY_DEFAULT</span> <span class="o">=</span> <span class="mf">0.01</span>
 </pre></div>
 
            </div>

@@ -474,10 +474,7 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.common.schedules</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""Learning-rate schedule utilities.</span>
-
-<span class="sd">Provides the cosine-with-warmup learning-rate schedule used across training.</span>
-<span class="sd">"""</span>
+<span></span><span class="sd">"""Learning-rate schedule used by the training loops."""</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
 
@@ -491,29 +488,20 @@ window.runMermaid = runMermaid;</script>
     <span class="n">max_lr</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
     <span class="n">min_lr</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.0</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    Cosine schedule with linear warmup for learning rates.</span>
+<span class="w">    </span><span class="sd">"""Linear warmup from 0 to ``max_lr``, then cosine decay to ``min_lr``.</span>
 
-<span class="sd">    Standard learning rate schedule used in transformers and diffusion models.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        step: Current step</span>
-<span class="sd">        warmup_steps: Number of warmup steps</span>
-<span class="sd">        total_steps: Total training steps</span>
-<span class="sd">        max_lr: Maximum learning rate</span>
-<span class="sd">        min_lr: Minimum learning rate</span>
-
-<span class="sd">    Returns:</span>
-<span class="sd">        Learning rate at current step</span>
+<span class="sd">    The learning rate is ``max_lr * step / warmup_steps`` for</span>
+<span class="sd">    ``step &lt; warmup_steps``, follows a half cosine from ``max_lr`` to ``min_lr``</span>
+<span class="sd">    over ``[warmup_steps, total_steps]``, and stays at ``min_lr`` afterwards.</span>
+<span class="sd">    If ``warmup_steps &gt;= total_steps`` the schedule is constant at ``max_lr``.</span>
 <span class="sd">    """</span>
-    <span class="c1"># Edge case: if warmup_steps equals total_steps, always return max_lr</span>
     <span class="k">if</span> <span class="n">warmup_steps</span> <span class="o">&gt;=</span> <span class="n">total_steps</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">max_lr</span>
 
     <span class="k">if</span> <span class="n">step</span> <span class="o">&lt;</span> <span class="n">warmup_steps</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">max_lr</span> <span class="o">*</span> <span class="p">(</span><span class="n">step</span> <span class="o">/</span> <span class="nb">max</span><span class="p">(</span><span class="n">warmup_steps</span><span class="p">,</span> <span class="mi">1</span><span class="p">))</span>
 
-    <span class="n">progress</span> <span class="o">=</span> <span class="p">(</span><span class="n">step</span> <span class="o">-</span> <span class="n">warmup_steps</span><span class="p">)</span> <span class="o">/</span> <span class="nb">max</span><span class="p">(</span><span class="n">total_steps</span> <span class="o">-</span> <span class="n">warmup_steps</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span>
+    <span class="n">progress</span> <span class="o">=</span> <span class="nb">min</span><span class="p">((</span><span class="n">step</span> <span class="o">-</span> <span class="n">warmup_steps</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="n">total_steps</span> <span class="o">-</span> <span class="n">warmup_steps</span><span class="p">),</span> <span class="mf">1.0</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">min_lr</span> <span class="o">+</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="p">(</span><span class="n">max_lr</span> <span class="o">-</span> <span class="n">min_lr</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="n">math</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">math</span><span class="o">.</span><span class="n">pi</span> <span class="o">*</span> <span class="n">progress</span><span class="p">))</span></div>
 
 

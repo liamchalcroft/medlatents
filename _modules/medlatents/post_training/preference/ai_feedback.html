@@ -493,8 +493,24 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">nn</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">.data</span><span class="w"> </span><span class="kn">import</span> <span class="n">PreferencePair</span><span class="p">,</span> <span class="n">RankedSamples</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.data</span><span class="w"> </span><span class="kn">import</span> <span class="n">PreferenceDataset</span><span class="p">,</span> <span class="n">PreferencePair</span><span class="p">,</span> <span class="n">RankedSamples</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">.reward_model</span><span class="w"> </span><span class="kn">import</span> <span class="n">RewardModel</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_pairs_from_scores</span><span class="p">(</span>
+    <span class="n">samples</span><span class="p">:</span> <span class="n">Sequence</span><span class="p">[</span><span class="n">Tensor</span><span class="p">],</span>
+    <span class="n">scores</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">float</span><span class="p">],</span>
+    <span class="n">prompt</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
+    <span class="n">strategy</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"best_worst"</span><span class="p">,</span> <span class="s2">"adjacent"</span><span class="p">,</span> <span class="s2">"all"</span><span class="p">],</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="n">PreferencePair</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Rank ``samples`` best-first by ``scores`` and pair them with ``strategy``."""</span>
+    <span class="n">order</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">samples</span><span class="p">)),</span> <span class="n">key</span><span class="o">=</span><span class="k">lambda</span> <span class="n">i</span><span class="p">:</span> <span class="n">scores</span><span class="p">[</span><span class="n">i</span><span class="p">],</span> <span class="n">reverse</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+    <span class="n">ranked</span> <span class="o">=</span> <span class="n">RankedSamples</span><span class="p">(</span>
+        <span class="n">samples</span><span class="o">=</span><span class="p">[</span><span class="n">samples</span><span class="p">[</span><span class="n">i</span><span class="p">]</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="n">order</span><span class="p">],</span>
+        <span class="n">prompt</span><span class="o">=</span><span class="n">prompt</span><span class="p">,</span>
+        <span class="n">scores</span><span class="o">=</span><span class="p">[</span><span class="n">scores</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="n">order</span><span class="p">],</span>
+    <span class="p">)</span>
+    <span class="k">return</span> <span class="n">ranked</span><span class="o">.</span><span class="n">to_pairs</span><span class="p">(</span><span class="n">strategy</span><span class="p">)</span>
 
 
 <div class="viewcode-block" id="DiscriminatorScorer">
@@ -502,8 +518,8 @@ window.runMermaid = runMermaid;</script>
 <span class="k">class</span><span class="w"> </span><span class="nc">DiscriminatorScorer</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""Score samples using a discriminator trained to distinguish real from generated.</span>
 
-<span class="sd">    This is compatible with your existing TokenCritic and can also wrap</span>
-<span class="sd">    any binary classifier.</span>
+<span class="sd">    Wraps any model returning a logit per sample ([batch] or [batch, 1]) or per</span>
+<span class="sd">    token ([batch, seq], averaged), e.g. a TokenCritic.</span>
 
 <span class="sd">    Example:</span>
 <span class="sd">        &gt;&gt;&gt; scorer = DiscriminatorScorer(critic_model)</span>
@@ -522,9 +538,8 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        Args:</span>
 <span class="sd">            discriminator: Model that outputs realness scores</span>
 <span class="sd">            score_transform: How to transform raw outputs</span>
-<span class="sd">                - "sigmoid": Apply sigmoid (if outputs are logits)</span>
-<span class="sd">                - "logit": Keep as logits</span>
-<span class="sd">                - "raw": No transformation</span>
+<span class="sd">                - "sigmoid": apply sigmoid to the (averaged) outputs</span>
+<span class="sd">                - "logit" / "raw": return them unchanged (the two are identical)</span>
 <span class="sd">        """</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">discriminator</span> <span class="o">=</span> <span class="n">discriminator</span>
@@ -544,19 +559,12 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">            Scores [batch] where higher = more preferred</span>
 <span class="sd">        """</span>
         <span class="n">scores</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">discriminator</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
-
-        <span class="c1"># Handle different output shapes</span>
         <span class="k">if</span> <span class="n">scores</span><span class="o">.</span><span class="n">dim</span><span class="p">()</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
-            <span class="c1"># If per-token scores, average over sequence</span>
+            <span class="c1"># [batch, 1] logits or per-token scores -&gt; [batch]</span>
             <span class="n">scores</span> <span class="o">=</span> <span class="n">scores</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="nb">tuple</span><span class="p">(</span><span class="nb">range</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">scores</span><span class="o">.</span><span class="n">dim</span><span class="p">())))</span>
-
-        <span class="c1"># Apply transformation</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">score_transform</span> <span class="o">==</span> <span class="s2">"sigmoid"</span><span class="p">:</span>
             <span class="n">scores</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sigmoid</span><span class="p">(</span><span class="n">scores</span><span class="p">)</span>
-        <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">score_transform</span> <span class="o">==</span> <span class="s2">"logit"</span><span class="p">:</span>
-            <span class="k">pass</span>  <span class="c1"># Keep as is</span>
-
-        <span class="k">return</span> <span class="n">scores</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span></div>
+        <span class="k">return</span> <span class="n">scores</span></div>
 
 
 <div class="viewcode-block" id="DiscriminatorScorer.rank_samples">
@@ -595,18 +603,7 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        Returns:</span>
 <span class="sd">            List of PreferencePair objects</span>
 <span class="sd">        """</span>
-        <span class="n">stacked</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span><span class="n">samples</span><span class="p">)</span>
-        <span class="n">scores</span> <span class="o">=</span> <span class="bp">self</span><span class="p">(</span><span class="n">stacked</span><span class="p">)</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span>
-
-        <span class="c1"># Rank best-first so the position-based pairing in RankedSamples.to_pairs</span>
-        <span class="c1"># reflects the discriminator scores rather than input order.</span>
-        <span class="n">order</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">samples</span><span class="p">)),</span> <span class="n">key</span><span class="o">=</span><span class="k">lambda</span> <span class="n">i</span><span class="p">:</span> <span class="n">scores</span><span class="p">[</span><span class="n">i</span><span class="p">],</span> <span class="n">reverse</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-        <span class="n">ranked</span> <span class="o">=</span> <span class="n">RankedSamples</span><span class="p">(</span>
-            <span class="n">samples</span><span class="o">=</span><span class="p">[</span><span class="n">samples</span><span class="p">[</span><span class="n">i</span><span class="p">]</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="n">order</span><span class="p">],</span>
-            <span class="n">prompt</span><span class="o">=</span><span class="n">prompt</span><span class="p">,</span>
-            <span class="n">scores</span><span class="o">=</span><span class="p">[</span><span class="n">scores</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="n">order</span><span class="p">],</span>
-        <span class="p">)</span>
-        <span class="k">return</span> <span class="n">ranked</span><span class="o">.</span><span class="n">to_pairs</span><span class="p">(</span><span class="n">strategy</span><span class="p">)</span></div>
+        <span class="k">return</span> <span class="n">_pairs_from_scores</span><span class="p">(</span><span class="n">samples</span><span class="p">,</span> <span class="bp">self</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span><span class="n">samples</span><span class="p">))</span><span class="o">.</span><span class="n">tolist</span><span class="p">(),</span> <span class="n">prompt</span><span class="p">,</span> <span class="n">strategy</span><span class="p">)</span></div>
 </div>
 
 
@@ -718,24 +715,9 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        Returns:</span>
 <span class="sd">            List of PreferencePair objects</span>
 <span class="sd">        """</span>
-        <span class="n">sample_list</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">samples</span><span class="p">)</span>
-        <span class="n">stacked</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span><span class="n">sample_list</span><span class="p">)</span>
-        <span class="n">scores</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">score</span><span class="p">(</span><span class="n">stacked</span><span class="p">)</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span>
-
-        <span class="c1"># Rank best-first so the position-based pairing in RankedSamples.to_pairs</span>
-        <span class="c1"># reflects the scores rather than input order.</span>
-        <span class="n">order</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">sample_list</span><span class="p">)),</span> <span class="n">key</span><span class="o">=</span><span class="k">lambda</span> <span class="n">i</span><span class="p">:</span> <span class="n">scores</span><span class="p">[</span><span class="n">i</span><span class="p">],</span> <span class="n">reverse</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-        <span class="n">ranked</span> <span class="o">=</span> <span class="n">RankedSamples</span><span class="p">(</span>
-            <span class="n">samples</span><span class="o">=</span><span class="p">[</span>
-                <span class="n">sample_list</span><span class="p">[</span><span class="n">i</span><span class="p">]</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span>
-                <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">sample_list</span><span class="p">[</span><span class="n">i</span><span class="p">],</span> <span class="n">Tensor</span><span class="p">)</span>
-                <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span><span class="n">sample_list</span><span class="p">[</span><span class="n">i</span><span class="p">])</span>
-                <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="n">order</span>
-            <span class="p">],</span>
-            <span class="n">prompt</span><span class="o">=</span><span class="n">prompt</span><span class="p">,</span>
-            <span class="n">scores</span><span class="o">=</span><span class="p">[</span><span class="n">scores</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="n">order</span><span class="p">],</span>
-        <span class="p">)</span>
-        <span class="k">return</span> <span class="n">ranked</span><span class="o">.</span><span class="n">to_pairs</span><span class="p">(</span><span class="n">strategy</span><span class="p">)</span></div>
+        <span class="n">sample_list</span> <span class="o">=</span> <span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span><span class="n">s</span><span class="p">)</span> <span class="k">for</span> <span class="n">s</span> <span class="ow">in</span> <span class="n">samples</span><span class="p">]</span>
+        <span class="n">scores</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">score</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span><span class="n">sample_list</span><span class="p">))</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span>
+        <span class="k">return</span> <span class="n">_pairs_from_scores</span><span class="p">(</span><span class="n">sample_list</span><span class="p">,</span> <span class="n">scores</span><span class="p">,</span> <span class="n">prompt</span><span class="p">,</span> <span class="n">strategy</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="AIPreferenceScorer.generate_pairs_from_generator">
@@ -748,41 +730,19 @@ window.runMermaid = runMermaid;</script>
         <span class="n">num_samples_per_prompt</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">4</span><span class="p">,</span>
         <span class="n">strategy</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"best_worst"</span><span class="p">,</span> <span class="s2">"adjacent"</span><span class="p">,</span> <span class="s2">"all"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"best_worst"</span><span class="p">,</span>
         <span class="n">generation_kwargs</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-        <span class="n">device</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span> <span class="o">|</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"cuda"</span><span class="p">,</span>
+        <span class="n">device</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span> <span class="o">|</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="n">PreferencePair</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Generate preference pairs by sampling from a generator.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            generator: Model with generate() method</span>
-<span class="sd">            prompts: Conditioning prompts</span>
-<span class="sd">            num_samples_per_prompt: Samples per prompt</span>
-<span class="sd">            strategy: Pairing strategy</span>
-<span class="sd">            generation_kwargs: Extra args for generation</span>
-<span class="sd">            device: Device for generation</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            List of PreferencePair objects</span>
-<span class="sd">        """</span>
-        <span class="kn">from</span><span class="w"> </span><span class="nn">tqdm</span><span class="w"> </span><span class="kn">import</span> <span class="n">tqdm</span>
-
-        <span class="n">generation_kwargs</span> <span class="o">=</span> <span class="n">generation_kwargs</span> <span class="ow">or</span> <span class="p">{}</span>
-        <span class="n">all_pairs</span> <span class="o">=</span> <span class="p">[]</span>
-
-        <span class="n">generator</span><span class="o">.</span><span class="n">eval</span><span class="p">()</span>
-        <span class="k">for</span> <span class="n">prompt</span> <span class="ow">in</span> <span class="n">tqdm</span><span class="p">(</span><span class="n">prompts</span><span class="p">,</span> <span class="n">desc</span><span class="o">=</span><span class="s2">"Generating pairs"</span><span class="p">):</span>
-            <span class="n">samples</span> <span class="o">=</span> <span class="p">[]</span>
-            <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_samples_per_prompt</span><span class="p">):</span>
-                <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
-                    <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">generator</span><span class="p">,</span> <span class="s2">"generate"</span><span class="p">):</span>
-                        <span class="n">sample</span> <span class="o">=</span> <span class="n">generator</span><span class="o">.</span><span class="n">generate</span><span class="p">(</span><span class="n">prompt</span><span class="p">,</span> <span class="o">**</span><span class="n">generation_kwargs</span><span class="p">)</span>
-                    <span class="k">else</span><span class="p">:</span>
-                        <span class="n">sample</span> <span class="o">=</span> <span class="n">generator</span><span class="p">(</span><span class="n">prompt</span><span class="p">)</span><span class="o">.</span><span class="n">argmax</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-                    <span class="n">samples</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">sample</span><span class="p">)</span>
-
-            <span class="n">pairs</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">create_pairs</span><span class="p">(</span><span class="n">samples</span><span class="p">,</span> <span class="n">prompt</span><span class="o">=</span><span class="n">prompt</span><span class="p">,</span> <span class="n">strategy</span><span class="o">=</span><span class="n">strategy</span><span class="p">)</span>
-            <span class="n">all_pairs</span><span class="o">.</span><span class="n">extend</span><span class="p">(</span><span class="n">pairs</span><span class="p">)</span>
-
-        <span class="k">return</span> <span class="n">all_pairs</span></div>
+<span class="w">        </span><span class="sd">"""Sample ``num_samples_per_prompt`` per prompt, rank them by this scorer and</span>
+<span class="sd">        pair them; see :meth:`PreferenceDataset.from_generations`."""</span>
+        <span class="k">return</span> <span class="n">PreferenceDataset</span><span class="o">.</span><span class="n">from_generations</span><span class="p">(</span>
+            <span class="n">generator</span><span class="o">=</span><span class="n">generator</span><span class="p">,</span>
+            <span class="n">prompts</span><span class="o">=</span><span class="n">prompts</span><span class="p">,</span>
+            <span class="n">reward_fn</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">score</span><span class="p">,</span>
+            <span class="n">num_samples_per_prompt</span><span class="o">=</span><span class="n">num_samples_per_prompt</span><span class="p">,</span>
+            <span class="n">pair_strategy</span><span class="o">=</span><span class="n">strategy</span><span class="p">,</span>
+            <span class="n">generation_kwargs</span><span class="o">=</span><span class="n">generation_kwargs</span><span class="p">,</span>
+            <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span>
+        <span class="p">)</span><span class="o">.</span><span class="n">pairs</span></div>
 </div>
 
 

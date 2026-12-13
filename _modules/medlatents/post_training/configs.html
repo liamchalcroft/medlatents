@@ -486,16 +486,13 @@ window.runMermaid = runMermaid;</script>
 <a class="viewcode-back" href="../../../api/post_training.html#medlatents.post_training.PostTrainingConfig">[docs]</a>
 <span class="nd">@dataclass</span>
 <span class="k">class</span><span class="w"> </span><span class="nc">PostTrainingConfig</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Configuration for post-training methods.</span>
+<span class="w">    </span><span class="sd">"""Configuration shared by all post-training trainers.</span>
 
-<span class="sd">    This config class supports all post-training methods in medlatents:</span>
-<span class="sd">    - DPO variants (standard, IPO, KTO, SPO)</span>
-<span class="sd">    - RL methods (DDPO, GRPO, GARDO)</span>
-<span class="sd">    - Distillation (consistency, reflow)</span>
-<span class="sd">    - Self-play (SPIN, RFT)</span>
-
-<span class="sd">    The config is designed to be serializable for experiment tracking and</span>
-<span class="sd">    supports sensible defaults that can be overridden as needed.</span>
+<span class="sd">    ``method`` is only used for validation and, for ``"ipo"``/``"kto"``, to pick</span>
+<span class="sd">    the matching ``loss_type``; the trainer class decides what is run. Fields</span>
+<span class="sd">    marked "not read by any trainer" are kept so existing configs still load;</span>
+<span class="sd">    trainers take the corresponding objects (teacher, reward model, step</span>
+<span class="sd">    scorer) as constructor arguments instead.</span>
 
 <span class="sd">    Example:</span>
 <span class="sd">        &gt;&gt;&gt; config = PostTrainingConfig(method="dpo", beta=0.1, lr=1e-5)</span>
@@ -540,7 +537,7 @@ window.runMermaid = runMermaid;</script>
 
     <span class="c1"># ===== SPO-Specific Parameters =====</span>
     <span class="n">num_candidates</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">4</span>  <span class="c1"># Candidates per denoising step</span>
-    <span class="n">step_preference_model</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>  <span class="c1"># Path or "train"</span>
+    <span class="n">step_preference_model</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>  <span class="c1"># not read by any trainer</span>
 
     <span class="c1"># ===== RL-Specific Parameters =====</span>
     <span class="n">clip_range</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.2</span>  <span class="c1"># PPO/GRPO clipping</span>
@@ -550,14 +547,16 @@ window.runMermaid = runMermaid;</script>
     <span class="n">gae_lambda</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.95</span>  <span class="c1"># GAE lambda for DDPO</span>
 
     <span class="c1"># ===== GARDO-Specific =====</span>
-    <span class="n">reward_threshold</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.1</span>  <span class="c1"># Minimum reward improvement</span>
+    <span class="n">reward_threshold</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="mf">0.1</span>  <span class="c1"># GARDO: compared with batch-normalised rewards if normalize_rewards</span>
+    <span class="p">)</span>
     <span class="n">distance_penalty</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.01</span>  <span class="c1"># Penalty for KL divergence</span>
 
     <span class="c1"># ===== Distillation Parameters =====</span>
-    <span class="n">teacher_path</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
-    <span class="n">num_distillation_steps</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">50</span>
+    <span class="n">teacher_path</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>  <span class="c1"># not read by any trainer</span>
+    <span class="n">num_distillation_steps</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">50</span>  <span class="c1"># not read by any trainer</span>
     <span class="n">huber_c</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.00054</span>  <span class="c1"># Pseudo-Huber loss parameter</span>
-    <span class="n">discretization_steps</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">18</span>  <span class="c1"># Consistency model discretization</span>
+    <span class="n">discretization_steps</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">18</span>  <span class="c1"># not read by any trainer</span>
 
     <span class="c1"># ===== Reflow Parameters =====</span>
     <span class="n">num_reflow_iterations</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">2</span>
@@ -565,9 +564,9 @@ window.runMermaid = runMermaid;</script>
 
     <span class="c1"># ===== Self-Play Parameters =====</span>
     <span class="n">num_self_play_iterations</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">3</span>
-    <span class="n">top_k_samples</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">4</span>  <span class="c1"># For RFT</span>
+    <span class="n">top_k_samples</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">4</span>  <span class="c1"># not read by any trainer</span>
 
-    <span class="c1"># ===== Reward Model Settings =====</span>
+    <span class="c1"># ===== Reward Model Settings (not read by any trainer) =====</span>
     <span class="n">reward_model_type</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"trained"</span><span class="p">,</span> <span class="s2">"ai"</span><span class="p">,</span> <span class="s2">"discriminator"</span><span class="p">,</span> <span class="s2">"external"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"ai"</span>
     <span class="n">reward_model_path</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="n">reward_model_config</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="n">default_factory</span><span class="o">=</span><span class="nb">dict</span><span class="p">)</span>
@@ -585,11 +584,12 @@ window.runMermaid = runMermaid;</script>
     <span class="n">use_fsdp</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span>
     <span class="n">fsdp_sharding_strategy</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"full"</span><span class="p">,</span> <span class="s2">"shard_grad_op"</span><span class="p">,</span> <span class="s2">"no_shard"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"full"</span>
 
-<div class="viewcode-block" id="PostTrainingConfig.__post_init__">
-<a class="viewcode-back" href="../../../api/post_training.html#medlatents.post_training.PostTrainingConfig.__post_init__">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">__post_init__</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Validate configuration after initialization."""</span>
-        <span class="c1"># Validate method-specific requirements</span>
+        <span class="c1"># ``method="ipo"``/``"kto"`` selects the matching DPOLoss variant unless</span>
+        <span class="c1"># ``loss_type`` was set explicitly.</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">method</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"ipo"</span><span class="p">,</span> <span class="s2">"kto"</span><span class="p">)</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">loss_type</span> <span class="o">==</span> <span class="s2">"sigmoid"</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">loss_type</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">method</span>
+
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">method</span> <span class="o">==</span> <span class="s2">"spo"</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_candidates</span> <span class="o">&lt;</span> <span class="mi">2</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"SPO requires at least 2 candidates per step"</span><span class="p">)</span>
 
@@ -597,8 +597,7 @@ window.runMermaid = runMermaid;</script>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"RL methods require at least 2 samples per prompt"</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">method</span> <span class="o">==</span> <span class="s2">"consistency"</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">teacher_path</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Consistency distillation requires a teacher model"</span><span class="p">)</span></div>
-
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Consistency distillation requires a teacher model"</span><span class="p">)</span>
 
 <div class="viewcode-block" id="PostTrainingConfig.from_preset">
 <a class="viewcode-back" href="../../../api/post_training.html#medlatents.post_training.PostTrainingConfig.from_preset">[docs]</a>

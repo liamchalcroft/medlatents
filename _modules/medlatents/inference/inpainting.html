@@ -474,14 +474,15 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.inference.inpainting</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""Inpainting utilities for all discrete latent model families.</span>
+<span></span><span class="sd">"""Token-space inpainting for each discrete model family.</span>
 
-<span class="sd">Supports:</span>
-<span class="sd">- Autoregressive: Iterative inpainting with confidence masking</span>
-<span class="sd">- MaskGIT: Natural inpainting with bidirectional context</span>
-<span class="sd">- Flow Matching: Conditional flow from masked state</span>
-<span class="sd">- D3PM/Diffusion: Repaint algorithm</span>
-<span class="sd">- Bayesian Flow: Conditional refinement</span>
+<span class="sd">``mask`` is True for known tokens and False for tokens to generate.</span>
+
+<span class="sd">- Autoregressive: left-to-right sampling of masked tokens</span>
+<span class="sd">- MaskGIT: iterative confidence-based unmasking</span>
+<span class="sd">- Flow matching: mixture-path Euler sampling with known tokens clamped</span>
+<span class="sd">- D3PM: RePaint</span>
+<span class="sd">- Bayesian flow: Bayesian updates on unknown tokens only</span>
 <span class="sd">"""</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
@@ -493,7 +494,7 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn.functional</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">F</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">jaxtyping</span><span class="w"> </span><span class="kn">import</span> <span class="n">Int</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">apply_token_mask</span><span class="p">,</span> <span class="n">confidence_mask</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">apply_token_mask</span>
 
 
 <div class="viewcode-block" id="inpaint_autoregressive">
@@ -504,54 +505,29 @@ window.runMermaid = runMermaid;</script>
     <span class="n">tokens</span><span class="p">:</span> <span class="n">Int</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch seq"</span><span class="p">],</span>
     <span class="n">mask</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
     <span class="n">mask_token</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
-    <span class="n">num_iterations</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">5</span><span class="p">,</span>
     <span class="n">temperature</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1.0</span><span class="p">,</span>
     <span class="n">top_p</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="mf">0.95</span><span class="p">,</span>
-    <span class="n">confidence_threshold</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.1</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Int</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch seq"</span><span class="p">]:</span>
-<span class="w">    </span><span class="sd">"""Inpaint using autoregressive model with iterative refinement."""</span>
+<span class="w">    </span><span class="sd">"""Inpaint with a causal model by sampling masked tokens left to right.</span>
+
+<span class="sd">    Each masked token i is drawn from p(x_i | x_&lt;i) (the logits at position</span>
+<span class="sd">    i - 1), conditioned on the already-inpainted prefix. Context to the right of</span>
+<span class="sd">    a masked token is not used. ``mask`` is True for known tokens, as a (seq,)</span>
+<span class="sd">    or (batch, seq) tensor; the first token must be known.</span>
+<span class="sd">    """</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">..sampling</span><span class="w"> </span><span class="kn">import</span> <span class="n">sample_nucleus</span>
 
-    <span class="n">result</span> <span class="o">=</span> <span class="n">tokens</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
+    <span class="n">keep</span> <span class="o">=</span> <span class="n">mask</span><span class="o">.</span><span class="n">expand_as</span><span class="p">(</span><span class="n">tokens</span><span class="p">)</span> <span class="k">if</span> <span class="n">mask</span><span class="o">.</span><span class="n">dim</span><span class="p">()</span> <span class="o">==</span> <span class="mi">1</span> <span class="k">else</span> <span class="n">mask</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">keep</span><span class="p">[:,</span> <span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">all</span><span class="p">():</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"The first token has no left context and must be known"</span><span class="p">)</span>
 
-    <span class="c1"># Apply initial mask</span>
-    <span class="n">result</span> <span class="o">=</span> <span class="n">apply_token_mask</span><span class="p">(</span><span class="n">result</span><span class="p">,</span> <span class="n">mask</span><span class="p">,</span> <span class="n">mask_token</span><span class="p">)</span>
-
-    <span class="k">for</span> <span class="n">_iteration</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_iterations</span><span class="p">):</span>
-        <span class="c1"># Forward pass</span>
-        <span class="n">logits</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="n">result</span><span class="p">)</span>
-
-        <span class="c1"># Apply temperature and get logits for masked positions</span>
-        <span class="n">scaled_logits</span> <span class="o">=</span> <span class="n">logits</span> <span class="o">/</span> <span class="n">temperature</span>
-
-        <span class="c1"># Apply nucleus filtering if top_p is set</span>
+    <span class="n">result</span> <span class="o">=</span> <span class="n">apply_token_mask</span><span class="p">(</span><span class="n">tokens</span><span class="p">,</span> <span class="n">mask</span><span class="p">,</span> <span class="n">mask_token</span><span class="p">)</span>
+    <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="p">(</span><span class="o">~</span><span class="n">keep</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">nonzero</span><span class="p">()</span><span class="o">.</span><span class="n">flatten</span><span class="p">()</span><span class="o">.</span><span class="n">tolist</span><span class="p">():</span>
+        <span class="n">logits</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="n">result</span><span class="p">[:,</span> <span class="p">:</span><span class="n">i</span><span class="p">])[:,</span> <span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">/</span> <span class="n">temperature</span>
         <span class="k">if</span> <span class="n">top_p</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">top_p</span> <span class="o">&lt;</span> <span class="mf">1.0</span><span class="p">:</span>
-            <span class="c1"># Reshape for batch filtering: [batch * seq_len, vocab_size]</span>
-            <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span><span class="p">,</span> <span class="n">vocab_size</span> <span class="o">=</span> <span class="n">scaled_logits</span><span class="o">.</span><span class="n">shape</span>
-            <span class="n">flat_logits</span> <span class="o">=</span> <span class="n">scaled_logits</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">)</span>
-            <span class="n">filtered_flat</span> <span class="o">=</span> <span class="n">sample_nucleus</span><span class="p">(</span><span class="n">flat_logits</span><span class="p">,</span> <span class="n">p</span><span class="o">=</span><span class="n">top_p</span><span class="p">)</span>
-            <span class="n">scaled_logits</span> <span class="o">=</span> <span class="n">filtered_flat</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">)</span>
-
-        <span class="c1"># Sample all positions at once</span>
-        <span class="n">probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">scaled_logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-        <span class="n">sampled</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">probs</span><span class="o">.</span><span class="n">size</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)),</span> <span class="n">num_samples</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-        <span class="n">sampled</span> <span class="o">=</span> <span class="n">sampled</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
-
-        <span class="c1"># Only update masked positions (where mask is False)</span>
-        <span class="n">result</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">mask</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">expand_as</span><span class="p">(</span><span class="n">result</span><span class="p">),</span> <span class="n">result</span><span class="p">,</span> <span class="n">sampled</span><span class="p">)</span>
-
-        <span class="c1"># Check confidence</span>
-        <span class="n">final_logits</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="n">result</span><span class="p">)</span>
-        <span class="n">conf_mask</span> <span class="o">=</span> <span class="n">confidence_mask</span><span class="p">(</span><span class="n">final_logits</span><span class="p">,</span> <span class="n">confidence_threshold</span><span class="p">)</span>
-
-        <span class="c1"># Update mask to include high-confidence predictions</span>
-        <span class="c1"># Only re-generate positions that are still low confidence</span>
-        <span class="n">mask</span> <span class="o">=</span> <span class="n">mask</span> <span class="o">|</span> <span class="n">conf_mask</span><span class="o">.</span><span class="n">all</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>  <span class="c1"># Keep if all samples are confident</span>
-
-        <span class="c1"># Early stopping if all positions are confident</span>
-        <span class="k">if</span> <span class="n">mask</span><span class="o">.</span><span class="n">all</span><span class="p">():</span>
-            <span class="k">break</span>
-
+            <span class="n">logits</span> <span class="o">=</span> <span class="n">sample_nucleus</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">p</span><span class="o">=</span><span class="n">top_p</span><span class="p">)</span>
+        <span class="n">sampled</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">),</span> <span class="n">num_samples</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">result</span><span class="p">[:,</span> <span class="n">i</span><span class="p">]</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">keep</span><span class="p">[:,</span> <span class="n">i</span><span class="p">],</span> <span class="n">result</span><span class="p">[:,</span> <span class="n">i</span><span class="p">],</span> <span class="n">sampled</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">result</span></div>
 
 
@@ -593,15 +569,14 @@ window.runMermaid = runMermaid;</script>
     <span class="c1"># Create scheduler</span>
     <span class="n">scheduler</span> <span class="o">=</span> <span class="n">MaskGITScheduler</span><span class="p">(</span><span class="n">num_iterations</span><span class="o">=</span><span class="n">num_steps</span><span class="p">,</span> <span class="n">schedule</span><span class="o">=</span><span class="n">schedule</span><span class="p">)</span>
 
-    <span class="c1"># Iterative refinement — scheduler.step takes the (batch, seq) "is-masked"</span>
-    <span class="c1"># mask, which is the negation of our visible mask.</span>
+    <span class="c1"># scheduler.step takes the "still masked" mask and returns it shrunk; tokens</span>
+    <span class="c1"># committed at earlier steps must not be resampled.</span>
+    <span class="n">still_masked</span> <span class="o">=</span> <span class="o">~</span><span class="n">mask_b</span>
     <span class="k">for</span> <span class="n">step</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_steps</span><span class="p">):</span>
         <span class="n">logits</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="n">result</span><span class="p">)</span>
-        <span class="n">result</span><span class="p">,</span> <span class="n">_current_mask</span> <span class="o">=</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">step</span><span class="p">(</span>
-            <span class="n">logits</span><span class="p">,</span> <span class="n">result</span><span class="p">,</span> <span class="o">~</span><span class="n">mask_b</span><span class="p">,</span> <span class="n">step</span><span class="p">,</span> <span class="n">temperature</span><span class="o">=</span><span class="n">temperature</span>
+        <span class="n">result</span><span class="p">,</span> <span class="n">still_masked</span> <span class="o">=</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">step</span><span class="p">(</span>
+            <span class="n">logits</span><span class="p">,</span> <span class="n">result</span><span class="p">,</span> <span class="n">still_masked</span><span class="p">,</span> <span class="n">step</span><span class="p">,</span> <span class="n">temperature</span><span class="o">=</span><span class="n">temperature</span>
         <span class="p">)</span>
-        <span class="c1"># Preserve known (visible) tokens after each step.</span>
-        <span class="n">result</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">mask_b</span><span class="p">,</span> <span class="n">tokens</span><span class="p">,</span> <span class="n">result</span><span class="p">)</span>
 
     <span class="k">return</span> <span class="n">result</span></div>
 
@@ -617,59 +592,51 @@ window.runMermaid = runMermaid;</script>
     <span class="n">mask_token</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
     <span class="n">num_steps</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">100</span><span class="p">,</span>
     <span class="n">temperature</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1.0</span><span class="p">,</span>
-    <span class="n">path_type</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"polynomial"</span><span class="p">,</span>
+    <span class="n">path_exponent</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">2.0</span><span class="p">,</span>
     <span class="n">source_dist_type</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"uniform"</span><span class="p">,</span>
     <span class="n">vocab_size</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">1024</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Int</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch seq"</span><span class="p">]:</span>
-<span class="w">    </span><span class="sd">"""Inpaint using flow matching with conditional generation."""</span>
+<span class="w">    </span><span class="sd">"""Inpaint with a discrete flow-matching model (mixture path, kappa(t) = t**exponent).</span>
+
+<span class="sd">    Unknown tokens start from the source distribution (``mask_token`` for the</span>
+<span class="sd">    "mask" source, uniform over ``vocab_size`` otherwise) and follow the Euler</span>
+<span class="sd">    update of the mixture path: at each step a token jumps to a sample of</span>
+<span class="sd">    p(x_1 | x_t) with probability (kappa(t+h) - kappa(t)) / (1 - kappa(t)).</span>
+<span class="sd">    Known tokens (``mask`` True) stay clean throughout. ``model(x_t=..., time=...)``</span>
+<span class="sd">    must return logits over x_1.</span>
+<span class="sd">    """</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">..flow_matching</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_path</span><span class="p">,</span> <span class="n">get_source_distribution</span>
 
-    <span class="n">device</span> <span class="o">=</span> <span class="n">tokens</span><span class="o">.</span><span class="n">device</span>
-    <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span> <span class="o">=</span> <span class="n">tokens</span><span class="o">.</span><span class="n">shape</span>
+    <span class="n">unknown</span> <span class="o">=</span> <span class="o">~</span><span class="p">(</span><span class="n">mask</span><span class="o">.</span><span class="n">expand_as</span><span class="p">(</span><span class="n">tokens</span><span class="p">)</span> <span class="k">if</span> <span class="n">mask</span><span class="o">.</span><span class="n">dim</span><span class="p">()</span> <span class="o">==</span> <span class="mi">1</span> <span class="k">else</span> <span class="n">mask</span><span class="p">)</span>
+    <span class="n">source</span> <span class="o">=</span> <span class="n">get_source_distribution</span><span class="p">(</span><span class="n">source_dist_type</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">,</span> <span class="n">mask_token</span><span class="o">=</span><span class="n">mask_token</span><span class="p">)</span>
+    <span class="n">kappa</span> <span class="o">=</span> <span class="n">get_path</span><span class="p">(</span><span class="s2">"polynomial"</span><span class="p">,</span> <span class="n">exponent</span><span class="o">=</span><span class="n">path_exponent</span><span class="p">)</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">kappa</span>
 
-    <span class="c1"># Initialize result with known and unknown regions</span>
-    <span class="n">result</span> <span class="o">=</span> <span class="n">tokens</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
+    <span class="n">x</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">unknown</span><span class="p">,</span> <span class="n">source</span><span class="o">.</span><span class="n">sample_like</span><span class="p">(</span><span class="n">tokens</span><span class="p">),</span> <span class="n">tokens</span><span class="p">)</span>
+    <span class="n">times</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">linspace</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">,</span> <span class="n">num_steps</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">tokens</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+    <span class="k">for</span> <span class="n">t</span><span class="p">,</span> <span class="n">t_next</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">times</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">],</span> <span class="n">times</span><span class="p">[</span><span class="mi">1</span><span class="p">:]):</span>
+        <span class="n">logits</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="n">x_t</span><span class="o">=</span><span class="n">x</span><span class="p">,</span> <span class="n">time</span><span class="o">=</span><span class="n">t</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="n">tokens</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]))</span> <span class="o">/</span> <span class="n">temperature</span>
+        <span class="n">x1</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits</span><span class="o">.</span><span class="n">float</span><span class="p">(),</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="o">-</span><span class="mi">2</span><span class="p">),</span> <span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">view_as</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
+        <span class="n">k_t</span><span class="p">,</span> <span class="n">k_next</span> <span class="o">=</span> <span class="n">kappa</span><span class="p">(</span><span class="n">t</span><span class="p">),</span> <span class="n">kappa</span><span class="p">(</span><span class="n">t_next</span><span class="p">)</span>
+        <span class="n">jump_prob</span> <span class="o">=</span> <span class="p">((</span><span class="n">k_next</span> <span class="o">-</span> <span class="n">k_t</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">k_t</span><span class="p">)</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="mf">1e-8</span><span class="p">))</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">max</span><span class="o">=</span><span class="mf">1.0</span><span class="p">)</span>
+        <span class="n">jump</span> <span class="o">=</span> <span class="n">unknown</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">device</span><span class="p">)</span> <span class="o">&lt;</span> <span class="n">jump_prob</span><span class="p">)</span>
+        <span class="n">x</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">jump</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">x</span></div>
 
-    <span class="c1"># Initialize masked regions from source distribution</span>
-    <span class="n">mask_token</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="s2">"special_tokens"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-    <span class="n">mask_id</span> <span class="o">=</span> <span class="n">mask_token</span><span class="o">.</span><span class="n">mask</span> <span class="k">if</span> <span class="n">mask_token</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
-    <span class="n">source_dist</span> <span class="o">=</span> <span class="n">get_source_distribution</span><span class="p">(</span><span class="n">source_dist_type</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">,</span> <span class="n">mask_token</span><span class="o">=</span><span class="n">mask_id</span><span class="p">)</span>
-    <span class="n">masked_init</span> <span class="o">=</span> <span class="n">source_dist</span><span class="o">.</span><span class="n">sample</span><span class="p">((</span><span class="n">batch_size</span><span class="p">,</span> <span class="p">(</span><span class="o">~</span><span class="n">mask</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">()))</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">)</span>
 
-    <span class="c1"># Place initialized masked tokens</span>
-    <span class="n">result</span><span class="p">[:,</span> <span class="o">~</span><span class="n">mask</span><span class="p">]</span> <span class="o">=</span> <span class="n">masked_init</span>
 
-    <span class="c1"># Setup path</span>
-    <span class="n">get_path</span><span class="p">(</span><span class="n">path_type</span><span class="p">,</span> <span class="n">power</span><span class="o">=</span><span class="mf">2.0</span><span class="p">)</span>
-
-    <span class="c1"># Flow from t=0 to t=1</span>
-    <span class="n">time_steps</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">linspace</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">,</span> <span class="n">num_steps</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
-    <span class="n">dt</span> <span class="o">=</span> <span class="n">time_steps</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">-</span> <span class="n">time_steps</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-
-    <span class="k">for</span> <span class="n">t</span> <span class="ow">in</span> <span class="n">time_steps</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]:</span>
-        <span class="n">t_batch</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="n">batch_size</span><span class="p">)</span>
-
-        <span class="c1"># Get velocity</span>
-        <span class="n">v</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="n">x_t</span><span class="o">=</span><span class="n">result</span><span class="p">,</span> <span class="n">time</span><span class="o">=</span><span class="n">t_batch</span><span class="p">)</span>
-
-        <span class="c1"># Apply temperature</span>
-        <span class="k">if</span> <span class="n">temperature</span> <span class="o">!=</span> <span class="mf">1.0</span><span class="p">:</span>
-            <span class="n">v</span> <span class="o">=</span> <span class="n">v</span> <span class="o">/</span> <span class="n">temperature</span>
-
-        <span class="c1"># Update only masked positions</span>
-        <span class="n">result_next</span> <span class="o">=</span> <span class="n">result</span> <span class="o">+</span> <span class="n">v</span> <span class="o">*</span> <span class="n">dt</span>
-
-        <span class="c1"># Convert to tokens</span>
-        <span class="k">if</span> <span class="n">source_dist_type</span> <span class="o">==</span> <span class="s2">"mask"</span><span class="p">:</span>
-            <span class="n">result_next</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">argmax</span><span class="p">(</span><span class="n">result_next</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-
-        <span class="c1"># Preserve known tokens</span>
-        <span class="n">result_next</span><span class="p">[:,</span> <span class="n">mask</span><span class="p">]</span> <span class="o">=</span> <span class="n">tokens</span><span class="p">[:,</span> <span class="n">mask</span><span class="p">]</span>
-
-        <span class="n">result</span> <span class="o">=</span> <span class="n">result_next</span>
-
-    <span class="k">return</span> <span class="n">result</span></div>
-
+<span class="k">def</span><span class="w"> </span><span class="nf">_repaint_schedule</span><span class="p">(</span><span class="n">num_levels</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">jump_length</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">jump_n_sample</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">int</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Noise levels visited by RePaint (Lugmayr et al., 2022, Algorithm 1 + appendix)."""</span>
+    <span class="n">jumps</span> <span class="o">=</span> <span class="nb">dict</span><span class="o">.</span><span class="n">fromkeys</span><span class="p">(</span><span class="nb">range</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">num_levels</span> <span class="o">-</span> <span class="n">jump_length</span><span class="p">,</span> <span class="n">jump_length</span><span class="p">),</span> <span class="n">jump_n_sample</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
+    <span class="n">level</span><span class="p">,</span> <span class="n">levels</span> <span class="o">=</span> <span class="n">num_levels</span><span class="p">,</span> <span class="p">[</span><span class="n">num_levels</span><span class="p">]</span>
+    <span class="k">while</span> <span class="n">level</span> <span class="o">&gt;=</span> <span class="mi">1</span><span class="p">:</span>
+        <span class="n">level</span> <span class="o">-=</span> <span class="mi">1</span>
+        <span class="n">levels</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">level</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">jumps</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">level</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="n">jumps</span><span class="p">[</span><span class="n">level</span><span class="p">]</span> <span class="o">-=</span> <span class="mi">1</span>
+            <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">jump_length</span><span class="p">):</span>
+                <span class="n">level</span> <span class="o">+=</span> <span class="mi">1</span>
+                <span class="n">levels</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">level</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">levels</span>
 
 
 <div class="viewcode-block" id="inpaint_diffusion_repaint">
@@ -680,48 +647,43 @@ window.runMermaid = runMermaid;</script>
     <span class="n">diffusion</span><span class="p">,</span>  <span class="c1"># D3PM instance</span>
     <span class="n">tokens</span><span class="p">:</span> <span class="n">Int</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch seq"</span><span class="p">],</span>
     <span class="n">mask</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
-    <span class="n">num_steps</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">50</span><span class="p">,</span>
     <span class="n">jump_length</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">10</span><span class="p">,</span>
     <span class="n">jump_n_sample</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">10</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Int</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch seq"</span><span class="p">]:</span>
-<span class="w">    </span><span class="sd">"""Inpaint using RePaint algorithm for discrete diffusion (D3PM)."""</span>
-    <span class="n">device</span> <span class="o">=</span> <span class="n">tokens</span><span class="o">.</span><span class="n">device</span>
-    <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span> <span class="o">=</span> <span class="n">tokens</span><span class="o">.</span><span class="n">shape</span>
+<span class="w">    </span><span class="sd">"""RePaint inpainting for a D3PM.</span>
 
-    <span class="c1"># Start from noise</span>
-    <span class="n">x_t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randint</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">diffusion</span><span class="o">.</span><span class="n">num_classes</span><span class="p">,</span> <span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span><span class="p">),</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+<span class="sd">    At every reverse step the unknown tokens come from ``diffusion.p_sample``</span>
+<span class="sd">    and the known tokens (``mask`` True) from ``q(x_{t-1} | x_0)``. Every</span>
+<span class="sd">    ``jump_length`` steps the sample is re-noised ``jump_length`` steps with the</span>
+<span class="sd">    forward process and denoised again, ``jump_n_sample - 1`` times</span>
+<span class="sd">    (``jump_n_sample=1`` disables resampling). Uses all diffusion timesteps.</span>
+<span class="sd">    """</span>
+    <span class="n">batch_size</span> <span class="o">=</span> <span class="n">tokens</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+    <span class="n">known</span> <span class="o">=</span> <span class="n">mask</span><span class="o">.</span><span class="n">expand_as</span><span class="p">(</span><span class="n">tokens</span><span class="p">)</span> <span class="k">if</span> <span class="n">mask</span><span class="o">.</span><span class="n">dim</span><span class="p">()</span> <span class="o">==</span> <span class="mi">1</span> <span class="k">else</span> <span class="n">mask</span>
 
-    <span class="c1"># Timesteps for reverse process</span>
-    <span class="n">timesteps</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">linspace</span><span class="p">(</span><span class="n">diffusion</span><span class="o">.</span><span class="n">num_timesteps</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="n">num_steps</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span><span class="o">.</span><span class="n">long</span><span class="p">()</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">at</span><span class="p">(</span><span class="n">t</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="n">batch_size</span><span class="p">,),</span> <span class="n">t</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">tokens</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">)</span>
 
-    <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">t</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">timesteps</span><span class="p">):</span>
-        <span class="n">t_batch</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="n">batch_size</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward_one_step</span><span class="p">(</span><span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Sample x_t ~ q(x_t | x_{t-1})."""</span>
+        <span class="k">if</span> <span class="n">diffusion</span><span class="o">.</span><span class="n">_matrix_free</span><span class="p">:</span>  <span class="c1"># absorbing: stay with prob alpha_t, else mask</span>
+            <span class="n">keep</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">device</span><span class="p">)</span> <span class="o">&lt;</span> <span class="n">diffusion</span><span class="o">.</span><span class="n">alphas</span><span class="p">[</span><span class="n">t</span><span class="p">]</span>
+            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">keep</span> <span class="o">|</span> <span class="p">(</span><span class="n">x</span> <span class="o">==</span> <span class="n">diffusion</span><span class="o">.</span><span class="n">mask_token</span><span class="p">),</span> <span class="n">x</span><span class="p">,</span> <span class="n">diffusion</span><span class="o">.</span><span class="n">mask_token</span><span class="p">)</span>
+        <span class="n">probs</span> <span class="o">=</span> <span class="n">diffusion</span><span class="o">.</span><span class="n">Q_t</span><span class="p">[</span><span class="n">t</span><span class="p">][</span><span class="n">x</span><span class="p">]</span>  <span class="c1"># rows of Q_t: P(x_t = . | x_{t-1})</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="o">-</span><span class="mi">2</span><span class="p">),</span> <span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">view_as</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
 
-        <span class="c1"># Reverse diffusion step (denoise)</span>
-        <span class="n">logits</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t_batch</span><span class="p">)</span>
-        <span class="n">probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-
-        <span class="c1"># Sample from predicted distribution</span>
-        <span class="n">x_0_pred</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">diffusion</span><span class="o">.</span><span class="n">num_classes</span><span class="p">),</span> <span class="n">num_samples</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span>
-            <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span>
-        <span class="p">)</span>
-
-        <span class="c1"># Apply mask: keep known regions</span>
-        <span class="n">x_0_pred</span><span class="p">[:,</span> <span class="n">mask</span><span class="p">]</span> <span class="o">=</span> <span class="n">tokens</span><span class="p">[:,</span> <span class="n">mask</span><span class="p">]</span>
-
-        <span class="c1"># Forward diffusion on known regions (if not last step and doing jumps)</span>
-        <span class="k">if</span> <span class="n">i</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">timesteps</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span> <span class="ow">and</span> <span class="p">(</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span> <span class="o">%</span> <span class="n">jump_length</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">jump_n_sample</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
-            <span class="c1"># Jump back: add noise to known regions</span>
-            <span class="n">jump_t</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="n">t</span> <span class="o">+</span> <span class="n">jump_length</span><span class="p">,</span> <span class="n">diffusion</span><span class="o">.</span><span class="n">num_timesteps</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
-            <span class="n">jump_t_batch</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="n">batch_size</span><span class="p">,),</span> <span class="n">jump_t</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
-
-            <span class="c1"># Forward diffuse known regions</span>
-            <span class="n">x_t_known</span> <span class="o">=</span> <span class="n">diffusion</span><span class="o">.</span><span class="n">q_sample</span><span class="p">(</span><span class="n">tokens</span><span class="p">[:,</span> <span class="n">mask</span><span class="p">]</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">),</span> <span class="n">jump_t_batch</span><span class="p">)</span>
-            <span class="n">x_0_pred</span><span class="p">[:,</span> <span class="n">mask</span><span class="p">]</span> <span class="o">=</span> <span class="n">x_t_known</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
-
-        <span class="n">x_t</span> <span class="o">=</span> <span class="n">x_0_pred</span>
-
-    <span class="k">return</span> <span class="n">x_t</span></div>
+    <span class="c1"># level l holds x_{l-1} (l noise steps applied); level 0 is clean data</span>
+    <span class="n">num_levels</span> <span class="o">=</span> <span class="n">diffusion</span><span class="o">.</span><span class="n">num_timesteps</span>
+    <span class="n">levels</span> <span class="o">=</span> <span class="n">_repaint_schedule</span><span class="p">(</span><span class="n">num_levels</span><span class="p">,</span> <span class="n">jump_length</span><span class="p">,</span> <span class="n">jump_n_sample</span><span class="p">)</span>
+    <span class="n">x</span> <span class="o">=</span> <span class="n">diffusion</span><span class="o">.</span><span class="n">q_sample</span><span class="p">(</span><span class="n">tokens</span><span class="p">,</span> <span class="n">at</span><span class="p">(</span><span class="n">num_levels</span> <span class="o">-</span> <span class="mi">1</span><span class="p">))</span>
+    <span class="k">for</span> <span class="n">cur</span><span class="p">,</span> <span class="n">nxt</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">levels</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">],</span> <span class="n">levels</span><span class="p">[</span><span class="mi">1</span><span class="p">:]):</span>
+        <span class="k">if</span> <span class="n">nxt</span> <span class="o">&lt;</span> <span class="n">cur</span><span class="p">:</span>
+            <span class="n">x_unknown</span> <span class="o">=</span> <span class="n">diffusion</span><span class="o">.</span><span class="n">p_sample</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">at</span><span class="p">(</span><span class="n">cur</span> <span class="o">-</span> <span class="mi">1</span><span class="p">))</span>
+            <span class="n">x_known</span> <span class="o">=</span> <span class="n">tokens</span> <span class="k">if</span> <span class="n">nxt</span> <span class="o">==</span> <span class="mi">0</span> <span class="k">else</span> <span class="n">diffusion</span><span class="o">.</span><span class="n">q_sample</span><span class="p">(</span><span class="n">tokens</span><span class="p">,</span> <span class="n">at</span><span class="p">(</span><span class="n">nxt</span> <span class="o">-</span> <span class="mi">1</span><span class="p">))</span>
+            <span class="n">x</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">known</span><span class="p">,</span> <span class="n">x_known</span><span class="p">,</span> <span class="n">x_unknown</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">x</span> <span class="o">=</span> <span class="n">forward_one_step</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">cur</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">x</span></div>
 
 
 
@@ -754,11 +716,12 @@ window.runMermaid = runMermaid;</script>
             <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="n">batch_size</span><span class="p">,),</span> <span class="nb">float</span><span class="p">(</span><span class="n">i</span><span class="p">),</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">),</span> <span class="n">continuous_time</span><span class="o">=</span><span class="kc">False</span>
         <span class="p">)</span>
 
-        <span class="c1"># Sample from current distribution</span>
+        <span class="c1"># Sample from current distribution; known tokens are fed in exactly</span>
         <span class="n">probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">params</span> <span class="o">/</span> <span class="n">temperature</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
         <span class="n">x_current</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">num_classes</span><span class="p">),</span> <span class="n">num_samples</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span>
             <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span>
         <span class="p">)</span>
+        <span class="n">x_current</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">mask</span><span class="p">,</span> <span class="n">tokens</span><span class="p">,</span> <span class="n">x_current</span><span class="p">)</span>
 
         <span class="c1"># Get network prediction</span>
         <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="n">batch_size</span><span class="p">,),</span> <span class="n">i</span> <span class="o">/</span> <span class="n">num_steps</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
@@ -801,17 +764,22 @@ window.runMermaid = runMermaid;</script>
     <span class="n">rasterization_method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"hilbert"</span><span class="p">,</span>
     <span class="o">**</span><span class="n">inpaint_kwargs</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""End-to-end volume inpainting: volume → tokens → inpaint → volume."""</span>
+<span class="w">    </span><span class="sd">"""End-to-end inpainting: volume -&gt; tokens -&gt; inpaint -&gt; volume.</span>
+
+<span class="sd">    ``tokenizer.encode(volume)`` must return a [batch, seq] token sequence</span>
+<span class="sd">    rasterized with ``rasterization_method``, and ``mask`` (True = keep) must</span>
+<span class="sd">    be given on the token grid, not at voxel resolution. ``model_type="diffusion"``</span>
+<span class="sd">    also needs ``diffusion=&lt;D3PM&gt;`` in ``inpaint_kwargs``.</span>
+<span class="sd">    """</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">spatial_to_sequence_mask</span>
 
-    <span class="n">device</span> <span class="o">=</span> <span class="n">volume</span><span class="o">.</span><span class="n">device</span>
-
-    <span class="c1"># Tokenize volume</span>
     <span class="n">tokens</span> <span class="o">=</span> <span class="n">tokenizer</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="n">volume</span><span class="p">)</span>
-
-    <span class="c1"># Convert spatial mask to sequence mask</span>
-    <span class="n">seq_mask</span> <span class="o">=</span> <span class="n">spatial_to_sequence_mask</span><span class="p">(</span><span class="n">mask</span><span class="p">,</span> <span class="n">rasterization_method</span><span class="p">)</span>
-    <span class="n">seq_mask</span> <span class="o">=</span> <span class="n">seq_mask</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">)</span>
+    <span class="n">seq_mask</span> <span class="o">=</span> <span class="n">spatial_to_sequence_mask</span><span class="p">(</span><span class="n">mask</span><span class="p">,</span> <span class="n">rasterization_method</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">volume</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">seq_mask</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">!=</span> <span class="n">tokens</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"mask covers </span><span class="si">{</span><span class="n">seq_mask</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="si">}</span><span class="s2"> positions but the tokenizer produced "</span>
+            <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">tokens</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="si">}</span><span class="s2"> tokens; give the mask on the token grid"</span>
+        <span class="p">)</span>
 
     <span class="c1"># Inpaint in token space</span>
     <span class="k">if</span> <span class="n">model_type</span> <span class="o">==</span> <span class="s2">"autoreg"</span><span class="p">:</span>
@@ -821,7 +789,9 @@ window.runMermaid = runMermaid;</script>
     <span class="k">elif</span> <span class="n">model_type</span> <span class="o">==</span> <span class="s2">"flow"</span><span class="p">:</span>
         <span class="n">inpainted_tokens</span> <span class="o">=</span> <span class="n">inpaint_flow_matching</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">tokens</span><span class="p">,</span> <span class="n">seq_mask</span><span class="p">,</span> <span class="o">**</span><span class="n">inpaint_kwargs</span><span class="p">)</span>
     <span class="k">elif</span> <span class="n">model_type</span> <span class="o">==</span> <span class="s2">"diffusion"</span><span class="p">:</span>
-        <span class="n">inpainted_tokens</span> <span class="o">=</span> <span class="n">inpaint_diffusion_repaint</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">tokens</span><span class="p">,</span> <span class="n">seq_mask</span><span class="p">,</span> <span class="o">**</span><span class="n">inpaint_kwargs</span><span class="p">)</span>
+        <span class="n">inpainted_tokens</span> <span class="o">=</span> <span class="n">inpaint_diffusion_repaint</span><span class="p">(</span>
+            <span class="n">model</span><span class="p">,</span> <span class="n">tokens</span><span class="o">=</span><span class="n">tokens</span><span class="p">,</span> <span class="n">mask</span><span class="o">=</span><span class="n">seq_mask</span><span class="p">,</span> <span class="o">**</span><span class="n">inpaint_kwargs</span>
+        <span class="p">)</span>
     <span class="k">elif</span> <span class="n">model_type</span> <span class="o">==</span> <span class="s2">"bayesian_flow"</span><span class="p">:</span>
         <span class="n">inpainted_tokens</span> <span class="o">=</span> <span class="n">inpaint_bayesian_flow</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">tokens</span><span class="p">,</span> <span class="n">seq_mask</span><span class="p">,</span> <span class="o">**</span><span class="n">inpaint_kwargs</span><span class="p">)</span>
     <span class="k">else</span><span class="p">:</span>

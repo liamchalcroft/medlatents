@@ -474,22 +474,15 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.post_training.distillation.reflow</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""Rectified Flow Reflow for straighter trajectories.</span>
+<span></span><span class="sd">"""Flow-matching fine-tuning on (source, data) pairs, exposed as "reflow".</span>
 
-<span class="sd">Reflow is an iterative procedure that trains a flow model on pairs generated</span>
-<span class="sd">by a previous flow model, producing straighter (more linear) trajectories</span>
-<span class="sd">that can be sampled with fewer steps.</span>
-
-<span class="sd">Key ideas:</span>
-<span class="sd">1. Generate (noise, data) pairs by running the flow forward and backward</span>
-<span class="sd">2. Train a new flow model on these pairs</span>
-<span class="sd">3. Repeat to get progressively straighter trajectories</span>
-
-<span class="sd">After reflow, few-step or even one-step generation becomes possible.</span>
-
-<span class="sd">References:</span>
-<span class="sd">- "Flow Straight and Fast" (Liu et al., 2022)</span>
-<span class="sd">- "Rectified Flow++" (improved reflow techniques)</span>
+<span class="sd">This is NOT reflow. Reflow (Liu et al., 2022, "Flow Straight and Fast") retrains on</span>
+<span class="sd">couplings (x_0, ODE_model(x_0)) produced by the current model, which straightens</span>
+<span class="sd">trajectories. With the all-mask source used here every x_0 is the same sequence, so</span>
+<span class="sd">such a coupling carries no information; ``ReflowPairGenerator`` instead pairs the</span>
+<span class="sd">mask source with real data, and ``ReflowTrainer`` is plain flow-matching fine-tuning</span>
+<span class="sd">(cross-entropy on x_1 from ``path.sample(t, x_0, x_1)``) repeated</span>
+<span class="sd">``num_reflow_iterations`` times. It does not reduce the number of sampling steps.</span>
 <span class="sd">"""</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
@@ -508,6 +501,7 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch_ema</span><span class="w"> </span><span class="kn">import</span> <span class="n">ExponentialMovingAverage</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tqdm</span><span class="w"> </span><span class="kn">import</span> <span class="n">tqdm</span>
 
+<span class="kn">from</span><span class="w"> </span><span class="nn">.._common</span><span class="w"> </span><span class="kn">import</span> <span class="n">build_accelerator</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..configs</span><span class="w"> </span><span class="kn">import</span> <span class="n">PostTrainingConfig</span>
 
 <span class="n">logger</span> <span class="o">=</span> <span class="n">logging</span><span class="o">.</span><span class="n">getLogger</span><span class="p">(</span><span class="vm">__name__</span><span class="p">)</span>
@@ -516,10 +510,10 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="ReflowPairGenerator">
 <a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.distillation.ReflowPairGenerator">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">ReflowPairGenerator</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Generate (noise, data) pairs for reflow training.</span>
+<span class="w">    </span><span class="sd">"""Pair real data with the all-mask source sequence.</span>
 
-<span class="sd">    Uses the current flow model to generate aligned pairs that represent</span>
-<span class="sd">    straight-line trajectories in probability space.</span>
+<span class="sd">    ``model``, ``path`` and ``num_inference_steps`` are stored but unused: no</span>
+<span class="sd">    generation happens (see the module docstring).</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="ReflowPairGenerator.__init__">
@@ -527,20 +521,11 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span>
-        <span class="n">path</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>  <span class="c1"># MixtureDiscreteProbPath or similar</span>
+        <span class="n">path</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
         <span class="n">vocab_size</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
         <span class="n">device</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
         <span class="n">num_inference_steps</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">50</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Initialize pair generator.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            model: Current flow model</span>
-<span class="sd">            path: Flow probability path</span>
-<span class="sd">            vocab_size: Vocabulary size for discrete models</span>
-<span class="sd">            device: Computation device</span>
-<span class="sd">            num_inference_steps: Steps for generation</span>
-<span class="sd">        """</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">model</span> <span class="o">=</span> <span class="n">model</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">path</span> <span class="o">=</span> <span class="n">path</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">=</span> <span class="n">vocab_size</span>
@@ -556,50 +541,13 @@ window.runMermaid = runMermaid;</script>
         <span class="n">data_samples</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
         <span class="n">batch_size</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">32</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Generate (noise, data) pairs from real data.</span>
+<span class="w">        </span><span class="sd">"""Return (source, data) on CPU: source is all mask tokens (= ``vocab_size``)</span>
+<span class="sd">        with the shape of ``data_samples`` [N, L], data is ``data_samples`` itself.</span>
 
-<span class="sd">        For each data sample x_1:</span>
-<span class="sd">        1. Sample noise x_0 from source distribution</span>
-<span class="sd">        2. Generate trajectory: x_0 -&gt; x_1' (using model)</span>
-<span class="sd">        3. Store pair (x_0, x_1)</span>
-
-<span class="sd">        The key insight is that we use the REAL x_1 as target,</span>
-<span class="sd">        not the model's generated x_1', creating straighter paths.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            data_samples: Real data samples [N, seq_len]</span>
-<span class="sd">            batch_size: Batch size for generation</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Tuple of (noise_samples, data_samples) for training</span>
+<span class="sd">        ``batch_size`` is unused.</span>
 <span class="sd">        """</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">eval</span><span class="p">()</span>
-        <span class="n">all_noise</span> <span class="o">=</span> <span class="p">[]</span>
-        <span class="n">all_data</span> <span class="o">=</span> <span class="p">[]</span>
-
-        <span class="n">num_samples</span> <span class="o">=</span> <span class="n">data_samples</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-        <span class="n">num_batches</span> <span class="o">=</span> <span class="p">(</span><span class="n">num_samples</span> <span class="o">+</span> <span class="n">batch_size</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span> <span class="o">//</span> <span class="n">batch_size</span>
-
-        <span class="k">for</span> <span class="n">batch_idx</span> <span class="ow">in</span> <span class="n">tqdm</span><span class="p">(</span><span class="nb">range</span><span class="p">(</span><span class="n">num_batches</span><span class="p">),</span> <span class="n">desc</span><span class="o">=</span><span class="s2">"Generating reflow pairs"</span><span class="p">):</span>
-            <span class="n">start_idx</span> <span class="o">=</span> <span class="n">batch_idx</span> <span class="o">*</span> <span class="n">batch_size</span>
-            <span class="n">end_idx</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="n">start_idx</span> <span class="o">+</span> <span class="n">batch_size</span><span class="p">,</span> <span class="n">num_samples</span><span class="p">)</span>
-            <span class="n">batch_data</span> <span class="o">=</span> <span class="n">data_samples</span><span class="p">[</span><span class="n">start_idx</span><span class="p">:</span><span class="n">end_idx</span><span class="p">]</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-            <span class="n">current_batch_size</span> <span class="o">=</span> <span class="n">batch_data</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-            <span class="n">seq_len</span> <span class="o">=</span> <span class="n">batch_data</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span>
-
-            <span class="c1"># Sample source noise (mask tokens for discrete)</span>
-            <span class="n">mask_token</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span>  <span class="c1"># Common convention</span>
-            <span class="n">x_0</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">(</span>
-                <span class="p">(</span><span class="n">current_batch_size</span><span class="p">,</span> <span class="n">seq_len</span><span class="p">),</span>
-                <span class="n">mask_token</span><span class="p">,</span>
-                <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">,</span>
-                <span class="n">device</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
-            <span class="p">)</span>
-
-            <span class="n">all_noise</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">x_0</span><span class="o">.</span><span class="n">cpu</span><span class="p">())</span>
-            <span class="n">all_data</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">batch_data</span><span class="o">.</span><span class="n">cpu</span><span class="p">())</span>
-
-        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">(</span><span class="n">all_noise</span><span class="p">),</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">(</span><span class="n">all_data</span><span class="p">)</span></div>
+        <span class="n">source</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">data_samples</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">source</span><span class="o">.</span><span class="n">cpu</span><span class="p">(),</span> <span class="n">data_samples</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span></div>
 </div>
 
 
@@ -607,15 +555,9 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="ReflowTrainer">
 <a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.distillation.ReflowTrainer">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">ReflowTrainer</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Iterative reflow training for flow matching models.</span>
+<span class="w">    </span><span class="sd">"""Repeated flow-matching fine-tuning on (mask source, real data) pairs.</span>
 
-<span class="sd">    Implements the reflow procedure:</span>
-<span class="sd">    1. Generate pairs from current model</span>
-<span class="sd">    2. Train on pairs to get straighter trajectories</span>
-<span class="sd">    3. Repeat</span>
-
-<span class="sd">    Each iteration produces more linear trajectories, enabling</span>
-<span class="sd">    faster sampling with fewer steps.</span>
+<span class="sd">    See the module docstring: despite the name this does not implement reflow.</span>
 
 <span class="sd">    Example:</span>
 <span class="sd">        &gt;&gt;&gt; trainer = ReflowTrainer(</span>
@@ -659,31 +601,7 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">=</span> <span class="n">vocab_size</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">num_inference_steps</span> <span class="o">=</span> <span class="n">num_inference_steps</span>
 
-        <span class="c1"># Setup accelerator</span>
-        <span class="k">if</span> <span class="n">accelerator</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">fsdp_plugin</span> <span class="o">=</span> <span class="kc">None</span>
-            <span class="k">if</span> <span class="n">config</span><span class="o">.</span><span class="n">use_fsdp</span><span class="p">:</span>
-                <span class="kn">from</span><span class="w"> </span><span class="nn">accelerate</span><span class="w"> </span><span class="kn">import</span> <span class="n">FullyShardedDataParallelPlugin</span>
-                <span class="kn">from</span><span class="w"> </span><span class="nn">torch.distributed.fsdp.fully_sharded_data_parallel</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
-                    <span class="n">FullOptimStateDictConfig</span><span class="p">,</span>
-                    <span class="n">FullStateDictConfig</span><span class="p">,</span>
-                <span class="p">)</span>
-
-                <span class="n">fsdp_plugin</span> <span class="o">=</span> <span class="n">FullyShardedDataParallelPlugin</span><span class="p">(</span>
-                    <span class="n">state_dict_config</span><span class="o">=</span><span class="n">FullStateDictConfig</span><span class="p">(</span><span class="n">offload_to_cpu</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">rank0_only</span><span class="o">=</span><span class="kc">False</span><span class="p">),</span>
-                    <span class="n">optim_state_dict_config</span><span class="o">=</span><span class="n">FullOptimStateDictConfig</span><span class="p">(</span>
-                        <span class="n">offload_to_cpu</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">rank0_only</span><span class="o">=</span><span class="kc">False</span>
-                    <span class="p">),</span>
-                <span class="p">)</span>
-
-            <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span> <span class="o">=</span> <span class="n">Accelerator</span><span class="p">(</span>
-                <span class="n">gradient_accumulation_steps</span><span class="o">=</span><span class="n">config</span><span class="o">.</span><span class="n">gradient_accumulation_steps</span><span class="p">,</span>
-                <span class="n">log_with</span><span class="o">=</span><span class="s2">"wandb"</span> <span class="k">if</span> <span class="n">config</span><span class="o">.</span><span class="n">wandb_project</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
-                <span class="n">mixed_precision</span><span class="o">=</span><span class="n">config</span><span class="o">.</span><span class="n">mixed_precision</span><span class="p">,</span>
-                <span class="n">fsdp_plugin</span><span class="o">=</span><span class="n">fsdp_plugin</span><span class="p">,</span>
-            <span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span> <span class="o">=</span> <span class="n">accelerator</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span> <span class="o">=</span> <span class="n">accelerator</span> <span class="ow">or</span> <span class="n">build_accelerator</span><span class="p">(</span><span class="n">config</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="n">config</span><span class="o">.</span><span class="n">seed</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">set_seed</span><span class="p">(</span><span class="n">config</span><span class="o">.</span><span class="n">seed</span><span class="p">)</span>
@@ -837,9 +755,8 @@ window.runMermaid = runMermaid;</script>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
 <span class="w">        </span><span class="sd">"""Run one complete reflow iteration.</span>
 
-<span class="sd">        1. Collect data samples</span>
-<span class="sd">        2. Generate (noise, data) pairs</span>
-<span class="sd">        3. Train on pairs</span>
+<span class="sd">        Collects up to ``max_pairs`` data samples, pairs them with the mask source and</span>
+<span class="sd">        trains on them for ``num_train_steps``.</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            data_loader: DataLoader with training data</span>

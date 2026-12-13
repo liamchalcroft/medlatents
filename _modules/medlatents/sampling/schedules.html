@@ -493,11 +493,6 @@ window.runMermaid = runMermaid;</script>
 <span class="n">GuidanceSchedule</span> <span class="o">=</span> <span class="n">Callable</span><span class="p">[[</span><span class="nb">float</span><span class="p">,</span> <span class="nb">float</span><span class="p">],</span> <span class="nb">float</span><span class="p">]</span>
 
 
-<span class="c1"># ============================================================================</span>
-<span class="c1"># SAMPLING-SPECIFIC GUIDANCE SCHEDULES</span>
-<span class="c1"># ============================================================================</span>
-
-
 <span class="k">def</span><span class="w"> </span><span class="nf">_validate_progress</span><span class="p">(</span><span class="n">progress</span><span class="p">:</span> <span class="nb">float</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">progress</span><span class="p">,</span> <span class="p">(</span><span class="nb">int</span><span class="p">,</span> <span class="nb">float</span><span class="p">))</span> <span class="ow">or</span> <span class="ow">not</span> <span class="p">(</span><span class="mf">0.0</span> <span class="o">&lt;=</span> <span class="n">progress</span> <span class="o">&lt;=</span> <span class="mf">1.0</span><span class="p">):</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"progress must be in [0, 1], got </span><span class="si">{</span><span class="n">progress</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
@@ -550,28 +545,8 @@ window.runMermaid = runMermaid;</script>
 
 <div class="viewcode-block" id="cfg_zero_guidance">
 <a class="viewcode-back" href="../../../api/sampling.html#medlatents.sampling.cfg_zero_guidance">[docs]</a>
-<span class="k">def</span><span class="w"> </span><span class="nf">cfg_zero_guidance</span><span class="p">(</span>
-    <span class="n">progress</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
-    <span class="n">base_scale</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
-<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    CFG-Zero time-dependent guidance weighting.</span>
-
-<span class="sd">    Uses parabolic weighting: w(t) = 4*t*(1-t) which peaks at t=0.5</span>
-<span class="sd">    and is zero at the boundaries. This prevents over-guidance at</span>
-<span class="sd">    the start and end of sampling.</span>
-
-<span class="sd">    Reference:</span>
-<span class="sd">        "Classifier-Free Guidance is a Predictor-Corrector" and</span>
-<span class="sd">        related work on time-dependent CFG weighting.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        progress: Progress from 0 to 1 (corresponds to time t)</span>
-<span class="sd">        base_scale: Base guidance scale</span>
-
-<span class="sd">    Returns:</span>
-<span class="sd">        Time-weighted guidance scale: 1 + (base_scale - 1) * 4*t*(1-t)</span>
-<span class="sd">    """</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">cfg_zero_guidance</span><span class="p">(</span><span class="n">progress</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">base_scale</span><span class="p">:</span> <span class="nb">float</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Parabolic schedule ``1 + (base_scale - 1) * 4 t (1 - t)``: no guidance at either end."""</span>
     <span class="n">_validate_progress</span><span class="p">(</span><span class="n">progress</span><span class="p">)</span>
     <span class="n">t_weight</span> <span class="o">=</span> <span class="mi">4</span> <span class="o">*</span> <span class="n">progress</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">progress</span><span class="p">)</span>
     <span class="k">return</span> <span class="mf">1.0</span> <span class="o">+</span> <span class="p">(</span><span class="n">base_scale</span> <span class="o">-</span> <span class="mf">1.0</span><span class="p">)</span> <span class="o">*</span> <span class="n">t_weight</span></div>
@@ -586,40 +561,20 @@ window.runMermaid = runMermaid;</script>
     <span class="n">zero_init_steps</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.1</span><span class="p">,</span>
     <span class="n">scale_factor</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1.0</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    CFG-Zero* improved guidance (2025).</span>
+<span class="w">    </span><span class="sd">"""Parabolic schedule with no guidance for the first ``zero_init_steps`` of progress.</span>
 
-<span class="sd">    Adds two improvements over CFG-Zero:</span>
-<span class="sd">    1. Zero-init: Zero out guidance for the first few steps (pure noise region)</span>
-<span class="sd">    2. Optimized scale: Apply a learned/tuned scale factor</span>
-
-<span class="sd">    Reference: "CFG-Zero*: Improved Classifier-Free Guidance for Flow Matching Models"</span>
-<span class="sd">               (arXiv:2503.18886)</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        progress: Progress from 0 to 1 (corresponds to time t)</span>
-<span class="sd">        base_scale: Base guidance scale</span>
-<span class="sd">        zero_init_steps: Fraction of steps at start to zero out guidance (default 0.1 = 10%)</span>
-<span class="sd">        scale_factor: Scale factor for guidance (tune per model, default 1.0)</span>
-
-<span class="sd">    Returns:</span>
-<span class="sd">        Optimized guidance scale</span>
+<span class="sd">    Only borrows the zero-init idea from CFG-Zero* (arXiv:2503.18886). The paper's</span>
+<span class="sd">    method also rescales the unconditional prediction by the projection</span>
+<span class="sd">    ``&lt;v_c, v_u&gt; / |v_u|^2`` and zeroes the *velocity* (not the guidance) early on,</span>
+<span class="sd">    which needs the model outputs and cannot be expressed as a scale schedule.</span>
 <span class="sd">    """</span>
     <span class="n">_validate_progress</span><span class="p">(</span><span class="n">progress</span><span class="p">)</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="mf">0.0</span> <span class="o">&lt;=</span> <span class="n">zero_init_steps</span> <span class="o">&lt;=</span> <span class="mf">1.0</span><span class="p">):</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"zero_init_steps must be in [0, 1], got </span><span class="si">{</span><span class="n">zero_init_steps</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
-
-    <span class="c1"># Zero-init: no guidance in the pure noise region</span>
     <span class="k">if</span> <span class="n">progress</span> <span class="o">&lt;</span> <span class="n">zero_init_steps</span><span class="p">:</span>
         <span class="k">return</span> <span class="mf">1.0</span>
-
-    <span class="c1"># Parabolic weighting (same as CFG-Zero)</span>
     <span class="n">t_weight</span> <span class="o">=</span> <span class="mi">4</span> <span class="o">*</span> <span class="n">progress</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">progress</span><span class="p">)</span>
-
-    <span class="c1"># Apply optimized scale factor</span>
-    <span class="n">effective_scale</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">+</span> <span class="p">(</span><span class="n">base_scale</span> <span class="o">-</span> <span class="mf">1.0</span><span class="p">)</span> <span class="o">*</span> <span class="n">t_weight</span> <span class="o">*</span> <span class="n">scale_factor</span>
-
-    <span class="k">return</span> <span class="n">effective_scale</span></div>
+    <span class="k">return</span> <span class="mf">1.0</span> <span class="o">+</span> <span class="p">(</span><span class="n">base_scale</span> <span class="o">-</span> <span class="mf">1.0</span><span class="p">)</span> <span class="o">*</span> <span class="n">t_weight</span> <span class="o">*</span> <span class="n">scale_factor</span></div>
 
 
 
@@ -631,23 +586,7 @@ window.runMermaid = runMermaid;</script>
     <span class="n">warmup</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.2</span><span class="p">,</span>
     <span class="n">cooldown</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.1</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    Dynamic guidance schedule with warmup and cooldown.</span>
-
-<span class="sd">    Provides weak guidance at start (noise region) and end (fine details),</span>
-<span class="sd">    with strong guidance in the middle where structure forms.</span>
-
-<span class="sd">    Based on findings from discrete diffusion guidance research (2024-2025).</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        progress: Progress from 0 to 1</span>
-<span class="sd">        base_scale: Maximum guidance scale</span>
-<span class="sd">        warmup: Fraction of steps for warmup (weak guidance)</span>
-<span class="sd">        cooldown: Fraction of steps for cooldown (weak guidance)</span>
-
-<span class="sd">    Returns:</span>
-<span class="sd">        Guidance scale at this progress</span>
-<span class="sd">    """</span>
+<span class="w">    </span><span class="sd">"""Trapezoid: ramp 1 -&gt; ``base_scale`` over ``warmup``, hold, ramp back over ``cooldown``."""</span>
     <span class="n">_validate_progress</span><span class="p">(</span><span class="n">progress</span><span class="p">)</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="mf">0.0</span> <span class="o">&lt;=</span> <span class="n">warmup</span> <span class="o">&lt;=</span> <span class="mf">1.0</span><span class="p">):</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"warmup must be in [0, 1], got </span><span class="si">{</span><span class="n">warmup</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>

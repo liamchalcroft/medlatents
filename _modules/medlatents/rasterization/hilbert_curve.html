@@ -726,67 +726,43 @@ window.runMermaid = runMermaid;</script>
     <span class="nd">@staticmethod</span>
     <span class="nd">@lru_cache</span><span class="p">(</span><span class="n">maxsize</span><span class="o">=</span><span class="mi">32</span><span class="p">)</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">_hilbert_curve_3d</span><span class="p">(</span><span class="n">order</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Generate 3D Hilbert curve of given order using vectorized operations.</span>
+<span class="w">        </span><span class="sd">"""3D Hilbert curve of side ``2**order``: ``curve[z, y, x]`` is the visit index.</span>
 
-<span class="sd">        Cached for performance - curves are computed once per order.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            order: curve order (size will be 2^order x 2^order x 2^order)</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            curve: [2^order, 2^order, 2^order] array with traversal indices</span>
+<span class="sd">        Uses Skilling's transpose-to-axes construction ("Programming the Hilbert</span>
+<span class="sd">        curve", AIP Conf. Proc. 707, 2004), vectorized over all indices, so</span>
+<span class="sd">        consecutive indices are always face-adjacent voxels.</span>
 <span class="sd">        """</span>
+        <span class="n">n_dims</span> <span class="o">=</span> <span class="mi">3</span>
         <span class="n">n</span> <span class="o">=</span> <span class="mi">2</span><span class="o">**</span><span class="n">order</span>
-        <span class="n">total</span> <span class="o">=</span> <span class="n">n</span> <span class="o">*</span> <span class="n">n</span> <span class="o">*</span> <span class="n">n</span>
+        <span class="n">d</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">n</span><span class="o">**</span><span class="n">n_dims</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
 
-        <span class="c1"># Vectorized Hilbert d2xyz conversion for 3D</span>
-        <span class="n">d</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">total</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
-        <span class="n">x</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">total</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
-        <span class="n">y</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">total</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
-        <span class="n">z</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">total</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
+        <span class="c1"># De-interleave the index into its "transposed" form: bit k of axis i is</span>
+        <span class="c1"># bit (k * n_dims + n_dims - 1 - i) of d.</span>
+        <span class="n">axes</span> <span class="o">=</span> <span class="p">[</span><span class="n">np</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">d</span><span class="p">)</span> <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_dims</span><span class="p">)]</span>
+        <span class="k">for</span> <span class="n">k</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">order</span><span class="p">):</span>
+            <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_dims</span><span class="p">):</span>
+                <span class="n">axes</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">|=</span> <span class="p">((</span><span class="n">d</span> <span class="o">&gt;&gt;</span> <span class="p">(</span><span class="n">k</span> <span class="o">*</span> <span class="n">n_dims</span> <span class="o">+</span> <span class="n">n_dims</span> <span class="o">-</span> <span class="mi">1</span> <span class="o">-</span> <span class="n">i</span><span class="p">))</span> <span class="o">&amp;</span> <span class="mi">1</span><span class="p">)</span> <span class="o">&lt;&lt;</span> <span class="n">k</span>
 
-        <span class="n">s</span> <span class="o">=</span> <span class="mi">1</span>
-        <span class="n">d_remaining</span> <span class="o">=</span> <span class="n">d</span><span class="o">.</span><span class="n">copy</span><span class="p">()</span>
-        <span class="k">while</span> <span class="n">s</span> <span class="o">&lt;</span> <span class="n">n</span><span class="p">:</span>
-            <span class="c1"># Extract quadrant bits</span>
-            <span class="n">rx</span> <span class="o">=</span> <span class="p">(</span><span class="n">d_remaining</span> <span class="o">&gt;&gt;</span> <span class="mi">2</span><span class="p">)</span> <span class="o">&amp;</span> <span class="mi">1</span>
-            <span class="n">ry</span> <span class="o">=</span> <span class="p">((</span><span class="n">d_remaining</span> <span class="o">&gt;&gt;</span> <span class="mi">1</span><span class="p">)</span> <span class="o">^</span> <span class="n">rx</span><span class="p">)</span> <span class="o">&amp;</span> <span class="mi">1</span>
-            <span class="n">rz</span> <span class="o">=</span> <span class="p">(</span><span class="n">d_remaining</span> <span class="o">^</span> <span class="p">(</span><span class="n">d_remaining</span> <span class="o">&gt;&gt;</span> <span class="mi">1</span><span class="p">))</span> <span class="o">&amp;</span> <span class="mi">1</span>
+        <span class="k">if</span> <span class="n">order</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="c1"># Gray decode.</span>
+            <span class="n">t</span> <span class="o">=</span> <span class="n">axes</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">&gt;&gt;</span> <span class="mi">1</span>
+            <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_dims</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">):</span>
+                <span class="n">axes</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">^=</span> <span class="n">axes</span><span class="p">[</span><span class="n">i</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span>
+            <span class="n">axes</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">^=</span> <span class="n">t</span>
+            <span class="c1"># Undo the excess rotations/reflections.</span>
+            <span class="n">q</span> <span class="o">=</span> <span class="mi">2</span>
+            <span class="k">while</span> <span class="n">q</span> <span class="o">!=</span> <span class="n">n</span><span class="p">:</span>
+                <span class="n">p</span> <span class="o">=</span> <span class="n">q</span> <span class="o">-</span> <span class="mi">1</span>
+                <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_dims</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">):</span>
+                    <span class="n">invert</span> <span class="o">=</span> <span class="p">(</span><span class="n">axes</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">&amp;</span> <span class="n">q</span><span class="p">)</span> <span class="o">!=</span> <span class="mi">0</span>
+                    <span class="n">axes</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">invert</span><span class="p">,</span> <span class="n">axes</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">^</span> <span class="n">p</span><span class="p">,</span> <span class="n">axes</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
+                    <span class="n">t</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">invert</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="p">(</span><span class="n">axes</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">^</span> <span class="n">axes</span><span class="p">[</span><span class="n">i</span><span class="p">])</span> <span class="o">&amp;</span> <span class="n">p</span><span class="p">)</span>
+                    <span class="n">axes</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">^=</span> <span class="n">t</span>
+                    <span class="n">axes</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">^=</span> <span class="n">t</span>
+                <span class="n">q</span> <span class="o">&lt;&lt;=</span> <span class="mi">1</span>
 
-            <span class="c1"># Rotation for rz==0, ry==0 (swap x,z and conditionally flip)</span>
-            <span class="n">mask_rz0_ry0</span> <span class="o">=</span> <span class="p">(</span><span class="n">rz</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">ry</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span>
-            <span class="n">mask_rz0_ry0_rx1</span> <span class="o">=</span> <span class="n">mask_rz0_ry0</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">rx</span> <span class="o">==</span> <span class="mi">1</span><span class="p">)</span>
-            <span class="c1"># Flip x and z where rz==0, ry==0, rx==1</span>
-            <span class="n">x</span><span class="p">[</span><span class="n">mask_rz0_ry0_rx1</span><span class="p">]</span> <span class="o">=</span> <span class="n">s</span> <span class="o">-</span> <span class="mi">1</span> <span class="o">-</span> <span class="n">x</span><span class="p">[</span><span class="n">mask_rz0_ry0_rx1</span><span class="p">]</span>
-            <span class="n">z</span><span class="p">[</span><span class="n">mask_rz0_ry0_rx1</span><span class="p">]</span> <span class="o">=</span> <span class="n">s</span> <span class="o">-</span> <span class="mi">1</span> <span class="o">-</span> <span class="n">z</span><span class="p">[</span><span class="n">mask_rz0_ry0_rx1</span><span class="p">]</span>
-            <span class="c1"># Swap x, z where rz==0, ry==0</span>
-            <span class="n">x_temp</span> <span class="o">=</span> <span class="n">x</span><span class="p">[</span><span class="n">mask_rz0_ry0</span><span class="p">]</span><span class="o">.</span><span class="n">copy</span><span class="p">()</span>
-            <span class="n">x</span><span class="p">[</span><span class="n">mask_rz0_ry0</span><span class="p">]</span> <span class="o">=</span> <span class="n">z</span><span class="p">[</span><span class="n">mask_rz0_ry0</span><span class="p">]</span>
-            <span class="n">z</span><span class="p">[</span><span class="n">mask_rz0_ry0</span><span class="p">]</span> <span class="o">=</span> <span class="n">x_temp</span>
-
-            <span class="c1"># Rotation for rz==0, ry==1 (swap y,z and conditionally flip)</span>
-            <span class="n">mask_rz0_ry1</span> <span class="o">=</span> <span class="p">(</span><span class="n">rz</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">ry</span> <span class="o">==</span> <span class="mi">1</span><span class="p">)</span>
-            <span class="n">mask_rz0_ry1_rx0</span> <span class="o">=</span> <span class="n">mask_rz0_ry1</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">rx</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span>
-            <span class="c1"># Flip y and z where rz==0, ry==1, rx==0</span>
-            <span class="n">y</span><span class="p">[</span><span class="n">mask_rz0_ry1_rx0</span><span class="p">]</span> <span class="o">=</span> <span class="n">s</span> <span class="o">-</span> <span class="mi">1</span> <span class="o">-</span> <span class="n">y</span><span class="p">[</span><span class="n">mask_rz0_ry1_rx0</span><span class="p">]</span>
-            <span class="n">z</span><span class="p">[</span><span class="n">mask_rz0_ry1_rx0</span><span class="p">]</span> <span class="o">=</span> <span class="n">s</span> <span class="o">-</span> <span class="mi">1</span> <span class="o">-</span> <span class="n">z</span><span class="p">[</span><span class="n">mask_rz0_ry1_rx0</span><span class="p">]</span>
-            <span class="c1"># Swap y, z where rz==0, ry==1</span>
-            <span class="n">y_temp</span> <span class="o">=</span> <span class="n">y</span><span class="p">[</span><span class="n">mask_rz0_ry1</span><span class="p">]</span><span class="o">.</span><span class="n">copy</span><span class="p">()</span>
-            <span class="n">y</span><span class="p">[</span><span class="n">mask_rz0_ry1</span><span class="p">]</span> <span class="o">=</span> <span class="n">z</span><span class="p">[</span><span class="n">mask_rz0_ry1</span><span class="p">]</span>
-            <span class="n">z</span><span class="p">[</span><span class="n">mask_rz0_ry1</span><span class="p">]</span> <span class="o">=</span> <span class="n">y_temp</span>
-
-            <span class="c1"># Translate based on quadrant</span>
-            <span class="n">x</span> <span class="o">+=</span> <span class="n">s</span> <span class="o">*</span> <span class="n">rx</span>
-            <span class="n">y</span> <span class="o">+=</span> <span class="n">s</span> <span class="o">*</span> <span class="n">ry</span>
-            <span class="n">z</span> <span class="o">+=</span> <span class="n">s</span> <span class="o">*</span> <span class="n">rz</span>
-            <span class="n">d_remaining</span> <span class="o">&gt;&gt;=</span> <span class="mi">3</span>
-            <span class="n">s</span> <span class="o">&lt;&lt;=</span> <span class="mi">1</span>
-
-        <span class="c1"># Build curve array</span>
         <span class="n">curve</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">zeros</span><span class="p">((</span><span class="n">n</span><span class="p">,</span> <span class="n">n</span><span class="p">,</span> <span class="n">n</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
-        <span class="n">curve</span><span class="p">[</span><span class="n">z</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="n">x</span><span class="p">]</span> <span class="o">=</span> <span class="n">d</span>
-
+        <span class="n">curve</span><span class="p">[</span><span class="n">axes</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">axes</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="n">axes</span><span class="p">[</span><span class="mi">2</span><span class="p">]]</span> <span class="o">=</span> <span class="n">d</span>
         <span class="k">return</span> <span class="n">curve</span>
 
 <div class="viewcode-block" id="HilbertCurve.spatial_to_sequence_3d">

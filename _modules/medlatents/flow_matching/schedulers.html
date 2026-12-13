@@ -483,8 +483,8 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">    - SD3: Stable Diffusion 3 (timestep shifting)</span>
 <span class="sd">    - "Flow Matching for Generative Modeling" (Lipman et al., 2022)</span>
 
-<span class="sd">Note: u_shaped, logit_normal samplers and get_timestep_sampler are imported</span>
-<span class="sd">from common/time.py to avoid duplication.</span>
+<span class="sd">The u-shaped and logit-normal samplers and ``get_timestep_sampler`` are</span>
+<span class="sd">re-exported from ``medlatents.common.time``.</span>
 <span class="sd">"""</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
@@ -580,17 +580,10 @@ window.runMermaid = runMermaid;</script>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">apply_timestep_shift</span><span class="p">(</span><span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">shift</span><span class="p">:</span> <span class="nb">float</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Apply timestep shift from SD3.</span>
+<span class="w">    </span><span class="sd">"""SD3 timestep shift in this module's convention (t=0 noise, t=1 data).</span>
 
-<span class="sd">    Shifts timesteps to focus training on later parts of the flow.</span>
-<span class="sd">    When shift &gt; 1, more samples are drawn near t=1 (close to data).</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        t: Timesteps [batch]</span>
-<span class="sd">        shift: Shift factor. 1.0 = no shift, &gt;1 = more near t=1</span>
-
-<span class="sd">    Returns:</span>
-<span class="sd">        Shifted timesteps</span>
+<span class="sd">    Equivalent to SD3's ``s' = shift * s / (1 + (shift - 1) * s)`` with ``s = 1 - t``.</span>
+<span class="sd">    ``shift &gt; 1`` moves samples towards t=0 (noise), as SD3 does for high resolutions.</span>
 <span class="sd">    """</span>
     <span class="k">if</span> <span class="n">shift</span> <span class="o">==</span> <span class="mf">1.0</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">t</span>

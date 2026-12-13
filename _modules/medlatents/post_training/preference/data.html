@@ -488,6 +488,8 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">random</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Iterator</span><span class="p">,</span> <span class="n">Sequence</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span><span class="p">,</span> <span class="n">field</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
@@ -508,8 +510,8 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        chosen: The preferred sample (tokens or continuous latents)</span>
 <span class="sd">        rejected: The non-preferred sample</span>
 <span class="sd">        prompt: Optional conditioning information (class label, text, etc.)</span>
-<span class="sd">        margin: Preference strength in [0, 1]. Higher = stronger preference.</span>
-<span class="sd">            Default 1.0 for binary preferences, can be soft for uncertain labels.</span>
+<span class="sd">        margin: Preference strength in [0, 1]; DPOLoss multiplies the reward gap</span>
+<span class="sd">            by it. Default 1.0 for binary preferences.</span>
 <span class="sd">        metadata: Optional dictionary for additional information (source, annotator, etc.)</span>
 
 <span class="sd">    Example:</span>
@@ -517,7 +519,7 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        ...     chosen=torch.tensor([1, 2, 3]),</span>
 <span class="sd">        ...     rejected=torch.tensor([1, 2, 4]),</span>
 <span class="sd">        ...     prompt="Generate a brain MRI",</span>
-<span class="sd">        ...     margin=0.8,  # Slight preference</span>
+<span class="sd">        ...     margin=0.8,</span>
 <span class="sd">        ... )</span>
 <span class="sd">    """</span>
 
@@ -668,12 +670,10 @@ window.runMermaid = runMermaid;</script>
 
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_compute_margin</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">i</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">j</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Compute margin from score difference."""</span>
+<span class="w">        </span><span class="sd">"""Bradley-Terry probability that sample i beats sample j: sigmoid(s_i - s_j)."""</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">scores</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">return</span> <span class="mf">1.0</span>
-        <span class="n">diff</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">scores</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">scores</span><span class="p">[</span><span class="n">j</span><span class="p">]</span>
-        <span class="c1"># Sigmoid to normalize to [0, 1]</span>
-        <span class="k">return</span> <span class="mf">1.0</span> <span class="o">/</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">+</span> <span class="p">(</span><span class="o">-</span><span class="n">diff</span><span class="p">)</span><span class="o">.</span><span class="fm">__abs__</span><span class="p">())</span></div>
+        <span class="k">return</span> <span class="mf">1.0</span> <span class="o">/</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">+</span> <span class="n">math</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">scores</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">scores</span><span class="p">[</span><span class="n">j</span><span class="p">])))</span></div>
 
 
 
@@ -801,12 +801,8 @@ window.runMermaid = runMermaid;</script>
 <a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.PreferenceDataset.shuffle">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">shuffle</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">seed</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"PreferenceDataset"</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Return new dataset with shuffled pairs."""</span>
-        <span class="kn">import</span><span class="w"> </span><span class="nn">random</span>
-
         <span class="n">pairs</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">pairs</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">seed</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">random</span><span class="o">.</span><span class="n">seed</span><span class="p">(</span><span class="n">seed</span><span class="p">)</span>
-        <span class="n">random</span><span class="o">.</span><span class="n">shuffle</span><span class="p">(</span><span class="n">pairs</span><span class="p">)</span>
+        <span class="n">random</span><span class="o">.</span><span class="n">Random</span><span class="p">(</span><span class="n">seed</span><span class="p">)</span><span class="o">.</span><span class="n">shuffle</span><span class="p">(</span><span class="n">pairs</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">PreferenceDataset</span><span class="p">(</span><span class="n">pairs</span><span class="o">=</span><span class="n">pairs</span><span class="p">,</span> <span class="n">transform</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">transform</span><span class="p">)</span></div>
 
 
@@ -837,7 +833,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">num_samples_per_prompt</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">4</span><span class="p">,</span>
         <span class="n">pair_strategy</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"all"</span><span class="p">,</span> <span class="s2">"adjacent"</span><span class="p">,</span> <span class="s2">"best_worst"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"best_worst"</span><span class="p">,</span>
         <span class="n">generation_kwargs</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-        <span class="n">device</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span> <span class="o">|</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"cuda"</span><span class="p">,</span>
+        <span class="n">device</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span> <span class="o">|</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="s2">"cuda"</span><span class="p">,</span>
         <span class="n">show_progress</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"PreferenceDataset"</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Create dataset by generating samples and ranking with reward function.</span>
@@ -851,7 +847,8 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">            num_samples_per_prompt: Number of samples to generate per prompt</span>
 <span class="sd">            pair_strategy: How to create pairs from rankings</span>
 <span class="sd">            generation_kwargs: Extra kwargs for generator.generate()</span>
-<span class="sd">            device: Device for generation</span>
+<span class="sd">            device: Device the stacked samples are moved to for ``reward_fn``</span>
+<span class="sd">                (None: leave them on the CPU)</span>
 <span class="sd">            show_progress: Show progress bar</span>
 
 <span class="sd">        Returns:</span>
@@ -860,7 +857,6 @@ window.runMermaid = runMermaid;</script>
         <span class="kn">from</span><span class="w"> </span><span class="nn">tqdm</span><span class="w"> </span><span class="kn">import</span> <span class="n">tqdm</span>
 
         <span class="n">generation_kwargs</span> <span class="o">=</span> <span class="n">generation_kwargs</span> <span class="ow">or</span> <span class="p">{}</span>
-        <span class="n">device</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span><span class="p">(</span><span class="n">device</span><span class="p">)</span>
         <span class="n">dataset</span> <span class="o">=</span> <span class="bp">cls</span><span class="p">()</span>
 
         <span class="n">generator</span><span class="o">.</span><span class="n">eval</span><span class="p">()</span>
@@ -884,7 +880,9 @@ window.runMermaid = runMermaid;</script>
                         <span class="n">samples</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span><span class="n">sample</span><span class="p">))</span>
 
             <span class="c1"># Score and rank</span>
-            <span class="n">stacked</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span><span class="n">samples</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">)</span>
+            <span class="n">stacked</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span><span class="n">samples</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">device</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">stacked</span> <span class="o">=</span> <span class="n">stacked</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">)</span>
             <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
                 <span class="n">scores</span> <span class="o">=</span> <span class="n">reward_fn</span><span class="p">(</span><span class="n">stacked</span><span class="p">)</span>
                 <span class="k">if</span> <span class="n">scores</span><span class="o">.</span><span class="n">dim</span><span class="p">()</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>

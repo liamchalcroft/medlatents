@@ -784,10 +784,10 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="NoiseLevelCurriculum">
 <a class="viewcode-back" href="../../../api/training.html#medlatents.training.NoiseLevelCurriculum">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">NoiseLevelCurriculum</span><span class="p">(</span><span class="n">CurriculumScheduler</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Curriculum that adjusts noise level for diffusion training.</span>
+<span class="w">    </span><span class="sd">"""Curriculum on the maximum diffusion timestep.</span>
 
-<span class="sd">    For diffusion models, can start with higher noise levels (easier denoising)</span>
-<span class="sd">    and progress to full noise schedule.</span>
+<span class="sd">    Training starts on timesteps ``&lt; start_t_max * num_timesteps`` (the lower,</span>
+<span class="sd">    less noisy part of the schedule) and widens to ``end_t_max``.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        start_t_max: Initial maximum timestep (fraction of full schedule)</span>
@@ -838,7 +838,7 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">            device: Device for tensor</span>
 
 <span class="sd">        Returns:</span>
-<span class="sd">            Timesteps [batch_size] in range [0, max_t]</span>
+<span class="sd">            Integer timesteps [batch_size] in ``[0, max_t)``</span>
 <span class="sd">        """</span>
         <span class="n">t_max_frac</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_value</span><span class="p">()</span>
         <span class="n">max_t</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">num_timesteps</span> <span class="o">*</span> <span class="n">t_max_frac</span><span class="p">)</span>
@@ -917,17 +917,8 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        Returns:</span>
 <span class="sd">            Filtered targets</span>
 <span class="sd">        """</span>
-        <span class="n">active_tokens</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_active_tokens</span><span class="p">()</span>
-        <span class="n">active_set</span> <span class="o">=</span> <span class="nb">set</span><span class="p">(</span><span class="n">active_tokens</span><span class="o">.</span><span class="n">tolist</span><span class="p">())</span>
-
-        <span class="n">filtered</span> <span class="o">=</span> <span class="n">targets</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
-        <span class="n">mask</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span>
-            <span class="p">[[</span><span class="n">t</span><span class="o">.</span><span class="n">item</span><span class="p">()</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">active_set</span> <span class="k">for</span> <span class="n">t</span> <span class="ow">in</span> <span class="n">row</span><span class="p">]</span> <span class="k">for</span> <span class="n">row</span> <span class="ow">in</span> <span class="n">targets</span><span class="p">],</span>
-            <span class="n">device</span><span class="o">=</span><span class="n">targets</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
-        <span class="p">)</span>
-        <span class="n">filtered</span><span class="p">[</span><span class="n">mask</span><span class="p">]</span> <span class="o">=</span> <span class="n">ignore_index</span>
-
-        <span class="k">return</span> <span class="n">filtered</span>
+        <span class="n">active</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_active_tokens</span><span class="p">()</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">targets</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">targets</span><span class="o">.</span><span class="n">masked_fill</span><span class="p">(</span><span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isin</span><span class="p">(</span><span class="n">targets</span><span class="p">,</span> <span class="n">active</span><span class="p">),</span> <span class="n">ignore_index</span><span class="p">)</span>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">MultiScaleCurriculum</span><span class="p">(</span><span class="n">CurriculumScheduler</span><span class="p">):</span>
@@ -937,9 +928,9 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">    and progressively increase.</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        scales: List of scales (e.g., [0.25, 0.5, 1.0])</span>
-<span class="sd">        steps_per_scale: Steps at each scale, or total_steps / len(scales)</span>
-<span class="sd">        blend_steps: Steps to blend between scales</span>
+<span class="sd">        scales: Scales to step through in increasing order (e.g. [0.25, 0.5, 1.0])</span>
+<span class="sd">        total_steps: Total training steps</span>
+<span class="sd">        steps_per_scale: Steps at each scale (default ``total_steps // len(scales)``)</span>
 <span class="sd">    """</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
@@ -947,21 +938,14 @@ window.runMermaid = runMermaid;</script>
         <span class="n">scales</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">float</span><span class="p">],</span>
         <span class="n">total_steps</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
         <span class="n">steps_per_scale</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-        <span class="n">blend_steps</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">1000</span><span class="p">,</span>
     <span class="p">):</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">scales</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">scales</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">total_steps</span> <span class="o">=</span> <span class="n">total_steps</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">blend_steps</span> <span class="o">=</span> <span class="n">blend_steps</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">steps_per_scale</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">steps_per_scale</span> <span class="ow">or</span> <span class="n">total_steps</span> <span class="o">//</span> <span class="nb">len</span><span class="p">(</span><span class="n">scales</span><span class="p">))</span>
 
-        <span class="k">if</span> <span class="n">steps_per_scale</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">steps_per_scale</span> <span class="o">=</span> <span class="n">total_steps</span> <span class="o">//</span> <span class="nb">len</span><span class="p">(</span><span class="n">scales</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">steps_per_scale</span> <span class="o">=</span> <span class="n">steps_per_scale</span>
-
-        <span class="c1"># Use linear config for underlying progress</span>
         <span class="n">config</span> <span class="o">=</span> <span class="n">CurriculumConfig</span><span class="p">(</span>
-            <span class="n">start_value</span><span class="o">=</span><span class="n">scales</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span>
-            <span class="n">end_value</span><span class="o">=</span><span class="n">scales</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">],</span>
+            <span class="n">start_value</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">scales</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span>
+            <span class="n">end_value</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">scales</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">],</span>
             <span class="n">total_steps</span><span class="o">=</span><span class="n">total_steps</span><span class="p">,</span>
             <span class="n">schedule</span><span class="o">=</span><span class="n">CurriculumSchedule</span><span class="o">.</span><span class="n">STEP</span><span class="p">,</span>
         <span class="p">)</span>

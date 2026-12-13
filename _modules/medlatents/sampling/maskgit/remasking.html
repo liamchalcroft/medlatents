@@ -474,13 +474,7 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.sampling.maskgit.remasking</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""Running Confidence Remasking for MaskGIT.</span>
-
-<span class="sd">Provides:</span>
-<span class="sd">- RunningConfidenceRemasker: Tracks confidence across steps for stable unmasking</span>
-<span class="sd">- RunningConfidenceScheduler: MaskGIT scheduler with running confidence remasking</span>
-<span class="sd">- RCRGenerator: Full generation pipeline with running confidence remasking</span>
-<span class="sd">"""</span>
+<span></span><span class="sd">"""Running-confidence remasking (RCR) for MaskGIT decoding."""</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn.functional</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">F</span>
@@ -500,19 +494,19 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="RunningConfidenceRemasker">
 <a class="viewcode-back" href="../../../../api/sampling.html#medlatents.sampling.RunningConfidenceRemasker">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">RunningConfidenceRemasker</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Running Confidence Remasking for improved MaskGIT generation.</span>
+<span class="w">    </span><span class="sd">"""Re-masks committed tokens whose running confidence is low.</span>
 
-<span class="sd">    Instead of using only the current step's confidence, this tracks</span>
-<span class="sd">    confidence across multiple steps and uses running statistics to</span>
-<span class="sd">    make more stable unmasking decisions.</span>
-
-<span class="sd">    Reference: "Improving MaskGIT with Running Confidence" (2024)</span>
+<span class="sd">    For every committed position the probability the model assigns to the committed token</span>
+<span class="sd">    is tracked as an exponential moving average (started fresh when a token is</span>
+<span class="sd">    committed). After ``min_steps_before_remask`` updates, committed tokens whose running</span>
+<span class="sd">    confidence is below the ``remask_threshold`` quantile (over the batch) are re-masked,</span>
+<span class="sd">    at most ``max_remask_per_step * seq_len`` per row (lowest confidence first).</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        decay: Exponential decay for running confidence (0.9 = 90% old, 10% new)</span>
-<span class="sd">        remask_threshold: Tokens below this percentile of running confidence get remasked</span>
-<span class="sd">        min_steps_before_remask: Don't remask until this many steps have passed</span>
-<span class="sd">        max_remask_per_step: Maximum fraction of tokens to remask per step</span>
+<span class="sd">        decay: EMA decay (0.9 = 90% old, 10% new).</span>
+<span class="sd">        remask_threshold: Quantile of running confidence below which tokens are re-masked.</span>
+<span class="sd">        min_steps_before_remask: Number of updates before re-masking may happen.</span>
+<span class="sd">        max_remask_per_step: Per-row cap as a fraction of ``seq_len``.</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="RunningConfidenceRemasker.__init__">
@@ -537,16 +531,15 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">remask_threshold</span> <span class="o">=</span> <span class="n">remask_threshold</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">min_steps_before_remask</span> <span class="o">=</span> <span class="n">min_steps_before_remask</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">max_remask_per_step</span> <span class="o">=</span> <span class="n">max_remask_per_step</span>
-
-        <span class="bp">self</span><span class="o">.</span><span class="n">running_confidence</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">step_count</span> <span class="o">=</span> <span class="mi">0</span></div>
+        <span class="bp">self</span><span class="o">.</span><span class="n">reset</span><span class="p">()</span></div>
 
 
 <div class="viewcode-block" id="RunningConfidenceRemasker.reset">
 <a class="viewcode-back" href="../../../../api/sampling.html#medlatents.sampling.RunningConfidenceRemasker.reset">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">reset</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
 <span class="w">        </span><span class="sd">"""Reset running statistics for new generation."""</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">running_confidence</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">running_confidence</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_tracked</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">step_count</span> <span class="o">=</span> <span class="mi">0</span></div>
 
 
@@ -557,68 +550,35 @@ window.runMermaid = runMermaid;</script>
         <span class="n">confidence</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
         <span class="n">mask</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Update running confidence and compute remasking decisions."""</span>
-        <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span> <span class="o">=</span> <span class="n">confidence</span><span class="o">.</span><span class="n">shape</span>
+<span class="w">        </span><span class="sd">"""Update statistics and return which committed positions to re-mask.</span>
 
+<span class="sd">        Args:</span>
+<span class="sd">            confidence: ``[batch, seq_len]`` model probability of the token currently at</span>
+<span class="sd">                each position (only committed positions are used).</span>
+<span class="sd">            mask: ``[batch, seq_len]`` True where still masked.</span>
+<span class="sd">        """</span>
+        <span class="n">committed</span> <span class="o">=</span> <span class="o">~</span><span class="n">mask</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">running_confidence</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">running_confidence</span> <span class="o">=</span> <span class="n">confidence</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">step_count</span> <span class="o">=</span> <span class="mi">1</span>
-            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">mask</span><span class="p">)</span>
-
-        <span class="n">unmasked</span> <span class="o">=</span> <span class="o">~</span><span class="n">mask</span>
-        <span class="n">new_running</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">running_confidence</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
-        <span class="n">new_running</span><span class="p">[</span><span class="n">unmasked</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">decay</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">running_confidence</span><span class="p">[</span><span class="n">unmasked</span><span class="p">]</span> <span class="o">+</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">decay</span><span class="p">)</span> <span class="o">*</span> <span class="n">confidence</span><span class="p">[</span><span class="n">unmasked</span><span class="p">]</span>
-        <span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">running_confidence</span> <span class="o">=</span> <span class="n">new_running</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_tracked</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">mask</span><span class="p">)</span>
+        <span class="n">ema</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">decay</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">running_confidence</span> <span class="o">+</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">decay</span><span class="p">)</span> <span class="o">*</span> <span class="n">confidence</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">running_confidence</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_tracked</span> <span class="o">&amp;</span> <span class="n">committed</span><span class="p">,</span> <span class="n">ema</span><span class="p">,</span> <span class="n">confidence</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_tracked</span> <span class="o">=</span> <span class="n">committed</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">step_count</span> <span class="o">+=</span> <span class="mi">1</span>
 
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">step_count</span> <span class="o">&lt;</span> <span class="bp">self</span><span class="o">.</span><span class="n">min_steps_before_remask</span><span class="p">:</span>
-            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">mask</span><span class="p">)</span>
+        <span class="n">no_remask</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">mask</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">step_count</span> <span class="o">&lt;</span> <span class="nb">max</span><span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">min_steps_before_remask</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">committed</span><span class="o">.</span><span class="n">any</span><span class="p">():</span>
+            <span class="k">return</span> <span class="n">no_remask</span>
 
-        <span class="n">running_conf_masked</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">running_confidence</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
-        <span class="n">running_conf_masked</span><span class="p">[</span><span class="n">mask</span><span class="p">]</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)</span>
+        <span class="n">threshold</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">quantile</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">running_confidence</span><span class="p">[</span><span class="n">committed</span><span class="p">],</span> <span class="bp">self</span><span class="o">.</span><span class="n">remask_threshold</span><span class="p">)</span>
+        <span class="n">should_remask</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">running_confidence</span> <span class="o">&lt;</span> <span class="n">threshold</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">committed</span>
 
-        <span class="n">flat_conf</span> <span class="o">=</span> <span class="n">running_conf_masked</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
-        <span class="n">valid_conf</span> <span class="o">=</span> <span class="n">flat_conf</span><span class="p">[</span><span class="n">flat_conf</span> <span class="o">&lt;</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)]</span>
-
-        <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">valid_conf</span><span class="p">)</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
-            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">mask</span><span class="p">)</span>
-
-        <span class="n">threshold</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">quantile</span><span class="p">(</span><span class="n">valid_conf</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">remask_threshold</span><span class="p">)</span>
-
-        <span class="n">should_remask</span> <span class="o">=</span> <span class="p">(</span><span class="n">running_conf_masked</span> <span class="o">&lt;</span> <span class="n">threshold</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">unmasked</span>
-
-        <span class="c1"># Use fixed K_MAX for topk to enable torch.compile(fullgraph=True)</span>
-        <span class="c1"># max_remask is the cap per-batch; K_MAX is the fixed topk size</span>
-        <span class="n">max_remask</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">seq_len</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">max_remask_per_step</span><span class="p">)</span>
-        <span class="n">remask_count</span> <span class="o">=</span> <span class="n">should_remask</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-
-        <span class="c1"># Compute excess per batch (how many above max_remask)</span>
-        <span class="n">excess_per_batch</span> <span class="o">=</span> <span class="p">(</span><span class="n">remask_count</span> <span class="o">-</span> <span class="n">max_remask</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">min</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
-
-        <span class="c1"># Fixed K_MAX: use max_remask as upper bound (compile-friendly, no .item())</span>
-        <span class="n">K_MAX</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">max_remask</span><span class="p">)</span>
-
-        <span class="c1"># Only process if there's any excess (tensor check avoids empty topk)</span>
-        <span class="n">has_excess</span> <span class="o">=</span> <span class="n">excess_per_batch</span><span class="o">.</span><span class="n">sum</span><span class="p">()</span> <span class="o">&gt;</span> <span class="mi">0</span>
-
-        <span class="k">if</span> <span class="n">has_excess</span><span class="p">:</span>
-            <span class="n">conf_for_limit</span> <span class="o">=</span> <span class="n">running_conf_masked</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
-            <span class="n">conf_for_limit</span><span class="p">[</span><span class="o">~</span><span class="n">should_remask</span><span class="p">]</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)</span>
-
-            <span class="c1"># Fixed-shape topk (no .item() for k)</span>
-            <span class="n">_</span><span class="p">,</span> <span class="n">topk_conf_indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">topk</span><span class="p">(</span><span class="n">conf_for_limit</span><span class="p">,</span> <span class="n">k</span><span class="o">=</span><span class="n">K_MAX</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">largest</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-
-            <span class="c1"># valid_excess filters to actual excess per batch</span>
-            <span class="n">excess_range</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">K_MAX</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">confidence</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-            <span class="n">valid_excess</span> <span class="o">=</span> <span class="n">excess_range</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span> <span class="o">&lt;</span> <span class="n">excess_per_batch</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
-
-            <span class="n">unremask_mask</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">should_remask</span><span class="p">)</span>
-            <span class="n">unremask_mask</span><span class="o">.</span><span class="n">scatter_</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">topk_conf_indices</span><span class="p">,</span> <span class="n">valid_excess</span><span class="p">)</span>
-            <span class="n">should_remask</span> <span class="o">=</span> <span class="n">should_remask</span> <span class="o">&amp;</span> <span class="o">~</span><span class="n">unremask_mask</span>
-
-        <span class="k">return</span> <span class="n">should_remask</span></div>
+        <span class="n">max_remask</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">mask</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">max_remask_per_step</span><span class="p">)</span>
+        <span class="n">scores</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">running_confidence</span><span class="o">.</span><span class="n">masked_fill</span><span class="p">(</span><span class="o">~</span><span class="n">should_remask</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">))</span>
+        <span class="n">rank</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">empty_like</span><span class="p">(</span><span class="n">scores</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">)</span>
+        <span class="n">order</span> <span class="o">=</span> <span class="n">scores</span><span class="o">.</span><span class="n">argsort</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">rank</span><span class="o">.</span><span class="n">scatter_</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">order</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">mask</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">mask</span><span class="o">.</span><span class="n">device</span><span class="p">)</span><span class="o">.</span><span class="n">expand_as</span><span class="p">(</span><span class="n">order</span><span class="p">))</span>
+        <span class="k">return</span> <span class="n">should_remask</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">rank</span> <span class="o">&lt;</span> <span class="n">max_remask</span><span class="p">)</span></div>
 </div>
 
 
@@ -626,7 +586,12 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="RunningConfidenceScheduler">
 <a class="viewcode-back" href="../../../../api/sampling.html#medlatents.sampling.RunningConfidenceScheduler">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">RunningConfidenceScheduler</span><span class="p">(</span><span class="n">MaskGITScheduler</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""MaskGIT scheduler with running confidence remasking."""</span>
+<span class="w">    </span><span class="sd">"""``MaskGITScheduler`` that re-masks low-running-confidence tokens before each step.</span>
+
+<span class="sd">    Positions re-masked by this scheduler keep their old token id in the returned</span>
+<span class="sd">    ``tokens``; callers must reset positions where the returned mask is True to the mask</span>
+<span class="sd">    token before the next forward pass (``RCRGenerator`` does).</span>
+<span class="sd">    """</span>
 
 <div class="viewcode-block" id="RunningConfidenceScheduler.__init__">
 <a class="viewcode-back" href="../../../../api/sampling.html#medlatents.sampling.RunningConfidenceScheduler.__init__">[docs]</a>
@@ -648,70 +613,14 @@ window.runMermaid = runMermaid;</script>
         <span class="n">mask</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
         <span class="n">step</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
         <span class="n">temperature</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">generator</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Generator</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Perform one step with running confidence remasking.</span>
-
-<span class="sd">        Uses fixed K_MAX for topk to enable torch.compile(fullgraph=True).</span>
-<span class="sd">        Final step unmasks all remaining positions without topk.</span>
-<span class="sd">        """</span>
-        <span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span> <span class="o">=</span> <span class="n">tokens</span><span class="o">.</span><span class="n">shape</span>
-        <span class="n">is_final_step</span> <span class="o">=</span> <span class="n">step</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_steps</span> <span class="o">-</span> <span class="mi">1</span>
-
         <span class="n">temp</span> <span class="o">=</span> <span class="n">temperature</span> <span class="k">if</span> <span class="n">temperature</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_temperature</span><span class="p">(</span><span class="n">step</span><span class="p">)</span>
-        <span class="n">mask_ratio</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_mask_ratio</span><span class="p">(</span><span class="n">step</span><span class="p">)</span>
-
-        <span class="n">scaled_logits</span> <span class="o">=</span> <span class="n">logits</span> <span class="o">/</span> <span class="n">temp</span>
-        <span class="n">probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">scaled_logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-
-        <span class="c1"># Gumbel noise (use eps=1e-6 for fp16 stability)</span>
-        <span class="n">eps</span> <span class="o">=</span> <span class="mf">1e-6</span>
-        <span class="n">u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand_like</span><span class="p">(</span><span class="n">probs</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="n">eps</span><span class="p">,</span> <span class="mi">1</span> <span class="o">-</span> <span class="n">eps</span><span class="p">)</span>
-        <span class="n">gumbel</span> <span class="o">=</span> <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">u</span><span class="p">))</span>
-        <span class="n">sampled</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">argmax</span><span class="p">(</span><span class="n">probs</span> <span class="o">+</span> <span class="n">gumbel</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-
-        <span class="n">confidences</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="n">probs</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">index</span><span class="o">=</span><span class="n">sampled</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
-
-        <span class="n">remask</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">remasker</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">confidences</span><span class="p">,</span> <span class="n">mask</span><span class="p">)</span>
-        <span class="n">new_mask</span> <span class="o">=</span> <span class="n">mask</span> <span class="o">|</span> <span class="n">remask</span>
-
-        <span class="c1"># Final step: unmask all remaining masked positions (no topk needed)</span>
-        <span class="k">if</span> <span class="n">is_final_step</span><span class="p">:</span>
-            <span class="n">new_tokens</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">new_mask</span><span class="p">,</span> <span class="n">sampled</span><span class="p">,</span> <span class="n">tokens</span><span class="p">)</span>
-            <span class="n">final_mask</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">new_mask</span><span class="p">)</span>
-            <span class="k">return</span> <span class="n">new_tokens</span><span class="p">,</span> <span class="n">final_mask</span>
-
-        <span class="c1"># Normal step: use capped topk for compile-friendly selection</span>
-        <span class="n">num_masked</span> <span class="o">=</span> <span class="n">new_mask</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-        <span class="n">num_to_unmask</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">ceil</span><span class="p">((</span><span class="mi">1</span> <span class="o">-</span> <span class="n">mask_ratio</span><span class="p">)</span> <span class="o">*</span> <span class="n">num_masked</span><span class="o">.</span><span class="n">float</span><span class="p">())</span><span class="o">.</span><span class="n">long</span><span class="p">()</span>
-        <span class="n">num_to_unmask</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="n">num_to_unmask</span><span class="p">,</span> <span class="nb">min</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-
-        <span class="c1"># Compute K_MAX: fixed upper bound for topk (compile-friendly, no .item())</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">max_unmask_per_step</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">K_MAX</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="nb">int</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">max_unmask_per_step</span> <span class="o">*</span> <span class="n">seq_len</span> <span class="o">+</span> <span class="mf">0.5</span><span class="p">))</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">K_MAX</span> <span class="o">=</span> <span class="n">seq_len</span>
-
-        <span class="n">masked_conf</span> <span class="o">=</span> <span class="n">confidences</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
-        <span class="n">masked_conf</span><span class="p">[</span><span class="o">~</span><span class="n">new_mask</span><span class="p">]</span> <span class="o">=</span> <span class="o">-</span><span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)</span>
-
-        <span class="c1"># Clamp effective_k to K_MAX (all tensor ops, no sync)</span>
-        <span class="n">effective_k</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">minimum</span><span class="p">(</span><span class="n">num_to_unmask</span><span class="p">,</span> <span class="n">num_masked</span><span class="p">)</span>
-        <span class="n">effective_k</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="n">effective_k</span><span class="p">,</span> <span class="nb">min</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="nb">max</span><span class="o">=</span><span class="n">K_MAX</span><span class="p">)</span>
-
-        <span class="c1"># Fixed-shape topk (no .item() for k)</span>
-        <span class="n">_</span><span class="p">,</span> <span class="n">topk_indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">topk</span><span class="p">(</span><span class="n">masked_conf</span><span class="p">,</span> <span class="n">k</span><span class="o">=</span><span class="n">K_MAX</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">largest</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-
-        <span class="c1"># valid_k_mask filters to actual k per batch</span>
-        <span class="n">k_range</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">K_MAX</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">tokens</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-        <span class="n">valid_k</span> <span class="o">=</span> <span class="n">k_range</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span> <span class="o">&lt;</span> <span class="n">effective_k</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
-
-        <span class="n">update_mask</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">bool</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">tokens</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-        <span class="n">update_mask</span><span class="o">.</span><span class="n">scatter_</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">topk_indices</span><span class="p">,</span> <span class="n">valid_k</span><span class="p">)</span>
-
-        <span class="n">new_tokens</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">update_mask</span><span class="p">,</span> <span class="n">sampled</span><span class="p">,</span> <span class="n">tokens</span><span class="p">)</span>
-        <span class="n">final_mask</span> <span class="o">=</span> <span class="n">new_mask</span> <span class="o">&amp;</span> <span class="o">~</span><span class="n">update_mask</span>
-
-        <span class="k">return</span> <span class="n">new_tokens</span><span class="p">,</span> <span class="n">final_mask</span></div>
+        <span class="n">probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits</span> <span class="o">/</span> <span class="n">temp</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">committed_ids</span> <span class="o">=</span> <span class="n">tokens</span><span class="o">.</span><span class="n">masked_fill</span><span class="p">(</span><span class="n">mask</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span>  <span class="c1"># masked ids may be outside the vocab</span>
+        <span class="n">committed_conf</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="n">probs</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">committed_ids</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">new_mask</span> <span class="o">=</span> <span class="n">mask</span> <span class="o">|</span> <span class="bp">self</span><span class="o">.</span><span class="n">remasker</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">committed_conf</span><span class="p">,</span> <span class="n">mask</span><span class="p">)</span>
+        <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">step</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">tokens</span><span class="p">,</span> <span class="n">new_mask</span><span class="p">,</span> <span class="n">step</span><span class="p">,</span> <span class="n">temperature</span><span class="o">=</span><span class="n">temp</span><span class="p">,</span> <span class="n">generator</span><span class="o">=</span><span class="n">generator</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="RunningConfidenceScheduler.reset">
@@ -726,7 +635,7 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="RCRGenerator">
 <a class="viewcode-back" href="../../../../api/sampling.html#medlatents.sampling.RCRGenerator">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">RCRGenerator</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Running Confidence Remasking Generator for MaskGIT."""</span>
+<span class="w">    </span><span class="sd">"""Generates sequences with a (running-confidence) MaskGIT scheduler."""</span>
 
 <div class="viewcode-block" id="RCRGenerator.__init__">
 <a class="viewcode-back" href="../../../../api/sampling.html#medlatents.sampling.RCRGenerator.__init__">[docs]</a>
@@ -741,6 +650,7 @@ window.runMermaid = runMermaid;</script>
 
 <div class="viewcode-block" id="RCRGenerator.generate">
 <a class="viewcode-back" href="../../../../api/sampling.html#medlatents.sampling.RCRGenerator.generate">[docs]</a>
+    <span class="nd">@torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">()</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">generate</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">model</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span>
@@ -749,52 +659,44 @@ window.runMermaid = runMermaid;</script>
         <span class="n">condition</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">condition_mask</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="nb">dict</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Generate tokens with running confidence remasking.</span>
+<span class="w">        </span><span class="sd">"""Generate ``[batch_size, seq_len]`` tokens.</span>
 
-<span class="sd">        Uses fixed-iteration loop (no Python breaks for compile-friendliness).</span>
+<span class="sd">        Args:</span>
+<span class="sd">            model: Callable ``model(tokens) -&gt; [batch, seq_len, vocab]`` logits.</span>
+<span class="sd">            condition: Optional ``[batch, seq_len]`` tokens to keep fixed where</span>
+<span class="sd">                ``condition_mask`` is True.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            ``(tokens, metrics)`` with ``steps_taken`` and ``remask_events``.</span>
 <span class="sd">        """</span>
         <span class="n">device</span> <span class="o">=</span> <span class="nb">next</span><span class="p">(</span><span class="n">model</span><span class="o">.</span><span class="n">parameters</span><span class="p">())</span><span class="o">.</span><span class="n">device</span>
 
         <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="p">,</span> <span class="s2">"reset"</span><span class="p">):</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">reset</span><span class="p">()</span>
 
-        <span class="n">tokens</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">(</span>
-            <span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span><span class="p">),</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span><span class="p">,</span>
-            <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">,</span>
-            <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span>
-        <span class="p">)</span>
+        <span class="n">tokens</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span><span class="p">),</span> <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
         <span class="n">mask</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">seq_len</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">bool</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
-
+        <span class="n">fixed</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="k">if</span> <span class="n">condition</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">condition_mask</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">tokens</span><span class="p">[</span><span class="n">condition_mask</span><span class="p">]</span> <span class="o">=</span> <span class="n">condition</span><span class="p">[</span><span class="n">condition_mask</span><span class="p">]</span>
-            <span class="n">mask</span><span class="p">[</span><span class="n">condition_mask</span><span class="p">]</span> <span class="o">=</span> <span class="kc">False</span>
+            <span class="n">fixed</span> <span class="o">=</span> <span class="n">condition_mask</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">)</span>
+            <span class="n">tokens</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">fixed</span><span class="p">,</span> <span class="n">condition</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">),</span> <span class="n">tokens</span><span class="p">)</span>
+            <span class="n">mask</span> <span class="o">=</span> <span class="n">mask</span> <span class="o">&amp;</span> <span class="o">~</span><span class="n">fixed</span>
+
+        <span class="n">remask_events</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">step</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">num_steps</span><span class="p">):</span>
+            <span class="n">logits</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="n">tokens</span><span class="p">)</span>
+            <span class="n">mask_before</span> <span class="o">=</span> <span class="n">mask</span>
+            <span class="n">tokens</span><span class="p">,</span> <span class="n">mask</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">step</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">tokens</span><span class="p">,</span> <span class="n">mask</span><span class="p">,</span> <span class="n">step</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">fixed</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>  <span class="c1"># conditioning tokens are never re-masked</span>
+                <span class="n">tokens</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">fixed</span><span class="p">,</span> <span class="n">condition</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">),</span> <span class="n">tokens</span><span class="p">)</span>
+                <span class="n">mask</span> <span class="o">=</span> <span class="n">mask</span> <span class="o">&amp;</span> <span class="o">~</span><span class="n">fixed</span>
+            <span class="n">remask_events</span> <span class="o">+=</span> <span class="p">((</span><span class="o">~</span><span class="n">mask_before</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">mask</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">()</span>
+            <span class="n">tokens</span> <span class="o">=</span> <span class="n">tokens</span><span class="o">.</span><span class="n">masked_fill</span><span class="p">(</span><span class="n">mask</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">mask_token</span><span class="p">)</span>
 
         <span class="n">metrics</span> <span class="o">=</span> <span class="p">{</span>
-            <span class="s2">"steps_taken"</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
-            <span class="s2">"remask_events"</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
+            <span class="s2">"steps_taken"</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">num_steps</span><span class="p">,</span>
+            <span class="s2">"remask_events"</span><span class="p">:</span> <span class="nb">int</span><span class="p">(</span><span class="n">remask_events</span><span class="o">.</span><span class="n">item</span><span class="p">()),</span>
         <span class="p">}</span>
-
-        <span class="c1"># Note: Loop runs to completion for compile-friendliness (no data-dependent breaks).</span>
-
-        <span class="c1"># Track remask events for metrics (defer .item() to after loop)</span>
-        <span class="n">remask_count_tensor</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
-
-        <span class="k">for</span> <span class="n">step</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">num_steps</span><span class="p">):</span>
-            <span class="n">mask_ratio</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">get_mask_ratio</span><span class="p">(</span><span class="n">step</span><span class="p">)</span>
-            <span class="n">logits</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="n">tokens</span><span class="p">,</span> <span class="n">mask_ratio</span><span class="o">=</span><span class="n">mask_ratio</span><span class="p">)</span>
-
-            <span class="n">mask_before</span> <span class="o">=</span> <span class="n">mask</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
-
-            <span class="n">tokens</span><span class="p">,</span> <span class="n">mask</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">step</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">tokens</span><span class="p">,</span> <span class="n">mask</span><span class="p">,</span> <span class="n">step</span><span class="p">)</span>
-
-            <span class="n">remasked</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">mask_before</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">mask</span>
-            <span class="n">remask_count_tensor</span> <span class="o">+=</span> <span class="n">remasked</span><span class="o">.</span><span class="n">sum</span><span class="p">()</span>
-
-        <span class="c1"># Convert metrics after loop (single sync point)</span>
-        <span class="n">metrics</span><span class="p">[</span><span class="s2">"remask_events"</span><span class="p">]</span> <span class="o">=</span> <span class="n">remask_count_tensor</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
-        <span class="n">metrics</span><span class="p">[</span><span class="s2">"steps_taken"</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="o">.</span><span class="n">num_steps</span>
-
         <span class="k">return</span> <span class="n">tokens</span><span class="p">,</span> <span class="n">metrics</span></div>
 </div>
 

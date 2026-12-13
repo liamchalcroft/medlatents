@@ -490,7 +490,8 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..diffusion</span><span class="w"> </span><span class="kn">import</span> <span class="n">D3PM</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..diffusion.continuous</span><span class="w"> </span><span class="kn">import</span> <span class="n">ContinuousGaussianDiffusion</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..flow_matching.continuous</span><span class="w"> </span><span class="kn">import</span> <span class="n">RectifiedFlow</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">..flow_matching.discrete</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_source_distribution</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">..flow_matching.core</span><span class="w"> </span><span class="kn">import</span> <span class="n">MixtureDiscreteEulerSolver</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">..flow_matching.discrete</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_path</span><span class="p">,</span> <span class="n">get_source_distribution</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..maskgit</span><span class="w"> </span><span class="kn">import</span> <span class="n">MaskGIT_models</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..networks.diffusion_transformer</span><span class="w"> </span><span class="kn">import</span> <span class="n">DiscreteDiT_models</span>
 
@@ -685,21 +686,28 @@ window.runMermaid = runMermaid;</script>
         <span class="n">temperature</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
         <span class="n">top_k</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Generate using autoregressive sampling."""</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">special_tokens</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">prompt_token</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">special_tokens</span><span class="o">.</span><span class="n">bos</span>
-            <span class="n">eos_token</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">special_tokens</span><span class="o">.</span><span class="n">eos</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">prompt_token</span> <span class="o">=</span> <span class="mi">0</span>
-            <span class="n">eos_token</span> <span class="o">=</span> <span class="kc">None</span>
-        <span class="n">prompt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="n">num_samples</span><span class="p">,</span> <span class="mi">1</span><span class="p">),</span> <span class="n">prompt_token</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">generate</span><span class="p">(</span>
+<span class="w">        </span><span class="sd">"""Autoregressive sampling of ``seq_length`` tokens.</span>
+
+<span class="sd">        With special tokens the model is primed with BOS (as in training) and BOS is</span>
+<span class="sd">        stripped from the output. Without them, token 0 is used as the first token and</span>
+<span class="sd">        kept, so the output is ``seq_length`` long including it.</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">special_tokens</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">prompt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">((</span><span class="n">num_samples</span><span class="p">,</span> <span class="mi">1</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">generate</span><span class="p">(</span>
+                <span class="n">prompt</span><span class="o">=</span><span class="n">prompt</span><span class="p">,</span> <span class="n">max_length</span><span class="o">=</span><span class="n">seq_length</span><span class="p">,</span> <span class="n">temperature</span><span class="o">=</span><span class="n">temperature</span><span class="p">,</span> <span class="n">top_k</span><span class="o">=</span><span class="n">top_k</span>
+            <span class="p">)</span>
+        <span class="n">prompt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">(</span>
+            <span class="p">(</span><span class="n">num_samples</span><span class="p">,</span> <span class="mi">1</span><span class="p">),</span> <span class="bp">self</span><span class="o">.</span><span class="n">special_tokens</span><span class="o">.</span><span class="n">bos</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">device</span>
+        <span class="p">)</span>
+        <span class="n">out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">generate</span><span class="p">(</span>
             <span class="n">prompt</span><span class="o">=</span><span class="n">prompt</span><span class="p">,</span>
-            <span class="n">max_length</span><span class="o">=</span><span class="n">seq_length</span><span class="p">,</span>
+            <span class="n">max_length</span><span class="o">=</span><span class="n">seq_length</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span>
             <span class="n">temperature</span><span class="o">=</span><span class="n">temperature</span><span class="p">,</span>
             <span class="n">top_k</span><span class="o">=</span><span class="n">top_k</span><span class="p">,</span>
-            <span class="n">eos_token</span><span class="o">=</span><span class="n">eos_token</span><span class="p">,</span>
+            <span class="n">eos_token</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">special_tokens</span><span class="o">.</span><span class="n">eos</span><span class="p">,</span>
         <span class="p">)</span>
+        <span class="k">return</span> <span class="n">out</span><span class="p">[:,</span> <span class="mi">1</span><span class="p">:]</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_generate_maskgit</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
@@ -729,10 +737,9 @@ window.runMermaid = runMermaid;</script>
         <span class="n">source_dist</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"uniform"</span><span class="p">,</span>
         <span class="n">vocab_size</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Generate using discrete flow matching.</span>
+<span class="w">        </span><span class="sd">"""Sample with the mixture-path Euler solver.</span>
 
-<span class="sd">        Uses iterative sampling: at each step, the model predicts logits</span>
-<span class="sd">        which are converted to probabilities and sampled from.</span>
+<span class="sd">        The model's logits beyond ``vocab_size`` (e.g. a mask token) are never sampled.</span>
 <span class="sd">        """</span>
         <span class="n">_ensure_int_ge</span><span class="p">(</span><span class="n">num_steps</span><span class="p">,</span> <span class="s2">"num_steps"</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">vocab_size</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
@@ -742,23 +749,14 @@ window.runMermaid = runMermaid;</script>
         <span class="n">source_distribution</span> <span class="o">=</span> <span class="n">get_source_distribution</span><span class="p">(</span>
             <span class="n">source_dist</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">,</span> <span class="n">mask_token</span><span class="o">=</span><span class="n">mask_token</span>
         <span class="p">)</span>
-        <span class="n">x</span> <span class="o">=</span> <span class="n">source_distribution</span><span class="o">.</span><span class="n">sample</span><span class="p">((</span><span class="n">num_samples</span><span class="p">,</span> <span class="n">seq_length</span><span class="p">))</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="n">x_init</span> <span class="o">=</span> <span class="n">source_distribution</span><span class="o">.</span><span class="n">sample</span><span class="p">((</span><span class="n">num_samples</span><span class="p">,</span> <span class="n">seq_length</span><span class="p">),</span> <span class="bp">self</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="n">path</span> <span class="o">=</span> <span class="n">get_path</span><span class="p">(</span><span class="n">scheduler_type</span><span class="p">,</span> <span class="n">scheduler_power</span><span class="p">)</span>
 
-        <span class="n">time_steps</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">linspace</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">,</span> <span class="n">num_steps</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+        <span class="k">def</span><span class="w"> </span><span class="nf">posterior_logits</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">):</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">)[</span><span class="o">...</span><span class="p">,</span> <span class="p">:</span><span class="n">vocab_size</span><span class="p">]</span>
 
-        <span class="k">for</span> <span class="n">t</span> <span class="ow">in</span> <span class="n">time_steps</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]:</span>
-            <span class="n">t_batch</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="n">num_samples</span><span class="p">)</span>
-            <span class="n">logits</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t_batch</span><span class="p">)</span>
-
-            <span class="k">if</span> <span class="n">temperature</span> <span class="o">!=</span> <span class="mf">1.0</span><span class="p">:</span>
-                <span class="n">logits</span> <span class="o">=</span> <span class="n">logits</span> <span class="o">/</span> <span class="n">temperature</span>
-
-            <span class="n">probs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-            <span class="n">x</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">probs</span><span class="o">.</span><span class="n">size</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)),</span> <span class="n">num_samples</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span>
-                <span class="n">num_samples</span><span class="p">,</span> <span class="n">seq_length</span>
-            <span class="p">)</span>
-
-        <span class="k">return</span> <span class="n">x</span>
+        <span class="n">solver</span> <span class="o">=</span> <span class="n">MixtureDiscreteEulerSolver</span><span class="p">(</span><span class="n">posterior_logits</span><span class="p">,</span> <span class="n">path</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">solver</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">x_init</span><span class="p">,</span> <span class="n">step_size</span><span class="o">=</span><span class="mf">1.0</span> <span class="o">/</span> <span class="n">num_steps</span><span class="p">,</span> <span class="n">temperature</span><span class="o">=</span><span class="n">temperature</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_generate_diffusion</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">num_samples</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">seq_length</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">temperature</span><span class="p">:</span> <span class="nb">float</span>

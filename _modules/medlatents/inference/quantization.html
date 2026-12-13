@@ -474,16 +474,14 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.inference.quantization</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""Model quantization and pruning for efficient inference.</span>
+<span></span><span class="sd">"""Weight quantization, pruning and ONNX export.</span>
 
-<span class="sd">Provides tools for reducing model size and improving inference speed:</span>
-<span class="sd">- Dynamic and static quantization (INT8, INT4)</span>
-<span class="sd">- Weight pruning (magnitude, structured)</span>
-<span class="sd">- Quantization-aware training (QAT) utilities</span>
-<span class="sd">- ONNX/TensorRT export helpers</span>
+<span class="sd">Everything here is simulated ("fake") quantization: weights are stored as</span>
+<span class="sd">int8 (int4 values also use an int8 container) and dequantized in the forward</span>
+<span class="sd">pass, so it reduces checkpoint size but not compute. Activations are never</span>
+<span class="sd">quantized. Pruning zeroes weights through a mask; storage stays dense.</span>
 
-<span class="sd">These complement the KV-cache quantization in kv_cache.py, which focuses on</span>
-<span class="sd">runtime memory reduction during generation.</span>
+<span class="sd">These complement the KV-cache quantization in kv_cache.py.</span>
 
 <span class="sd">References:</span>
 <span class="sd">- "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers"</span>
@@ -496,6 +494,7 @@ window.runMermaid = runMermaid;</script>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">copy</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">logging</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">re</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Iterator</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span><span class="p">,</span> <span class="n">field</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">enum</span><span class="w"> </span><span class="kn">import</span> <span class="n">Enum</span>
@@ -514,22 +513,33 @@ window.runMermaid = runMermaid;</script>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">QuantizationMethod</span><span class="p">(</span><span class="nb">str</span><span class="p">,</span> <span class="n">Enum</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Quantization method selection."""</span>
+<span class="w">    </span><span class="sd">"""Quantization method selection.</span>
 
-    <span class="n">DYNAMIC</span> <span class="o">=</span> <span class="s2">"dynamic"</span>  <span class="c1"># Dynamic quantization (weights static, activations dynamic)</span>
-    <span class="n">STATIC</span> <span class="o">=</span> <span class="s2">"static"</span>  <span class="c1"># Static quantization (calibrated activation ranges)</span>
-    <span class="n">QAT</span> <span class="o">=</span> <span class="s2">"qat"</span>  <span class="c1"># Quantization-aware training</span>
-    <span class="n">GPTQ</span> <span class="o">=</span> <span class="s2">"gptq"</span>  <span class="c1"># GPTQ-style weight quantization</span>
-    <span class="n">SMOOTHQUANT</span> <span class="o">=</span> <span class="s2">"smoothquant"</span>  <span class="c1"># SmoothQuant for LLM-friendly quantization</span>
+<span class="sd">    DYNAMIC and STATIC both quantize Linear weights only (STATIC ignores its</span>
+<span class="sd">    calibration data). SMOOTHQUANT uses calibration data to move activation</span>
+<span class="sd">    outliers into the weights before quantizing them. QAT and GPTQ are not</span>
+<span class="sd">    implemented and raise.</span>
+<span class="sd">    """</span>
+
+    <span class="n">DYNAMIC</span> <span class="o">=</span> <span class="s2">"dynamic"</span>
+    <span class="n">STATIC</span> <span class="o">=</span> <span class="s2">"static"</span>
+    <span class="n">QAT</span> <span class="o">=</span> <span class="s2">"qat"</span>
+    <span class="n">GPTQ</span> <span class="o">=</span> <span class="s2">"gptq"</span>
+    <span class="n">SMOOTHQUANT</span> <span class="o">=</span> <span class="s2">"smoothquant"</span>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">PruningMethod</span><span class="p">(</span><span class="nb">str</span><span class="p">,</span> <span class="n">Enum</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Pruning method selection."""</span>
+<span class="w">    </span><span class="sd">"""Pruning importance score.</span>
 
-    <span class="n">MAGNITUDE</span> <span class="o">=</span> <span class="s2">"magnitude"</span>  <span class="c1"># Prune smallest magnitude weights</span>
-    <span class="n">STRUCTURED</span> <span class="o">=</span> <span class="s2">"structured"</span>  <span class="c1"># Prune entire channels/heads</span>
-    <span class="n">MOVEMENT</span> <span class="o">=</span> <span class="s2">"movement"</span>  <span class="c1"># Movement pruning (gradient-based)</span>
-    <span class="n">WANDA</span> <span class="o">=</span> <span class="s2">"wanda"</span>  <span class="c1"># Weights and Activations (WANDA) pruning</span>
+<span class="sd">    MAGNITUDE and STRUCTURED both score by |W| (use ``PruningConfig.granularity``</span>
+<span class="sd">    for row/column pruning); WANDA scores by |W| times the input activation norm;</span>
+<span class="sd">    MOVEMENT is not implemented and raises.</span>
+<span class="sd">    """</span>
+
+    <span class="n">MAGNITUDE</span> <span class="o">=</span> <span class="s2">"magnitude"</span>
+    <span class="n">STRUCTURED</span> <span class="o">=</span> <span class="s2">"structured"</span>
+    <span class="n">MOVEMENT</span> <span class="o">=</span> <span class="s2">"movement"</span>
+    <span class="n">WANDA</span> <span class="o">=</span> <span class="s2">"wanda"</span>
 
 
 <div class="viewcode-block" id="QuantizationConfig">
@@ -629,6 +639,11 @@ window.runMermaid = runMermaid;</script>
         <span class="n">min_val</span> <span class="o">=</span> <span class="n">tensor</span><span class="o">.</span><span class="n">min</span><span class="p">()</span>
         <span class="n">max_val</span> <span class="o">=</span> <span class="n">tensor</span><span class="o">.</span><span class="n">max</span><span class="p">()</span>
 
+    <span class="c1"># The representable range must contain 0, otherwise an all-positive (or</span>
+    <span class="c1"># all-negative) tensor gets a zero point outside [qmin, qmax].</span>
+    <span class="n">min_val</span> <span class="o">=</span> <span class="n">min_val</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">max</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
+    <span class="n">max_val</span> <span class="o">=</span> <span class="n">max_val</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">min</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
+
     <span class="k">if</span> <span class="n">symmetric</span><span class="p">:</span>
         <span class="n">abs_max</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">maximum</span><span class="p">(</span><span class="n">min_val</span><span class="o">.</span><span class="n">abs</span><span class="p">(),</span> <span class="n">max_val</span><span class="o">.</span><span class="n">abs</span><span class="p">())</span>
         <span class="n">scale</span> <span class="o">=</span> <span class="n">abs_max</span> <span class="o">/</span> <span class="p">((</span><span class="n">qmax</span> <span class="o">-</span> <span class="n">qmin</span><span class="p">)</span> <span class="o">/</span> <span class="mi">2</span><span class="p">)</span>
@@ -661,14 +676,9 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        Quantized tensor</span>
 <span class="sd">    """</span>
     <span class="n">qmin</span><span class="p">,</span> <span class="n">qmax</span> <span class="o">=</span> <span class="p">(</span><span class="o">-</span><span class="mi">128</span><span class="p">,</span> <span class="mi">127</span><span class="p">)</span> <span class="k">if</span> <span class="n">dtype</span> <span class="o">==</span> <span class="s2">"int8"</span> <span class="k">else</span> <span class="p">(</span><span class="o">-</span><span class="mi">8</span><span class="p">,</span> <span class="mi">7</span><span class="p">)</span>
-    <span class="n">quantized</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">round</span><span class="p">(</span><span class="n">tensor</span> <span class="o">/</span> <span class="n">scale</span> <span class="o">+</span> <span class="n">zero_point</span><span class="p">)</span>
-    <span class="n">quantized</span> <span class="o">=</span> <span class="n">quantized</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="n">qmin</span><span class="p">,</span> <span class="n">qmax</span><span class="p">)</span>
-
-    <span class="k">if</span> <span class="n">dtype</span> <span class="o">==</span> <span class="s2">"int8"</span><span class="p">:</span>
-        <span class="k">return</span> <span class="n">quantized</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">int8</span><span class="p">)</span>
-    <span class="k">else</span><span class="p">:</span>
-        <span class="c1"># INT4 stored in INT8 container</span>
-        <span class="k">return</span> <span class="n">quantized</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">int8</span><span class="p">)</span>
+    <span class="n">quantized</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">round</span><span class="p">(</span><span class="n">tensor</span> <span class="o">/</span> <span class="n">scale</span> <span class="o">+</span> <span class="n">zero_point</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="n">qmin</span><span class="p">,</span> <span class="n">qmax</span><span class="p">)</span>
+    <span class="c1"># int4 values are stored unpacked in an int8 container</span>
+    <span class="k">return</span> <span class="n">quantized</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">int8</span><span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">dequantize_tensor</span><span class="p">(</span>
@@ -690,17 +700,17 @@ window.runMermaid = runMermaid;</script>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">QuantizedLinear</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Quantized linear layer with INT8 weights.</span>
+<span class="w">    </span><span class="sd">"""Linear layer with int8-stored weights, dequantized in every forward.</span>
 
-<span class="sd">    Stores weights in INT8 format and dequantizes during forward pass.</span>
-<span class="sd">    For true INT8 computation, use hardware-specific backends (cuBLAS, TensorRT).</span>
+<span class="sd">    ``input_scale`` (set by SmoothQuant) divides the input per feature; the</span>
+<span class="sd">    weights were multiplied by the same factors, so the product is unchanged.</span>
 <span class="sd">    """</span>
 
-    <span class="c1"># Type hints for buffers</span>
     <span class="n">weight_quantized</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span>
     <span class="n">weight_scale</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span>
     <span class="n">weight_zero_point</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span>
     <span class="n">bias</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span>
+    <span class="n">input_scale</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
@@ -734,6 +744,7 @@ window.runMermaid = runMermaid;</script>
             <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span><span class="s2">"bias"</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">out_features</span><span class="p">))</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span><span class="s2">"bias"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span><span class="s2">"input_scale"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
 
     <span class="nd">@classmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">from_float</span><span class="p">(</span>
@@ -772,19 +783,10 @@ window.runMermaid = runMermaid;</script>
             <span class="n">channel_dim</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
         <span class="p">)</span>
 
-        <span class="c1"># Quantize weights</span>
-        <span class="k">if</span> <span class="n">per_channel</span><span class="p">:</span>
-            <span class="n">scale</span> <span class="o">=</span> <span class="n">scale</span><span class="o">.</span><span class="n">squeeze</span><span class="p">()</span>
-            <span class="n">zero_point</span> <span class="o">=</span> <span class="n">zero_point</span><span class="o">.</span><span class="n">squeeze</span><span class="p">()</span>
-
-        <span class="n">q_linear</span><span class="o">.</span><span class="n">weight_scale</span> <span class="o">=</span> <span class="n">scale</span>
-        <span class="n">q_linear</span><span class="o">.</span><span class="n">weight_zero_point</span> <span class="o">=</span> <span class="n">zero_point</span>
-        <span class="n">q_linear</span><span class="o">.</span><span class="n">weight_quantized</span> <span class="o">=</span> <span class="n">quantize_tensor</span><span class="p">(</span>
-            <span class="n">weight</span><span class="p">,</span>
-            <span class="n">scale</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span> <span class="k">if</span> <span class="n">per_channel</span> <span class="k">else</span> <span class="n">scale</span><span class="p">,</span>
-            <span class="n">zero_point</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span> <span class="k">if</span> <span class="n">per_channel</span> <span class="k">else</span> <span class="n">zero_point</span><span class="p">,</span>
-            <span class="n">dtype</span><span class="p">,</span>
-        <span class="p">)</span>
+        <span class="c1"># keep the buffer shapes from __init__ so state dicts round-trip</span>
+        <span class="n">q_linear</span><span class="o">.</span><span class="n">weight_scale</span> <span class="o">=</span> <span class="n">scale</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">q_linear</span><span class="o">.</span><span class="n">weight_scale</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
+        <span class="n">q_linear</span><span class="o">.</span><span class="n">weight_zero_point</span> <span class="o">=</span> <span class="n">zero_point</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">q_linear</span><span class="o">.</span><span class="n">weight_zero_point</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
+        <span class="n">q_linear</span><span class="o">.</span><span class="n">weight_quantized</span> <span class="o">=</span> <span class="n">quantize_tensor</span><span class="p">(</span><span class="n">weight</span><span class="p">,</span> <span class="n">scale</span><span class="p">,</span> <span class="n">zero_point</span><span class="p">,</span> <span class="n">dtype</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="n">linear</span><span class="o">.</span><span class="n">bias</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">q_linear</span><span class="o">.</span><span class="n">bias</span> <span class="o">=</span> <span class="n">linear</span><span class="o">.</span><span class="n">bias</span><span class="o">.</span><span class="n">data</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
@@ -792,26 +794,13 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="n">q_linear</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Forward pass with weight dequantization.</span>
-
-<span class="sd">        Note: This performs dequantize-then-compute, which doesn't give</span>
-<span class="sd">        speedup on most hardware. For actual INT8 speedup, export to</span>
-<span class="sd">        ONNX/TensorRT or use torch.ao.quantization.</span>
-<span class="sd">        """</span>
-        <span class="c1"># Dequantize weights</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">per_channel</span><span class="p">:</span>
-            <span class="n">weight</span> <span class="o">=</span> <span class="n">dequantize_tensor</span><span class="p">(</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">weight_quantized</span><span class="p">,</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">weight_scale</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">),</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">weight_zero_point</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">),</span>
-            <span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">weight</span> <span class="o">=</span> <span class="n">dequantize_tensor</span><span class="p">(</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">weight_quantized</span><span class="p">,</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">weight_scale</span><span class="p">,</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">weight_zero_point</span><span class="p">,</span>
-            <span class="p">)</span>
-
+        <span class="n">weight</span> <span class="o">=</span> <span class="n">dequantize_tensor</span><span class="p">(</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">weight_quantized</span><span class="p">,</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">weight_scale</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">),</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">weight_zero_point</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">),</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">input_scale</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">x</span> <span class="o">=</span> <span class="n">x</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">input_scale</span>
         <span class="k">return</span> <span class="n">F</span><span class="o">.</span><span class="n">linear</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">weight</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">bias</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">extra_repr</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
@@ -910,72 +899,9 @@ window.runMermaid = runMermaid;</script>
         <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span>
         <span class="n">calibration_data</span><span class="p">:</span> <span class="n">Iterator</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">],</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Apply static quantization with calibration.</span>
-
-<span class="sd">        Static quantization uses calibration data to determine optimal</span>
-<span class="sd">        activation quantization ranges. More accurate than dynamic but</span>
-<span class="sd">        requires representative data.</span>
-<span class="sd">        """</span>
-        <span class="n">model</span> <span class="o">=</span> <span class="n">copy</span><span class="o">.</span><span class="n">deepcopy</span><span class="p">(</span><span class="n">model</span><span class="p">)</span>
-
-        <span class="c1"># Collect activation statistics</span>
-        <span class="n">activation_stats</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]]</span> <span class="o">=</span> <span class="p">{}</span>
-        <span class="n">hooks</span> <span class="o">=</span> <span class="p">[]</span>
-
-        <span class="k">def</span><span class="w"> </span><span class="nf">make_hook</span><span class="p">(</span><span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">):</span>
-            <span class="k">def</span><span class="w"> </span><span class="nf">hook</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="nb">input</span><span class="p">,</span> <span class="n">output</span><span class="p">):</span>
-                <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">output</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">):</span>
-                    <span class="k">if</span> <span class="n">name</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">activation_stats</span><span class="p">:</span>
-                        <span class="n">activation_stats</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"min"</span><span class="p">:</span> <span class="n">output</span><span class="o">.</span><span class="n">min</span><span class="p">(),</span> <span class="s2">"max"</span><span class="p">:</span> <span class="n">output</span><span class="o">.</span><span class="n">max</span><span class="p">()}</span>
-                    <span class="k">else</span><span class="p">:</span>
-                        <span class="n">activation_stats</span><span class="p">[</span><span class="n">name</span><span class="p">][</span><span class="s2">"min"</span><span class="p">]</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">minimum</span><span class="p">(</span>
-                            <span class="n">activation_stats</span><span class="p">[</span><span class="n">name</span><span class="p">][</span><span class="s2">"min"</span><span class="p">],</span> <span class="n">output</span><span class="o">.</span><span class="n">min</span><span class="p">()</span>
-                        <span class="p">)</span>
-                        <span class="n">activation_stats</span><span class="p">[</span><span class="n">name</span><span class="p">][</span><span class="s2">"max"</span><span class="p">]</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">maximum</span><span class="p">(</span>
-                            <span class="n">activation_stats</span><span class="p">[</span><span class="n">name</span><span class="p">][</span><span class="s2">"max"</span><span class="p">],</span> <span class="n">output</span><span class="o">.</span><span class="n">max</span><span class="p">()</span>
-                        <span class="p">)</span>
-
-            <span class="k">return</span> <span class="n">hook</span>
-
-        <span class="c1"># Register hooks</span>
-        <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">module</span> <span class="ow">in</span> <span class="n">model</span><span class="o">.</span><span class="n">named_modules</span><span class="p">():</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_should_quantize</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">module</span><span class="p">):</span>
-                <span class="n">hooks</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">module</span><span class="o">.</span><span class="n">register_forward_hook</span><span class="p">(</span><span class="n">make_hook</span><span class="p">(</span><span class="n">name</span><span class="p">)))</span>
-
-        <span class="c1"># Run calibration</span>
-        <span class="n">model</span><span class="o">.</span><span class="n">eval</span><span class="p">()</span>
-        <span class="n">num_batches</span> <span class="o">=</span> <span class="mi">0</span>
-        <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
-            <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">batch</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">calibration_data</span><span class="p">):</span>
-                <span class="k">if</span> <span class="n">i</span> <span class="o">&gt;=</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">calibration_batches</span><span class="p">:</span>
-                    <span class="k">break</span>
-                <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">batch</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
-                    <span class="n">model</span><span class="p">(</span><span class="o">**</span><span class="n">batch</span><span class="p">)</span>
-                <span class="k">else</span><span class="p">:</span>
-                    <span class="n">model</span><span class="p">(</span><span class="n">batch</span><span class="p">)</span>
-                <span class="n">num_batches</span> <span class="o">=</span> <span class="n">i</span> <span class="o">+</span> <span class="mi">1</span>
-
-        <span class="c1"># Remove hooks</span>
-        <span class="k">for</span> <span class="n">hook</span> <span class="ow">in</span> <span class="n">hooks</span><span class="p">:</span>
-            <span class="n">hook</span><span class="o">.</span><span class="n">remove</span><span class="p">()</span>
-
-        <span class="c1"># Apply quantization with calibrated ranges</span>
-        <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">module</span> <span class="ow">in</span> <span class="n">model</span><span class="o">.</span><span class="n">named_modules</span><span class="p">():</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_should_quantize</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">module</span><span class="p">):</span>
-                <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">):</span>
-                    <span class="n">q_linear</span> <span class="o">=</span> <span class="n">QuantizedLinear</span><span class="o">.</span><span class="n">from_float</span><span class="p">(</span>
-                        <span class="n">module</span><span class="p">,</span>
-                        <span class="n">dtype</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">get_quant_dtype</span><span class="p">(),</span>
-                        <span class="n">per_channel</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">per_channel</span><span class="p">,</span>
-                        <span class="n">symmetric</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">symmetric</span><span class="p">,</span>
-                    <span class="p">)</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">_replace_module</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">q_linear</span><span class="p">)</span>
-
-        <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span>
-            <span class="sa">f</span><span class="s2">"Applied static </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">get_quant_dtype</span><span class="p">()</span><span class="si">}</span><span class="s2"> quantization "</span>
-            <span class="sa">f</span><span class="s2">"with </span><span class="si">{</span><span class="n">num_batches</span><span class="si">}</span><span class="s2"> calibration batches"</span>
-        <span class="p">)</span>
-        <span class="k">return</span> <span class="n">model</span>
+<span class="w">        </span><span class="sd">"""Weight-only quantization; identical to DYNAMIC (activations are not quantized)."""</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s2">"STATIC quantization is weight-only; calibration_data is not used"</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dynamic_quantize</span><span class="p">(</span><span class="n">model</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_smoothquant</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
@@ -1042,17 +968,18 @@ window.runMermaid = runMermaid;</script>
                         <span class="nb">min</span><span class="o">=</span><span class="mf">1e-5</span>
                     <span class="p">)</span>
 
-                    <span class="c1"># Apply smoothing: W' = W * s, X' = X / s</span>
-                    <span class="c1"># We only modify weights here; activations are scaled at runtime</span>
+                    <span class="c1"># W' = W * s here; X' = X / s is applied by QuantizedLinear.input_scale</span>
                     <span class="n">module</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">data</span><span class="o">.</span><span class="n">mul_</span><span class="p">(</span><span class="n">smooth_scale</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">))</span>
+                <span class="k">else</span><span class="p">:</span>
+                    <span class="n">smooth_scale</span> <span class="o">=</span> <span class="kc">None</span>
 
-                <span class="c1"># Now quantize the smoothed weights</span>
                 <span class="n">q_linear</span> <span class="o">=</span> <span class="n">QuantizedLinear</span><span class="o">.</span><span class="n">from_float</span><span class="p">(</span>
                     <span class="n">module</span><span class="p">,</span>
                     <span class="n">dtype</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">get_quant_dtype</span><span class="p">(),</span>
                     <span class="n">per_channel</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">per_channel</span><span class="p">,</span>
                     <span class="n">symmetric</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">symmetric</span><span class="p">,</span>
                 <span class="p">)</span>
+                <span class="n">q_linear</span><span class="o">.</span><span class="n">input_scale</span> <span class="o">=</span> <span class="n">smooth_scale</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">_replace_module</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">q_linear</span><span class="p">)</span>
 
         <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Applied SmoothQuant with alpha=</span><span class="si">{</span><span class="n">alpha</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
@@ -1095,9 +1022,9 @@ window.runMermaid = runMermaid;</script>
 <span class="w">    </span><span class="sd">"""Compute importance scores for weights.</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        module: Module to compute scores for</span>
+<span class="sd">        module: Linear layer to score</span>
 <span class="sd">        method: Pruning method</span>
-<span class="sd">        calibration_data: Calibration data for activation-based methods</span>
+<span class="sd">        calibration_data: inputs *of this layer* (not of the whole model), used by WANDA</span>
 
 <span class="sd">    Returns:</span>
 <span class="sd">        Importance scores with same shape as module weights</span>
@@ -1107,49 +1034,50 @@ window.runMermaid = runMermaid;</script>
 
     <span class="n">weight</span> <span class="o">=</span> <span class="n">module</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">data</span>
 
-    <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="n">PruningMethod</span><span class="o">.</span><span class="n">MAGNITUDE</span><span class="p">:</span>
-        <span class="c1"># Simple magnitude-based importance</span>
-        <span class="k">return</span> <span class="n">weight</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span>
-
-    <span class="k">elif</span> <span class="n">method</span> <span class="o">==</span> <span class="n">PruningMethod</span><span class="o">.</span><span class="n">WANDA</span><span class="p">:</span>
-        <span class="c1"># WANDA: Weight magnitude * activation magnitude</span>
+    <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="n">PruningMethod</span><span class="o">.</span><span class="n">WANDA</span><span class="p">:</span>
         <span class="k">if</span> <span class="n">calibration_data</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s2">"WANDA requires calibration data, falling back to magnitude"</span><span class="p">)</span>
             <span class="k">return</span> <span class="n">weight</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span>
+        <span class="n">norms</span> <span class="o">=</span> <span class="n">_collect_input_norms</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">calibration_data</span><span class="p">)</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">""</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">weight</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span> <span class="k">if</span> <span class="n">norms</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">weight</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span> <span class="o">*</span> <span class="n">norms</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
 
-        <span class="c1"># Collect activation norms</span>
-        <span class="n">act_norms</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="n">PruningMethod</span><span class="o">.</span><span class="n">MOVEMENT</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">NotImplementedError</span><span class="p">(</span><span class="s2">"Movement pruning needs gradients and is not implemented"</span><span class="p">)</span>
 
-        <span class="k">def</span><span class="w"> </span><span class="nf">hook</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="nb">input</span><span class="p">,</span> <span class="n">output</span><span class="p">):</span>
-            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="nb">input</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="nb">input</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
-                <span class="n">x</span> <span class="o">=</span> <span class="nb">input</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-                <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">):</span>
-                    <span class="c1"># L2 norm per input feature</span>
-                    <span class="n">act_norms</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="mi">2</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="nb">tuple</span><span class="p">(</span><span class="nb">range</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">ndim</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)))</span><span class="o">.</span><span class="n">sqrt</span><span class="p">())</span>
+    <span class="k">return</span> <span class="n">weight</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span>
 
-        <span class="n">handle</span> <span class="o">=</span> <span class="n">module</span><span class="o">.</span><span class="n">register_forward_hook</span><span class="p">(</span><span class="n">hook</span><span class="p">)</span>
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_collect_input_norms</span><span class="p">(</span>
+    <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span>
+    <span class="n">calibration_data</span><span class="p">:</span> <span class="n">Iterator</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">],</span>
+    <span class="n">max_batches</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">100</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""RMS of each Linear layer's input features over a few model forwards (for WANDA)."""</span>
+    <span class="n">sums</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+    <span class="n">counts</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+    <span class="n">hooks</span> <span class="o">=</span> <span class="p">[]</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">make_hook</span><span class="p">(</span><span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">):</span>
+        <span class="k">def</span><span class="w"> </span><span class="nf">hook</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">inputs</span><span class="p">,</span> <span class="n">output</span><span class="p">):</span>
+            <span class="n">x</span> <span class="o">=</span> <span class="n">inputs</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">inputs</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">])</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
+            <span class="n">sums</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="n">sums</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span> <span class="o">+</span> <span class="n">x</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="mi">2</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
+            <span class="n">counts</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="n">counts</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span> <span class="o">+</span> <span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+
+        <span class="k">return</span> <span class="n">hook</span>
+
+    <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">module</span> <span class="ow">in</span> <span class="n">model</span><span class="o">.</span><span class="n">named_modules</span><span class="p">():</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">):</span>
+            <span class="n">hooks</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">module</span><span class="o">.</span><span class="n">register_forward_hook</span><span class="p">(</span><span class="n">make_hook</span><span class="p">(</span><span class="n">name</span><span class="p">)))</span>
+    <span class="k">try</span><span class="p">:</span>
         <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
-            <span class="k">for</span> <span class="n">batch</span> <span class="ow">in</span> <span class="n">calibration_data</span><span class="p">:</span>
-                <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">batch</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
-                    <span class="c1"># Can't easily forward through just this module</span>
+            <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">batch</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">calibration_data</span><span class="p">):</span>
+                <span class="k">if</span> <span class="n">i</span> <span class="o">&gt;=</span> <span class="n">max_batches</span><span class="p">:</span>
                     <span class="k">break</span>
-                <span class="n">module</span><span class="p">(</span><span class="n">batch</span><span class="p">)</span>
-                <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">act_norms</span><span class="p">)</span> <span class="o">&gt;=</span> <span class="mi">100</span><span class="p">:</span>  <span class="c1"># Limit samples</span>
-                    <span class="k">break</span>
-
-        <span class="n">handle</span><span class="o">.</span><span class="n">remove</span><span class="p">()</span>
-
-        <span class="k">if</span> <span class="n">act_norms</span><span class="p">:</span>
-            <span class="n">mean_act_norm</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span><span class="n">act_norms</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
-            <span class="c1"># Importance = |W| * ||X||</span>
-            <span class="k">return</span> <span class="n">weight</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span> <span class="o">*</span> <span class="n">mean_act_norm</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="k">return</span> <span class="n">weight</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span>
-
-    <span class="k">else</span><span class="p">:</span>
-        <span class="c1"># Default to magnitude</span>
-        <span class="k">return</span> <span class="n">weight</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span>
+                <span class="n">model</span><span class="p">(</span><span class="o">**</span><span class="n">batch</span><span class="p">)</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">batch</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="k">else</span> <span class="n">model</span><span class="p">(</span><span class="n">batch</span><span class="p">)</span>
+    <span class="k">finally</span><span class="p">:</span>
+        <span class="k">for</span> <span class="n">h</span> <span class="ow">in</span> <span class="n">hooks</span><span class="p">:</span>
+            <span class="n">h</span><span class="o">.</span><span class="n">remove</span><span class="p">()</span>
+    <span class="k">return</span> <span class="p">{</span><span class="n">name</span><span class="p">:</span> <span class="p">(</span><span class="n">sums</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">/</span> <span class="n">counts</span><span class="p">[</span><span class="n">name</span><span class="p">])</span><span class="o">.</span><span class="n">sqrt</span><span class="p">()</span> <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">sums</span><span class="p">}</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">create_pruning_mask</span><span class="p">(</span>
@@ -1168,9 +1096,13 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        Binary mask (1 = keep, 0 = prune)</span>
 <span class="sd">    """</span>
     <span class="k">if</span> <span class="n">granularity</span> <span class="o">==</span> <span class="s2">"element"</span><span class="p">:</span>
-        <span class="c1"># Unstructured: prune individual elements</span>
-        <span class="n">threshold</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">quantile</span><span class="p">(</span><span class="n">importance</span><span class="o">.</span><span class="n">flatten</span><span class="p">(),</span> <span class="n">sparsity</span><span class="p">)</span>
-        <span class="k">return</span> <span class="p">(</span><span class="n">importance</span> <span class="o">&gt;</span> <span class="n">threshold</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
+        <span class="c1"># keep exactly the top (1 - sparsity) fraction; a quantile threshold</span>
+        <span class="c1"># would also prune every weight tied with it</span>
+        <span class="n">flat</span> <span class="o">=</span> <span class="n">importance</span><span class="o">.</span><span class="n">flatten</span><span class="p">()</span>
+        <span class="n">num_keep</span> <span class="o">=</span> <span class="n">flat</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">-</span> <span class="nb">round</span><span class="p">(</span><span class="n">sparsity</span> <span class="o">*</span> <span class="n">flat</span><span class="o">.</span><span class="n">numel</span><span class="p">())</span>
+        <span class="n">mask</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">flat</span><span class="p">)</span>
+        <span class="n">mask</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">topk</span><span class="p">(</span><span class="n">flat</span><span class="p">,</span> <span class="n">num_keep</span><span class="p">)</span><span class="o">.</span><span class="n">indices</span><span class="p">]</span> <span class="o">=</span> <span class="mf">1.0</span>
+        <span class="k">return</span> <span class="n">mask</span><span class="o">.</span><span class="n">view_as</span><span class="p">(</span><span class="n">importance</span><span class="p">)</span>
 
     <span class="k">elif</span> <span class="n">granularity</span> <span class="o">==</span> <span class="s2">"row"</span><span class="p">:</span>
         <span class="c1"># Row-wise: prune entire output neurons</span>
@@ -1195,14 +1127,8 @@ window.runMermaid = runMermaid;</script>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">PrunedLinear</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Linear layer with sparse weight mask.</span>
+<span class="w">    </span><span class="sd">"""Linear layer whose weight was multiplied by a binary mask (dense storage, frozen)."""</span>
 
-<span class="sd">    Stores a binary mask and applies it during forward pass.</span>
-<span class="sd">    For actual sparse computation speedup, convert to sparse format</span>
-<span class="sd">    or use hardware-specific sparse kernels.</span>
-<span class="sd">    """</span>
-
-    <span class="c1"># Type hints for buffers</span>
     <span class="n">weight</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span>
     <span class="n">mask</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span>
     <span class="n">bias</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span>
@@ -1212,7 +1138,6 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">in_features</span> <span class="o">=</span> <span class="n">linear</span><span class="o">.</span><span class="n">in_features</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">out_features</span> <span class="o">=</span> <span class="n">linear</span><span class="o">.</span><span class="n">out_features</span>
 
-        <span class="c1"># Store original weight and mask</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span><span class="s2">"weight"</span><span class="p">,</span> <span class="n">linear</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">data</span> <span class="o">*</span> <span class="n">mask</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span><span class="s2">"mask"</span><span class="p">,</span> <span class="n">mask</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">linear</span><span class="o">.</span><span class="n">bias</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
@@ -1290,70 +1215,62 @@ window.runMermaid = runMermaid;</script>
             <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_one_shot_prune</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">calibration_data</span><span class="p">)</span></div>
 
 
+    <span class="k">def</span><span class="w"> </span><span class="nf">_importance</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span>
+        <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+        <span class="n">module</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">,</span>
+        <span class="n">input_norms</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">importance_scores</span> <span class="ow">and</span> <span class="n">name</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">importance_scores</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">importance_scores</span><span class="p">[</span><span class="n">name</span><span class="p">]</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">method</span> <span class="o">==</span> <span class="n">PruningMethod</span><span class="o">.</span><span class="n">WANDA</span> <span class="ow">and</span> <span class="n">input_norms</span> <span class="ow">and</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">input_norms</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">module</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">data</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span> <span class="o">*</span> <span class="n">input_norms</span><span class="p">[</span><span class="n">name</span><span class="p">]</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">compute_importance_scores</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">method</span><span class="p">)</span>
+
     <span class="k">def</span><span class="w"> </span><span class="nf">_one_shot_prune</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span>
         <span class="n">calibration_data</span><span class="p">:</span> <span class="n">Iterator</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Apply one-shot pruning."""</span>
-        <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">module</span> <span class="ow">in</span> <span class="nb">list</span><span class="p">(</span><span class="n">model</span><span class="o">.</span><span class="n">named_modules</span><span class="p">()):</span>
-            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">):</span>
-                <span class="c1"># Compute importance scores</span>
-                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">importance_scores</span> <span class="ow">and</span> <span class="n">name</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">importance_scores</span><span class="p">:</span>
-                    <span class="n">importance</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">importance_scores</span><span class="p">[</span><span class="n">name</span><span class="p">]</span>
-                <span class="k">else</span><span class="p">:</span>
-                    <span class="n">importance</span> <span class="o">=</span> <span class="n">compute_importance_scores</span><span class="p">(</span>
-                        <span class="n">module</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">method</span><span class="p">,</span> <span class="n">calibration_data</span>
-                    <span class="p">)</span>
-
-                <span class="c1"># Create mask</span>
-                <span class="n">mask</span> <span class="o">=</span> <span class="n">create_pruning_mask</span><span class="p">(</span>
-                    <span class="n">importance</span><span class="p">,</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">sparsity</span><span class="p">,</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">granularity</span><span class="p">,</span>
-                <span class="p">)</span>
-
-                <span class="c1"># Replace with pruned module</span>
-                <span class="n">pruned</span> <span class="o">=</span> <span class="n">PrunedLinear</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">mask</span><span class="p">)</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">_replace_module</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">pruned</span><span class="p">)</span>
-
-        <span class="n">total_params</span><span class="p">,</span> <span class="n">pruned_params</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_count_parameters</span><span class="p">(</span><span class="n">model</span><span class="p">)</span>
-        <span class="n">actual_sparsity</span> <span class="o">=</span> <span class="n">pruned_params</span> <span class="o">/</span> <span class="n">total_params</span> <span class="k">if</span> <span class="n">total_params</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="k">else</span> <span class="mi">0</span>
-        <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span>
-            <span class="sa">f</span><span class="s2">"Pruned model: </span><span class="si">{</span><span class="n">pruned_params</span><span class="si">:</span><span class="s2">,</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="n">total_params</span><span class="si">:</span><span class="s2">,</span><span class="si">}</span><span class="s2"> params "</span>
-            <span class="sa">f</span><span class="s2">"(</span><span class="si">{</span><span class="n">actual_sparsity</span><span class="si">:</span><span class="s2">.1%</span><span class="si">}</span><span class="s2"> sparsity)"</span>
-        <span class="p">)</span>
-
-        <span class="k">return</span> <span class="n">model</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_iterative_prune</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">calibration_data</span><span class="p">,</span> <span class="n">steps</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_iterative_prune</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span>
         <span class="n">calibration_data</span><span class="p">:</span> <span class="n">Iterator</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">steps</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Apply iterative pruning with gradual sparsity increase."""</span>
-        <span class="n">current_sparsity</span> <span class="o">=</span> <span class="mf">0.0</span>
-        <span class="n">target_sparsity</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">sparsity</span>
-        <span class="n">sparsity_step</span> <span class="o">=</span> <span class="n">target_sparsity</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">iterative_steps</span>
+<span class="w">        </span><span class="sd">"""Raise sparsity to the target over ``steps`` mask updates.</span>
 
-        <span class="k">for</span> <span class="n">step</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">iterative_steps</span><span class="p">):</span>
-            <span class="n">current_sparsity</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="n">current_sparsity</span> <span class="o">+</span> <span class="n">sparsity_step</span><span class="p">,</span> <span class="n">target_sparsity</span><span class="p">)</span>
+<span class="sd">        Masks only ever shrink. Without fine-tuning between steps (which this</span>
+<span class="sd">        class does not do) the result equals one-shot pruning.</span>
+<span class="sd">        """</span>
+        <span class="n">steps</span> <span class="o">=</span> <span class="n">steps</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">iterative_steps</span>
+        <span class="n">input_norms</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">method</span> <span class="o">==</span> <span class="n">PruningMethod</span><span class="o">.</span><span class="n">WANDA</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">calibration_data</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s2">"WANDA requires calibration data, falling back to magnitude"</span><span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">input_norms</span> <span class="o">=</span> <span class="n">_collect_input_norms</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">calibration_data</span><span class="p">)</span>
 
-            <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">module</span> <span class="ow">in</span> <span class="nb">list</span><span class="p">(</span><span class="n">model</span><span class="o">.</span><span class="n">named_modules</span><span class="p">()):</span>
-                <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">):</span>
-                    <span class="n">importance</span> <span class="o">=</span> <span class="n">compute_importance_scores</span><span class="p">(</span>
-                        <span class="n">module</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">method</span><span class="p">,</span> <span class="n">calibration_data</span>
-                    <span class="p">)</span>
-                    <span class="n">mask</span> <span class="o">=</span> <span class="n">create_pruning_mask</span><span class="p">(</span>
-                        <span class="n">importance</span><span class="p">,</span> <span class="n">current_sparsity</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">granularity</span>
-                    <span class="p">)</span>
-                    <span class="n">pruned</span> <span class="o">=</span> <span class="n">PrunedLinear</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">mask</span><span class="p">)</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">_replace_module</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">pruned</span><span class="p">)</span>
+        <span class="n">linears</span> <span class="o">=</span> <span class="p">[(</span><span class="n">n</span><span class="p">,</span> <span class="n">m</span><span class="p">)</span> <span class="k">for</span> <span class="n">n</span><span class="p">,</span> <span class="n">m</span> <span class="ow">in</span> <span class="n">model</span><span class="o">.</span><span class="n">named_modules</span><span class="p">()</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">m</span><span class="p">,</span> <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">)]</span>
+        <span class="n">masks</span> <span class="o">=</span> <span class="p">{</span><span class="n">name</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">m</span><span class="o">.</span><span class="n">weight</span><span class="p">)</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">m</span> <span class="ow">in</span> <span class="n">linears</span><span class="p">}</span>
+        <span class="k">for</span> <span class="n">step</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">steps</span> <span class="o">+</span> <span class="mi">1</span><span class="p">):</span>
+            <span class="n">sparsity</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">sparsity</span> <span class="o">*</span> <span class="n">step</span> <span class="o">/</span> <span class="n">steps</span>
+            <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">module</span> <span class="ow">in</span> <span class="n">linears</span><span class="p">:</span>
+                <span class="n">importance</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_importance</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">module</span><span class="p">,</span> <span class="n">input_norms</span><span class="p">)</span> <span class="o">*</span> <span class="n">masks</span><span class="p">[</span><span class="n">name</span><span class="p">]</span>
+                <span class="n">masks</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="n">masks</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">*</span> <span class="n">create_pruning_mask</span><span class="p">(</span>
+                    <span class="n">importance</span><span class="p">,</span> <span class="n">sparsity</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">granularity</span>
+                <span class="p">)</span>
 
-            <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"Iterative pruning step </span><span class="si">{</span><span class="n">step</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">1</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">iterative_steps</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">current_sparsity</span><span class="si">:</span><span class="s2">.1%</span><span class="si">}</span><span class="s2">"</span>
-            <span class="p">)</span>
+        <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">module</span> <span class="ow">in</span> <span class="n">linears</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_replace_module</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">PrunedLinear</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">masks</span><span class="p">[</span><span class="n">name</span><span class="p">]))</span>
 
+        <span class="n">total_params</span><span class="p">,</span> <span class="n">pruned_params</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_count_parameters</span><span class="p">(</span><span class="n">model</span><span class="p">)</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"Pruned model: </span><span class="si">{</span><span class="n">pruned_params</span><span class="si">:</span><span class="s2">,</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="n">total_params</span><span class="si">:</span><span class="s2">,</span><span class="si">}</span><span class="s2"> params "</span>
+            <span class="sa">f</span><span class="s2">"(</span><span class="si">{</span><span class="n">pruned_params</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="nb">max</span><span class="p">(</span><span class="n">total_params</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p">)</span><span class="si">:</span><span class="s2">.1%</span><span class="si">}</span><span class="s2"> sparsity)"</span>
+        <span class="p">)</span>
         <span class="k">return</span> <span class="n">model</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_replace_module</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">new_module</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
@@ -1409,7 +1326,7 @@ window.runMermaid = runMermaid;</script>
     <span class="k">for</span> <span class="n">layer_idx</span><span class="p">,</span> <span class="n">heads</span> <span class="ow">in</span> <span class="n">heads_to_prune</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
         <span class="c1"># Find attention module for this layer</span>
         <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">module</span> <span class="ow">in</span> <span class="n">model</span><span class="o">.</span><span class="n">named_modules</span><span class="p">():</span>
-            <span class="k">if</span> <span class="sa">f</span><span class="s2">"blocks.</span><span class="si">{</span><span class="n">layer_idx</span><span class="si">}</span><span class="s2">"</span> <span class="ow">in</span> <span class="n">name</span> <span class="ow">or</span> <span class="sa">f</span><span class="s2">"layers.</span><span class="si">{</span><span class="n">layer_idx</span><span class="si">}</span><span class="s2">"</span> <span class="ow">in</span> <span class="n">name</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">((</span><span class="sa">f</span><span class="s2">"blocks.</span><span class="si">{</span><span class="n">layer_idx</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"layers.</span><span class="si">{</span><span class="n">layer_idx</span><span class="si">}</span><span class="s2">"</span><span class="p">)):</span>
                 <span class="n">attn</span><span class="p">:</span> <span class="n">Any</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="s2">"attn"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="s2">"self_attn"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
                 <span class="k">if</span> <span class="n">attn</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
                     <span class="k">continue</span>
@@ -1439,6 +1356,12 @@ window.runMermaid = runMermaid;</script>
                         <span class="k">if</span> <span class="n">v_proj</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                             <span class="n">v_proj</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">data</span><span class="p">[</span><span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">,</span> <span class="p">:]</span> <span class="o">=</span> <span class="mi">0</span>
 
+                    <span class="c1"># zeroing the head's output-projection columns removes its</span>
+                    <span class="c1"># contribution even when the projections have biases</span>
+                    <span class="n">out_proj</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">attn</span><span class="p">,</span> <span class="s2">"proj"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">attn</span><span class="p">,</span> <span class="s2">"out_proj"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">out_proj</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                        <span class="n">out_proj</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">data</span><span class="p">[:,</span> <span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">]</span> <span class="o">=</span> <span class="mi">0</span>
+
                 <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Pruned heads </span><span class="si">{</span><span class="n">heads</span><span class="si">}</span><span class="s2"> from layer </span><span class="si">{</span><span class="n">layer_idx</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
                 <span class="k">break</span>
 
@@ -1452,49 +1375,23 @@ window.runMermaid = runMermaid;</script>
     <span class="n">num_layers</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
     <span class="n">num_heads</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Compute importance scores for attention heads.</span>
+<span class="w">    </span><span class="sd">"""Score attention heads by the norm of their output-projection columns.</span>
 
-<span class="sd">    Uses gradient-based importance: heads with larger gradients are more important.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        model: Model to analyze</span>
-<span class="sd">        calibration_data: Calibration data</span>
-<span class="sd">        num_layers: Number of transformer layers</span>
-<span class="sd">        num_heads: Number of attention heads per layer</span>
+<span class="sd">    A weight-only proxy: ``calibration_data`` is not used. Layers are found as</span>
+<span class="sd">    modules named ``...blocks.&lt;i&gt;`` or ``...layers.&lt;i&gt;`` with an ``attn``</span>
+<span class="sd">    submodule that has a ``proj`` Linear.</span>
 
 <span class="sd">    Returns:</span>
 <span class="sd">        Importance scores [num_layers, num_heads]</span>
 <span class="sd">    """</span>
     <span class="n">importance</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">num_layers</span><span class="p">,</span> <span class="n">num_heads</span><span class="p">)</span>
-
-    <span class="c1"># This is a simplified version - full implementation would track</span>
-    <span class="c1"># attention patterns and output contributions</span>
-    <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
-        <span class="s2">"Head importance computation is approximate. "</span>
-        <span class="s2">"For best results, use task-specific importance metrics."</span>
-    <span class="p">)</span>
-
-    <span class="c1"># Use attention output norms as a proxy for importance</span>
     <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">module</span> <span class="ow">in</span> <span class="n">model</span><span class="o">.</span><span class="n">named_modules</span><span class="p">():</span>
-        <span class="n">attn</span><span class="p">:</span> <span class="n">Any</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="s2">"attn"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">attn</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">match</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">search</span><span class="p">(</span><span class="sa">r</span><span class="s2">"(?:blocks|layers)\.(\d+)$"</span><span class="p">,</span> <span class="n">name</span><span class="p">)</span>
+        <span class="n">proj</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="s2">"attn"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"proj"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">match</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">proj</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="nb">int</span><span class="p">(</span><span class="n">match</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">1</span><span class="p">))</span> <span class="o">&gt;=</span> <span class="n">num_layers</span><span class="p">:</span>
             <span class="k">continue</span>
-        <span class="n">proj</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">attn</span><span class="p">,</span> <span class="s2">"proj"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">proj</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="k">continue</span>
-
-        <span class="c1"># Get layer index from name</span>
-        <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_layers</span><span class="p">):</span>
-            <span class="k">if</span> <span class="sa">f</span><span class="s2">".</span><span class="si">{</span><span class="n">i</span><span class="si">}</span><span class="s2">."</span> <span class="ow">in</span> <span class="n">name</span> <span class="ow">or</span> <span class="sa">f</span><span class="s2">"[</span><span class="si">{</span><span class="n">i</span><span class="si">}</span><span class="s2">]"</span> <span class="ow">in</span> <span class="n">name</span><span class="p">:</span>
-                <span class="c1"># Use projection weight norms per head</span>
-                <span class="n">weight</span> <span class="o">=</span> <span class="n">proj</span><span class="o">.</span><span class="n">weight</span>
-                <span class="n">head_dim_calc</span> <span class="o">=</span> <span class="n">weight</span><span class="o">.</span><span class="n">size</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span> <span class="o">//</span> <span class="n">num_heads</span>
-                <span class="k">for</span> <span class="n">h</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_heads</span><span class="p">):</span>
-                    <span class="n">start</span> <span class="o">=</span> <span class="n">h</span> <span class="o">*</span> <span class="n">head_dim_calc</span>
-                    <span class="n">end</span> <span class="o">=</span> <span class="p">(</span><span class="n">h</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span> <span class="o">*</span> <span class="n">head_dim_calc</span>
-                    <span class="n">importance</span><span class="p">[</span><span class="n">i</span><span class="p">,</span> <span class="n">h</span><span class="p">]</span> <span class="o">=</span> <span class="n">weight</span><span class="p">[:,</span> <span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">]</span><span class="o">.</span><span class="n">norm</span><span class="p">()</span>
-                <span class="k">break</span>
-
+        <span class="n">per_head</span> <span class="o">=</span> <span class="n">proj</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">proj</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">num_heads</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">importance</span><span class="p">[</span><span class="nb">int</span><span class="p">(</span><span class="n">match</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">1</span><span class="p">))]</span> <span class="o">=</span> <span class="n">per_head</span><span class="o">.</span><span class="n">norm</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">2</span><span class="p">))</span>
     <span class="k">return</span> <span class="n">importance</span>
 
 

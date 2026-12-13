@@ -474,11 +474,7 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.bayesian_flow.loss</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""Loss computation utilities for Bayesian Flow Networks.</span>
-
-<span class="sd">Provides training wrappers that modify loss computation strategies</span>
-<span class="sd">for improved training dynamics.</span>
-<span class="sd">"""</span>
+<span></span><span class="sd">"""Loss wrappers for Bayesian Flow Networks."""</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
 
@@ -489,16 +485,15 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="ResidualLossWrapper">
 <a class="viewcode-back" href="../../../api/bayesian_flow.html#medlatents.bayesian_flow.ResidualLossWrapper">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">ResidualLossWrapper</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    Training wrapper with residual/reconstruction loss weighting.</span>
+<span class="w">    </span><span class="sd">"""Stochastic mix of the discrete-time and continuous-time BFN losses.</span>
 
-<span class="sd">    Instead of 50/50 residual/reconstruction loss, uses a configurable</span>
-<span class="sd">    split (default 95/5) which recovers the same objective while focusing</span>
-<span class="sd">    compute on the more informative residual loss.</span>
+<span class="sd">    Each call evaluates one of the two losses, chosen with probability ``residual_ratio``</span>
+<span class="sd">    for the discrete-time loss, and divides by that probability. The expectation is the</span>
+<span class="sd">    sum ``discrete_time_loss + continuous_time_loss`` at the cost of one loss per call.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        model: BayesianFlowTransformer</span>
-<span class="sd">        residual_ratio: Fraction of samples using residual loss (default 0.95)</span>
+<span class="sd">        residual_ratio: Probability of evaluating the discrete-time loss.</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="ResidualLossWrapper.__init__">
@@ -520,33 +515,9 @@ window.runMermaid = runMermaid;</script>
         <span class="n">x_0</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
         <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Compute weighted loss with residual/reconstruction split.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            x_0: Input data</span>
-<span class="sd">            **kwargs: Additional arguments passed to model loss methods</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            loss: Reweighted loss value</span>
-<span class="sd">        """</span>
-        <span class="c1"># Randomly choose loss type</span>
-        <span class="n">use_residual</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="p">)</span><span class="o">.</span><span class="n">item</span><span class="p">()</span> <span class="o">&lt;</span> <span class="bp">self</span><span class="o">.</span><span class="n">residual_ratio</span>
-
-        <span class="k">if</span> <span class="n">use_residual</span><span class="p">:</span>
-            <span class="c1"># Residual loss (discrete time)</span>
-            <span class="n">loss</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">discrete_time_loss</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="c1"># Reconstruction loss at t=1</span>
-            <span class="n">loss</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">continuous_time_loss</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
-
-        <span class="c1"># Reweight to recover original objective</span>
-        <span class="k">if</span> <span class="n">use_residual</span><span class="p">:</span>
-            <span class="n">loss</span> <span class="o">=</span> <span class="n">loss</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">residual_ratio</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">loss</span> <span class="o">=</span> <span class="n">loss</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">residual_ratio</span><span class="p">)</span>
-
-        <span class="k">return</span> <span class="n">loss</span></div>
+        <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="p">)</span><span class="o">.</span><span class="n">item</span><span class="p">()</span> <span class="o">&lt;</span> <span class="bp">self</span><span class="o">.</span><span class="n">residual_ratio</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">discrete_time_loss</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">residual_ratio</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">continuous_time_loss</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">residual_ratio</span><span class="p">)</span></div>
 </div>
 
 

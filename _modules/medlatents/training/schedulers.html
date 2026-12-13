@@ -474,52 +474,40 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.training.schedulers</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""MaskGIT-specific scheduler for training.</span>
+<span></span><span class="sd">"""Mask-ratio schedules for masked-token (MaskGIT) models."""</span>
 
-<span class="sd">This module provides the get_mask_ratio function which is specific to</span>
-<span class="sd">MaskGIT training schedules (cosine, linear, square decay of mask ratio).</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Literal</span><span class="p">,</span> <span class="n">TypeVar</span>
 
-<span class="sd">For general-purpose schedule functions (cosine_schedule, linear_schedule,</span>
-<span class="sd">get_cosine_schedule_with_warmup), use medlatents.common.schedules.</span>
-<span class="sd">"""</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Literal</span>
+<span class="n">_T</span> <span class="o">=</span> <span class="n">TypeVar</span><span class="p">(</span><span class="s2">"_T"</span><span class="p">,</span> <span class="nb">float</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span>
 
 
 <div class="viewcode-block" id="get_mask_ratio">
 <a class="viewcode-back" href="../../../api/training.html#medlatents.training.get_mask_ratio">[docs]</a>
-<span class="k">def</span><span class="w"> </span><span class="nf">get_mask_ratio</span><span class="p">(</span>
-    <span class="n">progress</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">schedule</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"cosine"</span><span class="p">,</span> <span class="s2">"linear"</span><span class="p">,</span> <span class="s2">"square"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"cosine"</span>
-<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    Get mask ratio based on training progress (0 to 1) and schedule type.</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">get_mask_ratio</span><span class="p">(</span><span class="n">progress</span><span class="p">:</span> <span class="n">_T</span><span class="p">,</span> <span class="n">schedule</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"cosine"</span><span class="p">,</span> <span class="s2">"linear"</span><span class="p">,</span> <span class="s2">"square"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"cosine"</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">_T</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Map ``progress`` in [0, 1] to a mask ratio that decreases from 1 to 0.</span>
 
-<span class="sd">    MaskGIT training uses a decreasing mask ratio schedule, starting with</span>
-<span class="sd">    high masking (e.g., 90% masked) and ending with low masking (e.g., 10%).</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        progress: Training progress from 0.0 (start) to 1.0 (end)</span>
-<span class="sd">        schedule: Schedule type ('cosine', 'linear', 'square')</span>
-
-<span class="sd">    Returns:</span>
-<span class="sd">        Mask ratio at this progress (higher = more tokens masked)</span>
+<span class="sd">    Used two ways: at inference, ``progress`` is the fraction of decoding steps done</span>
+<span class="sd">    and the result is the fraction of tokens still masked; in training, evaluating it</span>
+<span class="sd">    at ``progress ~ U(0, 1)`` gives the MaskGIT mask-ratio distribution. Accepts a</span>
+<span class="sd">    float or a tensor.</span>
 
 <span class="sd">    Examples:</span>
-<span class="sd">        &gt;&gt;&gt; get_mask_ratio(0.0, "cosine")  # Start: max masking</span>
+<span class="sd">        &gt;&gt;&gt; get_mask_ratio(0.0, "cosine")</span>
 <span class="sd">        1.0</span>
-<span class="sd">        &gt;&gt;&gt; get_mask_ratio(1.0, "cosine")  # End: min masking</span>
-<span class="sd">        0.0</span>
-<span class="sd">        &gt;&gt;&gt; get_mask_ratio(0.5, "cosine")  # Mid: half masking</span>
+<span class="sd">        &gt;&gt;&gt; get_mask_ratio(0.5, "linear")</span>
 <span class="sd">        0.5</span>
 <span class="sd">    """</span>
     <span class="k">if</span> <span class="n">schedule</span> <span class="o">==</span> <span class="s2">"cosine"</span><span class="p">:</span>
-        <span class="k">return</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="nb">__import__</span><span class="p">(</span><span class="s2">"math"</span><span class="p">)</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">progress</span> <span class="o">*</span> <span class="nb">__import__</span><span class="p">(</span><span class="s2">"math"</span><span class="p">)</span><span class="o">.</span><span class="n">pi</span><span class="p">))</span>
-    <span class="k">elif</span> <span class="n">schedule</span> <span class="o">==</span> <span class="s2">"linear"</span><span class="p">:</span>
+        <span class="n">cos</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cos</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">progress</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="k">else</span> <span class="n">math</span><span class="o">.</span><span class="n">cos</span>
+        <span class="k">return</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="n">cos</span><span class="p">(</span><span class="n">progress</span> <span class="o">*</span> <span class="n">math</span><span class="o">.</span><span class="n">pi</span><span class="p">))</span>
+    <span class="k">if</span> <span class="n">schedule</span> <span class="o">==</span> <span class="s2">"linear"</span><span class="p">:</span>
         <span class="k">return</span> <span class="mi">1</span> <span class="o">-</span> <span class="n">progress</span>
-    <span class="k">elif</span> <span class="n">schedule</span> <span class="o">==</span> <span class="s2">"square"</span><span class="p">:</span>
+    <span class="k">if</span> <span class="n">schedule</span> <span class="o">==</span> <span class="s2">"square"</span><span class="p">:</span>
         <span class="k">return</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">progress</span><span class="p">)</span> <span class="o">**</span> <span class="mi">2</span>
-    <span class="k">else</span><span class="p">:</span>
-        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unknown schedule: </span><span class="si">{</span><span class="n">schedule</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span></div>
+    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unknown schedule: </span><span class="si">{</span><span class="n">schedule</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span></div>
 
 
 

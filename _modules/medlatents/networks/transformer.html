@@ -521,41 +521,14 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="precompute_freqs_cis">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.precompute_freqs_cis">[docs]</a>
 <span class="k">def</span><span class="w"> </span><span class="nf">precompute_freqs_cis</span><span class="p">(</span><span class="n">dim</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">length</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">theta</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">10000.0</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Precompute RoPE (Rotary Position Embedding) rotation frequencies.</span>
+<span class="w">    </span><span class="sd">"""RoPE rotations ``exp(i * pos * theta**(-2k/dim))`` as a complex ``[length, dim // 2]``.</span>
 
-<span class="sd">    RoPE encodes position information by rotating query and key vectors in the</span>
-<span class="sd">    attention mechanism. This is more robust than learned position embeddings</span>
-<span class="sd">    and naturally extends to longer sequences at inference time.</span>
-
-<span class="sd">    The rotation is applied pairwise to dimensions: (d₀,d₁), (d₂,d₃), ..., (d_{dim-2},d_{dim-1})</span>
-<span class="sd">    Each pair rotates by an angle θ·position, where θ decreases exponentially with dimension.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        dim: Head dimension (must be even). Each pair of dimensions forms a 2D rotation.</span>
-<span class="sd">        length: Maximum sequence length to precompute</span>
-<span class="sd">        theta: Base frequency (default 10000, as in RoFormer paper)</span>
-
-<span class="sd">    Returns:</span>
-<span class="sd">        Complex rotation frequencies [length, dim//2] in polar form e^{iθ·pos}</span>
-<span class="sd">        These are multiplied with complex views of Q and K to apply rotations.</span>
-
-<span class="sd">    Reference:</span>
-<span class="sd">        Su et al., "RoFormer: Enhanced Transformer with Rotary Position Embedding"</span>
-<span class="sd">        https://arxiv.org/abs/2104.09864</span>
+<span class="sd">    Reference: Su et al., "RoFormer" (arXiv:2104.09864).</span>
 <span class="sd">    """</span>
     <span class="k">if</span> <span class="n">dim</span> <span class="o">%</span> <span class="mi">2</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Dimension </span><span class="si">{</span><span class="n">dim</span><span class="si">}</span><span class="s2"> must be even for RoPE (got </span><span class="si">{</span><span class="n">dim</span><span class="si">}</span><span class="s2">)"</span><span class="p">)</span>
-
-    <span class="c1"># Compute inverse frequencies: θ_d = 1 / (base^(2d/dim)) for d = 0, 2, 4, ...</span>
-    <span class="c1"># This creates slower rotations for higher dimensions</span>
-    <span class="n">index</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">dim</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
-    <span class="n">inv_freq</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">/</span> <span class="p">(</span><span class="n">theta</span> <span class="o">**</span> <span class="p">(</span><span class="n">index</span> <span class="o">/</span> <span class="n">dim</span><span class="p">))</span>
-
-    <span class="c1"># Create rotation angles: position × θ_d for all positions and dimensions</span>
-    <span class="n">time</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">length</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
-    <span class="n">freqs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">outer</span><span class="p">(</span><span class="n">time</span><span class="p">,</span> <span class="n">inv_freq</span><span class="p">)</span>  <span class="c1"># [length, dim//2]</span>
-
-    <span class="c1"># Convert to complex exponentials e^{iθ} using polar form (magnitude=1, angle=θ)</span>
+    <span class="n">inv_freq</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">/</span> <span class="p">(</span><span class="n">theta</span> <span class="o">**</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">dim</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span> <span class="o">/</span> <span class="n">dim</span><span class="p">))</span>
+    <span class="n">freqs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">outer</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">length</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">),</span> <span class="n">inv_freq</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">polar</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">freqs</span><span class="p">),</span> <span class="n">freqs</span><span class="p">)</span></div>
 
 
@@ -563,52 +536,30 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="apply_rotary_emb">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.apply_rotary_emb">[docs]</a>
 <span class="k">def</span><span class="w"> </span><span class="nf">apply_rotary_emb</span><span class="p">(</span><span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Apply rotary position embeddings using real-valued operations.</span>
+<span class="w">    </span><span class="sd">"""Rotate adjacent channel pairs ``(x[2k], x[2k+1])`` of ``x`` by the RoPE angles.</span>
 
-<span class="sd">    This implementation avoids complex number operations which don't support BF16,</span>
-<span class="sd">    instead computing the rotation directly using cos/sin components.</span>
-
-<span class="sd">    RoPE rotates adjacent pairs of dimensions: [x₀, x₁], [x₂, x₃], ..., [x_{D-2}, x_{D-1}]</span>
-<span class="sd">    Each pair is treated as a 2D vector and rotated by an angle θ·position.</span>
-
-<span class="sd">    Mathematically:</span>
-<span class="sd">        [x'₀]   [cos(θ)  -sin(θ)] [x₀]</span>
-<span class="sd">        [x'₁] = [sin(θ)   cos(θ)] [x₁]</span>
+<span class="sd">    Uses real arithmetic so it works in bf16/fp16.</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        x: Input tensor [batch, heads, seq_len, head_dim]</span>
-<span class="sd">        freqs_cis: Precomputed rotation frequencies [seq_len, head_dim//2] (complex)</span>
-
-<span class="sd">    Returns:</span>
-<span class="sd">        Rotated tensor with same shape as input</span>
+<span class="sd">        x: ``[batch, heads, seq_len, head_dim]``.</span>
+<span class="sd">        freqs_cis: Complex ``[seq_len, head_dim // 2]`` shared by the batch, or</span>
+<span class="sd">            ``[batch, seq_len, head_dim // 2]`` for per-sample positions.</span>
 <span class="sd">    """</span>
     <span class="n">B</span><span class="p">,</span> <span class="n">H</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="n">D</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">shape</span>
     <span class="k">if</span> <span class="n">D</span> <span class="o">%</span> <span class="mi">2</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Head dimension must be even for RoPE (got </span><span class="si">{</span><span class="n">D</span><span class="si">}</span><span class="s2">)"</span><span class="p">)</span>
 
-    <span class="c1"># Extract cos and sin from complex frequencies (works with any dtype)</span>
-    <span class="c1"># freqs_cis is complex64, extract real (cos) and imag (sin) parts</span>
-    <span class="n">freqs_cos</span> <span class="o">=</span> <span class="n">freqs_cis</span><span class="o">.</span><span class="n">real</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>  <span class="c1"># [L, D//2]</span>
-    <span class="n">freqs_sin</span> <span class="o">=</span> <span class="n">freqs_cis</span><span class="o">.</span><span class="n">imag</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>  <span class="c1"># [L, D//2]</span>
+    <span class="n">cos</span> <span class="o">=</span> <span class="n">freqs_cis</span><span class="o">.</span><span class="n">real</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+    <span class="n">sin</span> <span class="o">=</span> <span class="n">freqs_cis</span><span class="o">.</span><span class="n">imag</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">cos</span><span class="o">.</span><span class="n">dim</span><span class="p">()</span> <span class="o">==</span> <span class="mi">2</span><span class="p">:</span>  <span class="c1"># [L, D/2] -&gt; [1, 1, L, D/2]</span>
+        <span class="n">cos</span><span class="p">,</span> <span class="n">sin</span> <span class="o">=</span> <span class="n">cos</span><span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="kc">None</span><span class="p">],</span> <span class="n">sin</span><span class="p">[</span><span class="kc">None</span><span class="p">,</span> <span class="kc">None</span><span class="p">]</span>
+    <span class="k">else</span><span class="p">:</span>  <span class="c1"># [B, L, D/2] -&gt; [B, 1, L, D/2]</span>
+        <span class="n">cos</span><span class="p">,</span> <span class="n">sin</span> <span class="o">=</span> <span class="n">cos</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">],</span> <span class="n">sin</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">]</span>
 
-    <span class="c1"># Reshape x to separate even and odd dimensions: [B, H, L, D] -&gt; [B, H, L, D//2, 2]</span>
-    <span class="n">x_reshape</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">H</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="n">D</span> <span class="o">//</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
-    <span class="n">x_even</span> <span class="o">=</span> <span class="n">x_reshape</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="mi">0</span><span class="p">]</span>  <span class="c1"># [B, H, L, D//2]</span>
-    <span class="n">x_odd</span> <span class="o">=</span> <span class="n">x_reshape</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="mi">1</span><span class="p">]</span>  <span class="c1"># [B, H, L, D//2]</span>
-
-    <span class="c1"># Broadcast cos/sin to match batch and head dimensions</span>
-    <span class="c1"># [L, D//2] -&gt; [1, 1, L, D//2]</span>
-    <span class="n">freqs_cos</span> <span class="o">=</span> <span class="n">freqs_cos</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
-    <span class="n">freqs_sin</span> <span class="o">=</span> <span class="n">freqs_sin</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
-
-    <span class="c1"># Apply rotation: (cos * x_even - sin * x_odd, sin * x_even + cos * x_odd)</span>
-    <span class="n">x_even_rot</span> <span class="o">=</span> <span class="n">freqs_cos</span> <span class="o">*</span> <span class="n">x_even</span> <span class="o">-</span> <span class="n">freqs_sin</span> <span class="o">*</span> <span class="n">x_odd</span>
-    <span class="n">x_odd_rot</span> <span class="o">=</span> <span class="n">freqs_sin</span> <span class="o">*</span> <span class="n">x_even</span> <span class="o">+</span> <span class="n">freqs_cos</span> <span class="o">*</span> <span class="n">x_odd</span>
-
-    <span class="c1"># Interleave back: [B, H, L, D//2] -&gt; [B, H, L, D]</span>
-    <span class="n">result</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">([</span><span class="n">x_even_rot</span><span class="p">,</span> <span class="n">x_odd_rot</span><span class="p">],</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">H</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="n">D</span><span class="p">)</span>
-
-    <span class="k">return</span> <span class="n">result</span></div>
+    <span class="n">pairs</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">H</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="n">D</span> <span class="o">//</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
+    <span class="n">x_even</span><span class="p">,</span> <span class="n">x_odd</span> <span class="o">=</span> <span class="n">pairs</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="mi">0</span><span class="p">],</span> <span class="n">pairs</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="mi">1</span><span class="p">]</span>
+    <span class="n">rotated</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">([</span><span class="n">cos</span> <span class="o">*</span> <span class="n">x_even</span> <span class="o">-</span> <span class="n">sin</span> <span class="o">*</span> <span class="n">x_odd</span><span class="p">,</span> <span class="n">sin</span> <span class="o">*</span> <span class="n">x_even</span> <span class="o">+</span> <span class="n">cos</span> <span class="o">*</span> <span class="n">x_odd</span><span class="p">],</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">rotated</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">H</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="n">D</span><span class="p">)</span></div>
 
 
 
@@ -620,28 +571,7 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="RMSNorm">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.RMSNorm">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">RMSNorm</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Root Mean Square Layer Normalization.</span>
-
-<span class="sd">    RMSNorm is a simpler and faster alternative to LayerNorm that only</span>
-<span class="sd">    normalizes by RMS (root mean square) without centering (mean subtraction).</span>
-<span class="sd">    This reduces computation and is shown to be equally effective.</span>
-
-<span class="sd">    Used in:</span>
-<span class="sd">    - LLaMA (Meta)</span>
-<span class="sd">    - Mistral</span>
-<span class="sd">    - Modern diffusion transformers</span>
-
-<span class="sd">    Formula:</span>
-<span class="sd">        RMSNorm(x) = x / sqrt(mean(x²) + eps) * gamma</span>
-
-<span class="sd">    Reference:</span>
-<span class="sd">        Zhang &amp; Sennrich, "Root Mean Square Layer Normalization"</span>
-<span class="sd">        https://arxiv.org/abs/1910.07467</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        dim: Feature dimension to normalize</span>
-<span class="sd">        eps: Epsilon for numerical stability</span>
-<span class="sd">    """</span>
+<span class="w">    </span><span class="sd">"""``x / sqrt(mean(x**2) + eps) * weight`` (Zhang &amp; Sennrich, arXiv:1910.07467)."""</span>
 
 <div class="viewcode-block" id="RMSNorm.__init__">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.RMSNorm.__init__">[docs]</a>
@@ -657,13 +587,6 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="RMSNorm.forward">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.RMSNorm.forward">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Args:</span>
-<span class="sd">            x: Input tensor [..., dim]</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Normalized tensor with same shape</span>
-<span class="sd">        """</span>
         <span class="n">output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_norm</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">float</span><span class="p">())</span><span class="o">.</span><span class="n">type_as</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">output</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">weight</span></div>
 </div>
@@ -673,15 +596,9 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="RMSNormZero">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.RMSNormZero">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">RMSNormZero</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""RMSNorm with zero-initialized modulation (gate) for stable training.</span>
+<span class="w">    </span><span class="sd">"""``x + gate(c) * RMSNorm(x) * (1 + scale(c))`` with zero-initialised ``gate``/``scale``.</span>
 
-<span class="sd">    Similar to AdaLN-Zero but using RMSNorm instead of LayerNorm.</span>
-<span class="sd">    Starts as identity and gradually learns normalization.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        dim: Feature dimension to normalize</span>
-<span class="sd">        condition_dim: Conditioning dimension for modulation</span>
-<span class="sd">        eps: Epsilon for numerical stability</span>
+<span class="sd">    Starts as the identity, like adaLN-Zero.</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="RMSNormZero.__init__">
@@ -711,15 +628,6 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="RMSNormZero.forward">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.RMSNormZero.forward">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">condition</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Args:</span>
-<span class="sd">            x: Input tensor [batch, seq_len, dim]</span>
-<span class="sd">            condition: Conditioning tensor [batch, condition_dim]</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Modulated normalized tensor</span>
-<span class="sd">        """</span>
-        <span class="c1"># RMS normalize</span>
         <span class="n">x_norm</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_norm</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">float</span><span class="p">())</span><span class="o">.</span><span class="n">type_as</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
         <span class="n">x_norm</span> <span class="o">=</span> <span class="n">x_norm</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">weight</span>
 
@@ -740,14 +648,38 @@ window.runMermaid = runMermaid;</script>
 <span class="c1"># ============================================================================</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_attend</span><span class="p">(</span>
+    <span class="n">q</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
+    <span class="n">k</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
+    <span class="n">v</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
+    <span class="n">attention_mask</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">causal</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""SDPA where ``causal`` is honoured together with ``attention_mask`` and a KV cache.</span>
+
+<span class="sd">    The causal mask is aligned bottom-right, so ``Lq &lt; Lk`` (new queries against cached</span>
+<span class="sd">    keys) lets query ``i`` see keys ``&lt;= Lk - Lq + i``. A boolean ``attention_mask`` uses</span>
+<span class="sd">    SDPA semantics (True = may attend).</span>
+<span class="sd">    """</span>
+    <span class="n">lq</span><span class="p">,</span> <span class="n">lk</span> <span class="o">=</span> <span class="n">q</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">2</span><span class="p">],</span> <span class="n">k</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">2</span><span class="p">]</span>
+    <span class="k">if</span> <span class="n">causal</span> <span class="ow">and</span> <span class="p">(</span><span class="n">attention_mask</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">lq</span> <span class="o">!=</span> <span class="n">lk</span><span class="p">):</span>
+        <span class="n">allowed</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="n">lq</span><span class="p">,</span> <span class="n">lk</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">bool</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">q</span><span class="o">.</span><span class="n">device</span><span class="p">)</span><span class="o">.</span><span class="n">tril</span><span class="p">(</span><span class="n">diagonal</span><span class="o">=</span><span class="n">lk</span> <span class="o">-</span> <span class="n">lq</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">attention_mask</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">attention_mask</span> <span class="o">=</span> <span class="n">allowed</span>
+        <span class="k">elif</span> <span class="n">attention_mask</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">bool</span><span class="p">:</span>
+            <span class="n">attention_mask</span> <span class="o">=</span> <span class="n">attention_mask</span> <span class="o">&amp;</span> <span class="n">allowed</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">attention_mask</span> <span class="o">=</span> <span class="n">attention_mask</span><span class="o">.</span><span class="n">masked_fill</span><span class="p">(</span><span class="o">~</span><span class="n">allowed</span><span class="p">,</span> <span class="o">-</span><span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">))</span>
+        <span class="n">causal</span> <span class="o">=</span> <span class="kc">False</span>
+    <span class="k">return</span> <span class="n">F</span><span class="o">.</span><span class="n">scaled_dot_product_attention</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="n">attn_mask</span><span class="o">=</span><span class="n">attention_mask</span><span class="p">,</span> <span class="n">is_causal</span><span class="o">=</span><span class="n">causal</span><span class="p">)</span>
+
+
 <div class="viewcode-block" id="Attention">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.Attention">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">Attention</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    Self-attention with RoPE supporting both causal and bidirectional modes.</span>
+<span class="w">    </span><span class="sd">"""Multi-head self-attention with RoPE, optional QK-LayerNorm and KV caching.</span>
 
-<span class="sd">    Supports QK LayerNorm for training stability (arXiv:2312.16903).</span>
-<span class="sd">    Supports KV-caching for efficient autoregressive generation.</span>
+<span class="sd">    QK-norm (arXiv:2312.16903) is applied per head before the rotary embedding.</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="Attention.__init__">
@@ -766,14 +698,23 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">hidden_size</span> <span class="o">=</span> <span class="n">hidden_size</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">causal</span> <span class="o">=</span> <span class="n">causal</span>
 
-        <span class="c1"># Combined QKV projection</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">qkv</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">hidden_size</span><span class="p">,</span> <span class="n">hidden_size</span> <span class="o">*</span> <span class="mi">3</span><span class="p">,</span> <span class="n">bias</span><span class="o">=</span><span class="n">qkv_bias</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">proj</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">hidden_size</span><span class="p">,</span> <span class="n">hidden_size</span><span class="p">)</span>
-
-        <span class="c1"># QK LayerNorm for stability (prevents attention score explosions)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">q_norm</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">LayerNorm</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">head_dim</span><span class="p">)</span> <span class="k">if</span> <span class="n">qk_norm</span> <span class="k">else</span> <span class="kc">None</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">k_norm</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">LayerNorm</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">head_dim</span><span class="p">)</span> <span class="k">if</span> <span class="n">qk_norm</span> <span class="k">else</span> <span class="kc">None</span></div>
 
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_qkv</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]:</span>
+        <span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">shape</span>
+        <span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">qkv</span><span class="p">(</span><span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_heads</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">head_dim</span><span class="p">)</span><span class="o">.</span><span class="n">permute</span><span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">4</span><span class="p">)</span>
+        <span class="c1"># QK-norm must precede RoPE; normalising rotated vectors breaks relative positions.</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">q_norm</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">q</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">q_norm</span><span class="p">(</span><span class="n">q</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">k_norm</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">k</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">k_norm</span><span class="p">(</span><span class="n">k</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">apply_rotary_emb</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">),</span> <span class="n">apply_rotary_emb</span><span class="p">(</span><span class="n">k</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">),</span> <span class="n">v</span>
 
 <div class="viewcode-block" id="Attention.forward">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.Attention.forward">[docs]</a>
@@ -784,40 +725,9 @@ window.runMermaid = runMermaid;</script>
         <span class="n">attention_mask</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch seq_len hidden"</span><span class="p">]:</span>
         <span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="n">C</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">shape</span>
-
-        <span class="c1"># Fused QKV transform</span>
-        <span class="n">qkv</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">qkv</span><span class="p">(</span><span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_heads</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">head_dim</span><span class="p">)</span>
-        <span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="o">=</span> <span class="n">qkv</span><span class="o">.</span><span class="n">unbind</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
-
-        <span class="c1"># Transpose to (B, H, L, D) for attention</span>
-        <span class="n">q</span> <span class="o">=</span> <span class="n">q</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
-        <span class="n">k</span> <span class="o">=</span> <span class="n">k</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
-        <span class="n">v</span> <span class="o">=</span> <span class="n">v</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
-
-        <span class="c1"># Apply rotary embeddings</span>
-        <span class="n">q</span> <span class="o">=</span> <span class="n">apply_rotary_emb</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">)</span>
-        <span class="n">k</span> <span class="o">=</span> <span class="n">apply_rotary_emb</span><span class="p">(</span><span class="n">k</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">)</span>
-
-        <span class="c1"># Apply QK LayerNorm for stability (after RoPE, before attention)</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">q_norm</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">q</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">q_norm</span><span class="p">(</span><span class="n">q</span><span class="p">)</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">k_norm</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">k</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">k_norm</span><span class="p">(</span><span class="n">k</span><span class="p">)</span>
-
-        <span class="c1"># Use Flash Attention when available</span>
-        <span class="n">x</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">scaled_dot_product_attention</span><span class="p">(</span>
-            <span class="n">q</span><span class="p">,</span>
-            <span class="n">k</span><span class="p">,</span>
-            <span class="n">v</span><span class="p">,</span>
-            <span class="n">attn_mask</span><span class="o">=</span><span class="n">attention_mask</span><span class="p">,</span>
-            <span class="n">is_causal</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">causal</span> <span class="ow">and</span> <span class="n">attention_mask</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">,</span>
-            <span class="n">dropout_p</span><span class="o">=</span><span class="mf">0.0</span><span class="p">,</span>
-            <span class="n">scale</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
-        <span class="p">)</span>
-
-        <span class="n">x</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="n">C</span><span class="p">)</span>
-        <span class="n">x</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">proj</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-        <span class="k">return</span> <span class="n">x</span></div>
+        <span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_qkv</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">)</span>
+        <span class="n">out</span> <span class="o">=</span> <span class="n">_attend</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="n">attention_mask</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">causal</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">proj</span><span class="p">(</span><span class="n">out</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="n">C</span><span class="p">))</span></div>
 
 
 <div class="viewcode-block" id="Attention.forward_with_cache">
@@ -829,106 +739,36 @@ window.runMermaid = runMermaid;</script>
         <span class="n">past_kv</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">attention_mask</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch seq_len hidden"</span><span class="p">],</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]]:</span>
-<span class="w">        </span><span class="sd">"""Forward pass with KV-cache support for efficient autoregressive generation.</span>
-
-<span class="sd">        When past_kv is provided, only the new tokens in x are processed and their</span>
-<span class="sd">        K/V are concatenated with the cached values. This reduces per-step complexity</span>
-<span class="sd">        from O(N²) to O(N) for autoregressive generation.</span>
+<span class="w">        </span><span class="sd">"""Attend the new tokens ``x`` to the cached keys/values plus their own.</span>
 
 <span class="sd">        Args:</span>
-<span class="sd">            x: Input tensor [batch_size, seq_len, hidden_size]. When using cache,</span>
-<span class="sd">               seq_len should be 1 (the new token only).</span>
-<span class="sd">            freqs_cis: RoPE frequencies for the NEW positions only.</span>
-<span class="sd">                When using cache, should be [1, head_dim//2] for the new position.</span>
-<span class="sd">            past_kv: Cached (key, value) tensors from previous steps.</span>
-<span class="sd">                Each has shape [batch_size, num_heads, past_len, head_dim].</span>
-<span class="sd">            attention_mask: Optional attention mask.</span>
+<span class="sd">            x: New tokens ``[batch, new_len, hidden]``.</span>
+<span class="sd">            freqs_cis: RoPE rotations for the new positions only, ``[new_len, head_dim // 2]``.</span>
+<span class="sd">            past_kv: Cached ``(k, v)``, each ``[batch, heads, past_len, head_dim]``.</span>
+<span class="sd">            attention_mask: Optional ``[.., new_len, past_len + new_len]`` mask.</span>
 
 <span class="sd">        Returns:</span>
-<span class="sd">            output: Attention output [batch_size, seq_len, hidden_size]</span>
-<span class="sd">            new_kv: Updated (key, value) cache including new tokens.</span>
+<span class="sd">            ``(output, (k, v))`` with the cache extended by the new tokens.</span>
 <span class="sd">        """</span>
         <span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="n">C</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">shape</span>
-
-        <span class="c1"># Compute Q, K, V for new tokens</span>
-        <span class="n">qkv</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">qkv</span><span class="p">(</span><span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_heads</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">head_dim</span><span class="p">)</span>
-        <span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="o">=</span> <span class="n">qkv</span><span class="o">.</span><span class="n">unbind</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
-
-        <span class="c1"># Transpose to (B, H, L, D) for attention</span>
-        <span class="n">q</span> <span class="o">=</span> <span class="n">q</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
-        <span class="n">k</span> <span class="o">=</span> <span class="n">k</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
-        <span class="n">v</span> <span class="o">=</span> <span class="n">v</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
-
-        <span class="c1"># Apply rotary embeddings to new tokens</span>
-        <span class="c1"># freqs_cis should be positioned for the new token's position</span>
-        <span class="n">q</span> <span class="o">=</span> <span class="n">apply_rotary_emb</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">)</span>
-        <span class="n">k</span> <span class="o">=</span> <span class="n">apply_rotary_emb</span><span class="p">(</span><span class="n">k</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">)</span>
-
-        <span class="c1"># Apply QK LayerNorm for stability</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">q_norm</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">q</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">q_norm</span><span class="p">(</span><span class="n">q</span><span class="p">)</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">k_norm</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">k</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">k_norm</span><span class="p">(</span><span class="n">k</span><span class="p">)</span>
-
-        <span class="c1"># Concatenate with cached K, V</span>
+        <span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_qkv</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">past_kv</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">past_k</span><span class="p">,</span> <span class="n">past_v</span> <span class="o">=</span> <span class="n">past_kv</span>
-            <span class="n">k</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">past_k</span><span class="p">,</span> <span class="n">k</span><span class="p">],</span> <span class="n">dim</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
-            <span class="n">v</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">past_v</span><span class="p">,</span> <span class="n">v</span><span class="p">],</span> <span class="n">dim</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
-
-        <span class="c1"># Store new cache</span>
-        <span class="n">new_kv</span> <span class="o">=</span> <span class="p">(</span><span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">)</span>
-
-        <span class="c1"># Attention - for cached generation with single new token, use is_causal=False</span>
-        <span class="c1"># since we're only computing attention for the last token against all previous</span>
-        <span class="c1"># The causal masking is implicit: we only have access to past tokens in cache</span>
-        <span class="n">is_causal</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">causal</span> <span class="ow">and</span> <span class="n">past_kv</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">attention_mask</span> <span class="ow">is</span> <span class="kc">None</span>
-
-        <span class="n">out</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">scaled_dot_product_attention</span><span class="p">(</span>
-            <span class="n">q</span><span class="p">,</span>
-            <span class="n">k</span><span class="p">,</span>
-            <span class="n">v</span><span class="p">,</span>
-            <span class="n">attn_mask</span><span class="o">=</span><span class="n">attention_mask</span><span class="p">,</span>
-            <span class="n">is_causal</span><span class="o">=</span><span class="n">is_causal</span><span class="p">,</span>
-            <span class="n">dropout_p</span><span class="o">=</span><span class="mf">0.0</span><span class="p">,</span>
-            <span class="n">scale</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
-        <span class="p">)</span>
-
-        <span class="n">out</span> <span class="o">=</span> <span class="n">out</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="n">C</span><span class="p">)</span>
-        <span class="n">out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">proj</span><span class="p">(</span><span class="n">out</span><span class="p">)</span>
-        <span class="k">return</span> <span class="n">out</span><span class="p">,</span> <span class="n">new_kv</span></div>
+            <span class="n">k</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">past_kv</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">k</span><span class="p">],</span> <span class="n">dim</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
+            <span class="n">v</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">past_kv</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="n">v</span><span class="p">],</span> <span class="n">dim</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
+        <span class="n">out</span> <span class="o">=</span> <span class="n">_attend</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="n">attention_mask</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">causal</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">proj</span><span class="p">(</span><span class="n">out</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="n">C</span><span class="p">)),</span> <span class="p">(</span><span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">)</span></div>
 </div>
 
 
 
 <div class="viewcode-block" id="AttentionWithValueResidual">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.AttentionWithValueResidual">[docs]</a>
-<span class="k">class</span><span class="w"> </span><span class="nc">AttentionWithValueResidual</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    Self-attention with Value Residual Learning for very deep networks.</span>
+<span class="k">class</span><span class="w"> </span><span class="nc">AttentionWithValueResidual</span><span class="p">(</span><span class="n">Attention</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""``Attention`` with ``v &lt;- v + lambda_h * (W_r x)_h`` and per-head ``lambda_h``.</span>
 
-<span class="sd">    Adds a learnable residual path to the value computation, which helps</span>
-<span class="sd">    gradient flow in very deep transformers (60+ layers). The residual</span>
-<span class="sd">    is a weighted combination of the input and the computed value.</span>
-
-<span class="sd">    Based on:</span>
-<span class="sd">    - "Stabilizing Transformer Training by Preventing Attention Entropy Collapse"</span>
-<span class="sd">    - DeepNet, DeepSeek-V2 (value residual for deep scaling)</span>
-
-<span class="sd">    Formula:</span>
-<span class="sd">        v_effective = v + lambda * x_projected</span>
-<span class="sd">        where lambda is a learnable per-head scale (initialized to 0)</span>
-
-<span class="sd">    This allows the model to learn when to use pure attention values</span>
-<span class="sd">    vs. when to blend in the input representation.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        hidden_size: Model hidden dimension</span>
-<span class="sd">        num_heads: Number of attention heads</span>
-<span class="sd">        causal: Whether to use causal masking</span>
-<span class="sd">        qkv_bias: Whether to use bias in QKV projections</span>
-<span class="sd">        qk_norm: Whether to apply QK LayerNorm</span>
-<span class="sd">        value_residual_mix: Initial mixing coefficient (default 0.0 for pure attention)</span>
+<span class="sd">    ``lambda_h`` starts at ``value_residual_mix`` (0 gives plain attention). Note that this</span>
+<span class="sd">    is a reparametrisation of the value projection within one layer, not the cross-layer</span>
+<span class="sd">    value residual of ResFormer.</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="AttentionWithValueResidual.__init__">
@@ -942,26 +782,8 @@ window.runMermaid = runMermaid;</script>
         <span class="n">qk_norm</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">value_residual_mix</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.0</span><span class="p">,</span>
     <span class="p">):</span>
-        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">num_heads</span> <span class="o">=</span> <span class="n">num_heads</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">head_dim</span> <span class="o">=</span> <span class="n">hidden_size</span> <span class="o">//</span> <span class="n">num_heads</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">hidden_size</span> <span class="o">=</span> <span class="n">hidden_size</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">causal</span> <span class="o">=</span> <span class="n">causal</span>
-
-        <span class="c1"># Combined QKV projection</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">qkv</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">hidden_size</span><span class="p">,</span> <span class="n">hidden_size</span> <span class="o">*</span> <span class="mi">3</span><span class="p">,</span> <span class="n">bias</span><span class="o">=</span><span class="n">qkv_bias</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">proj</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">hidden_size</span><span class="p">,</span> <span class="n">hidden_size</span><span class="p">)</span>
-
-        <span class="c1"># QK LayerNorm for stability</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">q_norm</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">LayerNorm</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">head_dim</span><span class="p">)</span> <span class="k">if</span> <span class="n">qk_norm</span> <span class="k">else</span> <span class="kc">None</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">k_norm</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">LayerNorm</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">head_dim</span><span class="p">)</span> <span class="k">if</span> <span class="n">qk_norm</span> <span class="k">else</span> <span class="kc">None</span>
-
-        <span class="c1"># Value residual: project input to value space and learn mixing weight</span>
-        <span class="c1"># Separate projection for value residual (can share weights with v projection)</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">hidden_size</span><span class="p">,</span> <span class="n">num_heads</span><span class="p">,</span> <span class="n">causal</span><span class="o">=</span><span class="n">causal</span><span class="p">,</span> <span class="n">qkv_bias</span><span class="o">=</span><span class="n">qkv_bias</span><span class="p">,</span> <span class="n">qk_norm</span><span class="o">=</span><span class="n">qk_norm</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">value_residual_proj</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">hidden_size</span><span class="p">,</span> <span class="n">hidden_size</span><span class="p">,</span> <span class="n">bias</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
-
-        <span class="c1"># Per-head learnable mixing coefficient (lambda in the paper)</span>
-        <span class="c1"># Initialized to value_residual_mix (usually 0 for pure attention at start)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">value_residual_lambda</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">Parameter</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="n">num_heads</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">),</span> <span class="n">value_residual_mix</span><span class="p">))</span></div>
 
 
@@ -974,48 +796,17 @@ window.runMermaid = runMermaid;</script>
         <span class="n">attention_mask</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch seq_len hidden"</span><span class="p">]:</span>
         <span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="n">C</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">shape</span>
+        <span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_qkv</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">)</span>
+        <span class="n">v_res</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">value_residual_proj</span><span class="p">(</span><span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_heads</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">head_dim</span><span class="p">)</span>
+        <span class="n">v</span> <span class="o">=</span> <span class="n">v</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">value_residual_lambda</span> <span class="o">*</span> <span class="n">v_res</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
+        <span class="n">out</span> <span class="o">=</span> <span class="n">_attend</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="n">attention_mask</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">causal</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">proj</span><span class="p">(</span><span class="n">out</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="n">C</span><span class="p">))</span></div>
 
-        <span class="c1"># Fused QKV transform</span>
-        <span class="n">qkv</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">qkv</span><span class="p">(</span><span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_heads</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">head_dim</span><span class="p">)</span>
-        <span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="o">=</span> <span class="n">qkv</span><span class="o">.</span><span class="n">unbind</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
 
-        <span class="c1"># Transpose to (B, H, L, D) for attention</span>
-        <span class="n">q</span> <span class="o">=</span> <span class="n">q</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
-        <span class="n">k</span> <span class="o">=</span> <span class="n">k</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
-        <span class="n">v</span> <span class="o">=</span> <span class="n">v</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
-
-        <span class="c1"># Compute value residual: project input to value space</span>
-        <span class="n">v_residual</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">value_residual_proj</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-        <span class="n">v_residual</span> <span class="o">=</span> <span class="n">v_residual</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_heads</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">head_dim</span><span class="p">)</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
-
-        <span class="c1"># Mix value with residual using learnable lambda</span>
-        <span class="c1"># v_effective = v + lambda * v_residual</span>
-        <span class="n">v</span> <span class="o">=</span> <span class="n">v</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">value_residual_lambda</span> <span class="o">*</span> <span class="n">v_residual</span>
-
-        <span class="c1"># Apply rotary embeddings</span>
-        <span class="n">q</span> <span class="o">=</span> <span class="n">apply_rotary_emb</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">)</span>
-        <span class="n">k</span> <span class="o">=</span> <span class="n">apply_rotary_emb</span><span class="p">(</span><span class="n">k</span><span class="p">,</span> <span class="n">freqs_cis</span><span class="p">)</span>
-
-        <span class="c1"># Apply QK LayerNorm for stability</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">q_norm</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">q</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">q_norm</span><span class="p">(</span><span class="n">q</span><span class="p">)</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">k_norm</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">k</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">k_norm</span><span class="p">(</span><span class="n">k</span><span class="p">)</span>
-
-        <span class="c1"># Use Flash Attention when available</span>
-        <span class="n">x</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">scaled_dot_product_attention</span><span class="p">(</span>
-            <span class="n">q</span><span class="p">,</span>
-            <span class="n">k</span><span class="p">,</span>
-            <span class="n">v</span><span class="p">,</span>
-            <span class="n">attn_mask</span><span class="o">=</span><span class="n">attention_mask</span><span class="p">,</span>
-            <span class="n">is_causal</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">causal</span> <span class="ow">and</span> <span class="n">attention_mask</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">,</span>
-            <span class="n">dropout_p</span><span class="o">=</span><span class="mf">0.0</span><span class="p">,</span>
-            <span class="n">scale</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
-        <span class="p">)</span>
-
-        <span class="n">x</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">B</span><span class="p">,</span> <span class="n">L</span><span class="p">,</span> <span class="n">C</span><span class="p">)</span>
-        <span class="n">x</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">proj</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-        <span class="k">return</span> <span class="n">x</span></div>
+<div class="viewcode-block" id="AttentionWithValueResidual.forward_with_cache">
+<a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.AttentionWithValueResidual.forward_with_cache">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward_with_cache</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">):</span>
+        <span class="k">raise</span> <span class="ne">NotImplementedError</span><span class="p">(</span><span class="s2">"AttentionWithValueResidual does not support KV caching"</span><span class="p">)</span></div>
 </div>
 
 
@@ -1023,12 +814,10 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="TransformerBlock">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.TransformerBlock">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">TransformerBlock</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    Transformer block supporting both causal and bidirectional attention.</span>
+<span class="w">    </span><span class="sd">"""Pre-LN transformer block (causal or bidirectional).</span>
 
-<span class="sd">    Supports:</span>
-<span class="sd">    - QK LayerNorm for attention stability (arXiv:2312.16903)</span>
-<span class="sd">    - Peri-LN (peripheral LayerNorm) for training stability (arXiv:2502.02732)</span>
+<span class="sd">    ``qk_norm`` enables QK-LayerNorm (arXiv:2312.16903); ``peri_ln`` adds output</span>
+<span class="sd">    LayerNorms on both sublayers (Peri-LN, arXiv:2502.02732).</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="TransformerBlock.__init__">
@@ -1043,11 +832,8 @@ window.runMermaid = runMermaid;</script>
         <span class="n">peri_ln</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
     <span class="p">):</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
-        <span class="c1"># Input norms (standard Pre-LN)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">norm1</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">LayerNorm</span><span class="p">(</span><span class="n">hidden_size</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">norm2</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">LayerNorm</span><span class="p">(</span><span class="n">hidden_size</span><span class="p">)</span>
-
-        <span class="c1"># Output norms for Peri-LN (additional stability)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">peri_ln</span> <span class="o">=</span> <span class="n">peri_ln</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">norm1_out</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">LayerNorm</span><span class="p">(</span><span class="n">hidden_size</span><span class="p">)</span> <span class="k">if</span> <span class="n">peri_ln</span> <span class="k">else</span> <span class="kc">None</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">norm2_out</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">LayerNorm</span><span class="p">(</span><span class="n">hidden_size</span><span class="p">)</span> <span class="k">if</span> <span class="n">peri_ln</span> <span class="k">else</span> <span class="kc">None</span>
@@ -1062,6 +848,15 @@ window.runMermaid = runMermaid;</script>
         <span class="p">)</span></div>
 
 
+    <span class="k">def</span><span class="w"> </span><span class="nf">_finish</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">attn_out</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">norm1_out</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">attn_out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">norm1_out</span><span class="p">(</span><span class="n">attn_out</span><span class="p">)</span>
+        <span class="n">x</span> <span class="o">=</span> <span class="n">x</span> <span class="o">+</span> <span class="n">attn_out</span>
+        <span class="n">mlp_out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mlp</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">norm2</span><span class="p">(</span><span class="n">x</span><span class="p">))</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">norm2_out</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">mlp_out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">norm2_out</span><span class="p">(</span><span class="n">mlp_out</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">x</span> <span class="o">+</span> <span class="n">mlp_out</span>
+
 <div class="viewcode-block" id="TransformerBlock.forward">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.TransformerBlock.forward">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
@@ -1070,19 +865,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">freqs_cis</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
         <span class="n">attention_mask</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-        <span class="c1"># Attention with optional Peri-LN</span>
-        <span class="n">attn_out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">attn</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">norm1</span><span class="p">(</span><span class="n">x</span><span class="p">),</span> <span class="n">freqs_cis</span><span class="p">,</span> <span class="n">attention_mask</span><span class="p">)</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">norm1_out</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">attn_out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">norm1_out</span><span class="p">(</span><span class="n">attn_out</span><span class="p">)</span>
-        <span class="n">x</span> <span class="o">=</span> <span class="n">x</span> <span class="o">+</span> <span class="n">attn_out</span>
-
-        <span class="c1"># MLP with optional Peri-LN</span>
-        <span class="n">mlp_out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mlp</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">norm2</span><span class="p">(</span><span class="n">x</span><span class="p">))</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">norm2_out</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">mlp_out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">norm2_out</span><span class="p">(</span><span class="n">mlp_out</span><span class="p">)</span>
-        <span class="n">x</span> <span class="o">=</span> <span class="n">x</span> <span class="o">+</span> <span class="n">mlp_out</span>
-
-        <span class="k">return</span> <span class="n">x</span></div>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_finish</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">attn</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">norm1</span><span class="p">(</span><span class="n">x</span><span class="p">),</span> <span class="n">freqs_cis</span><span class="p">,</span> <span class="n">attention_mask</span><span class="p">))</span></div>
 
 
 <div class="viewcode-block" id="TransformerBlock.forward_with_cache">
@@ -1094,33 +877,11 @@ window.runMermaid = runMermaid;</script>
         <span class="n">past_kv</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">attention_mask</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]]:</span>
-<span class="w">        </span><span class="sd">"""Forward pass with KV-cache support.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            x: Input tensor [batch_size, seq_len, hidden_size]</span>
-<span class="sd">            freqs_cis: RoPE frequencies for the positions being processed</span>
-<span class="sd">            past_kv: Cached (key, value) from previous steps</span>
-<span class="sd">            attention_mask: Optional attention mask</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            output: Block output [batch_size, seq_len, hidden_size]</span>
-<span class="sd">            new_kv: Updated KV cache</span>
-<span class="sd">        """</span>
-        <span class="c1"># Attention with cache</span>
+<span class="w">        </span><span class="sd">"""Like :meth:`forward` for new tokens only; see :meth:`Attention.forward_with_cache`."""</span>
         <span class="n">attn_out</span><span class="p">,</span> <span class="n">new_kv</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">attn</span><span class="o">.</span><span class="n">forward_with_cache</span><span class="p">(</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">norm1</span><span class="p">(</span><span class="n">x</span><span class="p">),</span> <span class="n">freqs_cis</span><span class="p">,</span> <span class="n">past_kv</span><span class="p">,</span> <span class="n">attention_mask</span>
         <span class="p">)</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">norm1_out</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">attn_out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">norm1_out</span><span class="p">(</span><span class="n">attn_out</span><span class="p">)</span>
-        <span class="n">x</span> <span class="o">=</span> <span class="n">x</span> <span class="o">+</span> <span class="n">attn_out</span>
-
-        <span class="c1"># MLP (no cache needed)</span>
-        <span class="n">mlp_out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mlp</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">norm2</span><span class="p">(</span><span class="n">x</span><span class="p">))</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">norm2_out</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">mlp_out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">norm2_out</span><span class="p">(</span><span class="n">mlp_out</span><span class="p">)</span>
-        <span class="n">x</span> <span class="o">=</span> <span class="n">x</span> <span class="o">+</span> <span class="n">mlp_out</span>
-
-        <span class="k">return</span> <span class="n">x</span><span class="p">,</span> <span class="n">new_kv</span></div>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_finish</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">attn_out</span><span class="p">),</span> <span class="n">new_kv</span></div>
 </div>
 
 
@@ -1167,11 +928,6 @@ window.runMermaid = runMermaid;</script>
         <span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">seq_len_cached</span> <span class="o">=</span> <span class="n">seq_length</span>
 
-        <span class="c1"># Enable optimized attention kernels if available</span>
-        <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">is_available</span><span class="p">():</span>
-            <span class="n">torch</span><span class="o">.</span><span class="n">backends</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">enable_flash_sdp</span><span class="p">(</span><span class="kc">True</span><span class="p">)</span>
-            <span class="n">torch</span><span class="o">.</span><span class="n">backends</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">enable_mem_efficient_sdp</span><span class="p">(</span><span class="kc">True</span><span class="p">)</span>
-
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">device</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Return the device of model parameters."""</span>
@@ -1191,7 +947,7 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">seq_len_cached</span> <span class="o">=</span> <span class="n">seq_length</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">set_chunk_size</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">chunk_size</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span><span class="p">):</span>
-<span class="w">        </span><span class="sd">"""Set or disable sequence chunking."""</span>
+<span class="w">        </span><span class="sd">"""Store ``chunk_size``. No forward pass currently uses it."""</span>
         <span class="k">if</span> <span class="n">chunk_size</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">chunk_size</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"chunk_size must be positive"</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">chunk_size</span> <span class="o">=</span> <span class="n">chunk_size</span>
@@ -1237,32 +993,31 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">special_tokens</span> <span class="o">=</span> <span class="n">special_tokens</span></div>
 
 
+    <span class="nd">@torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">()</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_logits_and_token_probs</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">**</span><span class="n">forward_kwargs</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]:</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">eval</span><span class="p">()</span>
+        <span class="n">logits</span> <span class="o">=</span> <span class="bp">self</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x</span><span class="p">,</span> <span class="o">**</span><span class="n">forward_kwargs</span><span class="p">)</span> <span class="k">if</span> <span class="n">forward_kwargs</span> <span class="k">else</span> <span class="bp">self</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
+        <span class="n">probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">logits</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="n">probs</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">long</span><span class="p">())</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+
 <div class="viewcode-block" id="DiscreteTransformer.detect_anomalies">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.DiscreteTransformer.detect_anomalies">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">detect_anomalies</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">likelihood_threshold</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.005</span><span class="p">,</span> <span class="o">**</span><span class="n">forward_kwargs</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Detect anomalies by finding low likelihood tokens.</span>
+<span class="w">        </span><span class="sd">"""Boolean ``[batch, seq_len]`` mask of tokens with model probability below threshold.</span>
 
-<span class="sd">        Args:</span>
-<span class="sd">            x: Input sequence [batch_size, seq_len]</span>
-<span class="sd">            likelihood_threshold: Threshold for marking tokens as anomalous</span>
-<span class="sd">            **forward_kwargs: Additional arguments for forward pass</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            anomaly_mask: Binary mask of detected anomalies [batch_size, seq_len]</span>
+<span class="sd">        Puts the model in eval mode.</span>
 <span class="sd">        """</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">eval</span><span class="p">()</span>
-        <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
-            <span class="n">logits</span> <span class="o">=</span> <span class="bp">self</span><span class="p">(</span><span class="o">**</span><span class="n">forward_kwargs</span><span class="p">,</span> <span class="n">x</span><span class="o">=</span><span class="n">x</span><span class="p">)</span> <span class="k">if</span> <span class="n">forward_kwargs</span> <span class="k">else</span> <span class="bp">self</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-            <span class="n">probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-            <span class="n">token_probs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="n">probs</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">long</span><span class="p">())</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
-            <span class="k">return</span> <span class="n">token_probs</span> <span class="o">&lt;</span> <span class="n">likelihood_threshold</span></div>
+        <span class="n">_</span><span class="p">,</span> <span class="n">token_probs</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_logits_and_token_probs</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="o">**</span><span class="n">forward_kwargs</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">token_probs</span> <span class="o">&lt;</span> <span class="n">likelihood_threshold</span></div>
 
 
 <div class="viewcode-block" id="DiscreteTransformer.inpaint_anomalies">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.DiscreteTransformer.inpaint_anomalies">[docs]</a>
+    <span class="nd">@torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">()</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">inpaint_anomalies</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
@@ -1271,42 +1026,20 @@ window.runMermaid = runMermaid;</script>
         <span class="n">top_k</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="o">**</span><span class="n">forward_kwargs</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Detect and inpaint anomalies in the latent sequence.</span>
+<span class="w">        </span><span class="sd">"""Replace anomalous tokens (see :meth:`detect_anomalies`) with samples from the same</span>
+<span class="sd">        forward pass's predictive distribution."""</span>
+        <span class="n">logits</span><span class="p">,</span> <span class="n">token_probs</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_logits_and_token_probs</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="o">**</span><span class="n">forward_kwargs</span><span class="p">)</span>
+        <span class="n">anomaly_mask</span> <span class="o">=</span> <span class="n">token_probs</span> <span class="o">&lt;</span> <span class="n">likelihood_threshold</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">anomaly_mask</span><span class="o">.</span><span class="n">any</span><span class="p">():</span>
+            <span class="k">return</span> <span class="n">x</span>
 
-<span class="sd">        Args:</span>
-<span class="sd">            x: Input sequence [batch_size, seq_len]</span>
-<span class="sd">            likelihood_threshold: Threshold for marking tokens as anomalous</span>
-<span class="sd">            temperature: Sampling temperature</span>
-<span class="sd">            top_k: Optional top-k sampling parameter</span>
-<span class="sd">            **forward_kwargs: Additional arguments for forward pass</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            inpainted_sequence: Sequence with anomalies replaced [batch_size, seq_len]</span>
-<span class="sd">        """</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">eval</span><span class="p">()</span>
-        <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
-            <span class="c1"># Detect anomalies</span>
-            <span class="n">logits</span> <span class="o">=</span> <span class="bp">self</span><span class="p">(</span><span class="o">**</span><span class="n">forward_kwargs</span><span class="p">,</span> <span class="n">x</span><span class="o">=</span><span class="n">x</span><span class="p">)</span> <span class="k">if</span> <span class="n">forward_kwargs</span> <span class="k">else</span> <span class="bp">self</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-            <span class="n">probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-            <span class="n">token_probs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="n">probs</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">long</span><span class="p">())</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
-            <span class="n">anomaly_mask</span> <span class="o">=</span> <span class="n">token_probs</span> <span class="o">&lt;</span> <span class="n">likelihood_threshold</span>
-
-            <span class="k">if</span> <span class="ow">not</span> <span class="n">anomaly_mask</span><span class="o">.</span><span class="n">any</span><span class="p">():</span>
-                <span class="k">return</span> <span class="n">x</span>
-
-            <span class="c1"># Sample replacements</span>
-            <span class="n">logits_temp</span> <span class="o">=</span> <span class="n">logits</span> <span class="o">/</span> <span class="n">temperature</span>
-            <span class="k">if</span> <span class="n">top_k</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                <span class="n">v</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">topk</span><span class="p">(</span><span class="n">logits_temp</span><span class="p">,</span> <span class="n">top_k</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-                <span class="n">logits_temp</span><span class="p">[</span><span class="n">logits_temp</span> <span class="o">&lt;</span> <span class="n">v</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]]]</span> <span class="o">=</span> <span class="o">-</span><span class="nb">float</span><span class="p">(</span><span class="s2">"Inf"</span><span class="p">)</span>
-
-            <span class="n">probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits_temp</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-            <span class="n">samples</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">),</span> <span class="n">num_samples</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span>
-                <span class="n">x</span><span class="o">.</span><span class="n">shape</span>
-            <span class="p">)</span>
-
-            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">anomaly_mask</span><span class="p">,</span> <span class="n">samples</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span></div>
+        <span class="n">logits</span> <span class="o">=</span> <span class="n">logits</span> <span class="o">/</span> <span class="n">temperature</span>
+        <span class="k">if</span> <span class="n">top_k</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">kth</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">topk</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">top_k</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">values</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">:]</span>
+            <span class="n">logits</span> <span class="o">=</span> <span class="n">logits</span><span class="o">.</span><span class="n">masked_fill</span><span class="p">(</span><span class="n">logits</span> <span class="o">&lt;</span> <span class="n">kth</span><span class="p">,</span> <span class="o">-</span><span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">))</span>
+        <span class="n">probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">samples</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">),</span> <span class="n">num_samples</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">anomaly_mask</span><span class="p">,</span> <span class="n">samples</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span></div>
 </div>
 
 
@@ -1314,7 +1047,7 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="ContinuousTransformer">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.ContinuousTransformer">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">ContinuousTransformer</span><span class="p">(</span><span class="n">_BaseTransformer</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Transformer backbone for continuous latent representations."""</span>
+<span class="w">    </span><span class="sd">"""Transformer backbone for continuous latent vectors."""</span>
 
 <div class="viewcode-block" id="ContinuousTransformer.__init__">
 <a class="viewcode-back" href="../../../api/networks.html#medlatents.networks.ContinuousTransformer.__init__">[docs]</a>
@@ -1339,8 +1072,6 @@ window.runMermaid = runMermaid;</script>
         <span class="p">)</span></div>
 </div>
 
-
-    <span class="c1"># Continuous transformer variants do not currently expose anomaly tooling.</span>
 </pre></div>
 
            </div>

@@ -488,8 +488,6 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn.functional</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">F</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">jaxtyping</span><span class="w"> </span><span class="kn">import</span> <span class="n">Float</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">..sampling.flow_diffusion</span><span class="w"> </span><span class="kn">import</span> <span class="n">sample_with_cfg_flow</span>
-
 <span class="c1"># ============================================================================</span>
 <span class="c1"># ODE Solvers</span>
 <span class="c1"># ============================================================================</span>
@@ -782,25 +780,13 @@ window.runMermaid = runMermaid;</script>
         <span class="k">else</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unknown solver: </span><span class="si">{</span><span class="n">solver</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
-        <span class="c1"># Create CFG model wrapper outside loop to avoid closure issues</span>
-        <span class="n">use_cfg</span> <span class="o">=</span> <span class="n">guidance_scale</span> <span class="o">!=</span> <span class="mf">1.0</span> <span class="ow">and</span> <span class="n">y</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">null_y</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-        <span class="k">if</span> <span class="n">use_cfg</span><span class="p">:</span>
-            <span class="c1"># Capture current values explicitly to avoid closure variable capture issues</span>
-            <span class="n">_y</span> <span class="o">=</span> <span class="n">y</span>
-            <span class="n">_null_y</span> <span class="o">=</span> <span class="n">null_y</span>
-            <span class="n">_guidance_scale</span> <span class="o">=</span> <span class="n">guidance_scale</span>
+        <span class="k">if</span> <span class="n">guidance_scale</span> <span class="o">!=</span> <span class="mf">1.0</span> <span class="ow">and</span> <span class="n">y</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">null_y</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
 
-            <span class="k">def</span><span class="w"> </span><span class="nf">cfg_model</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">):</span>
-                <span class="k">return</span> <span class="n">sample_with_cfg_flow</span><span class="p">(</span>
-                    <span class="n">model</span><span class="p">,</span>
-                    <span class="n">x</span><span class="p">,</span>
-                    <span class="n">t</span><span class="p">,</span>
-                    <span class="n">condition</span><span class="o">=</span><span class="n">_y</span><span class="p">,</span>
-                    <span class="n">guidance_scale</span><span class="o">=</span><span class="n">_guidance_scale</span><span class="p">,</span>
-                    <span class="n">null_condition</span><span class="o">=</span><span class="n">_null_y</span><span class="p">,</span>
-                <span class="p">)</span>
+            <span class="k">def</span><span class="w"> </span><span class="nf">effective_model</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">y</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">):</span>
+                <span class="n">cond</span> <span class="o">=</span> <span class="n">_call_model</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">y</span><span class="o">=</span><span class="n">y</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
+                <span class="n">uncond</span> <span class="o">=</span> <span class="n">_call_model</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">y</span><span class="o">=</span><span class="n">null_y</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
+                <span class="k">return</span> <span class="n">uncond</span> <span class="o">+</span> <span class="n">guidance_scale</span> <span class="o">*</span> <span class="p">(</span><span class="n">cond</span> <span class="o">-</span> <span class="n">uncond</span><span class="p">)</span>
 
-            <span class="n">effective_model</span> <span class="o">=</span> <span class="n">cfg_model</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="n">effective_model</span> <span class="o">=</span> <span class="n">model</span>
 
@@ -817,12 +803,9 @@ window.runMermaid = runMermaid;</script>
 <span class="w">    </span><span class="sd">"""</span>
 <span class="sd">    Rectified Flow++ (RF++): Iterative reflow for straighter paths.</span>
 
-<span class="sd">    RF++ improves rectified flow by iteratively straightening the trajectories:</span>
-
-<span class="sd">    1. Train initial RF model</span>
-<span class="sd">    2. Generate trajectories using the learned model</span>
-<span class="sd">    3. Retrain on the generated trajectories (not straight lines)</span>
-<span class="sd">    4. Repeat for further straightening</span>
+<span class="sd">    Iteration 0 is plain rectified flow. Each later iteration integrates the</span>
+<span class="sd">    current model from fresh noise ``x0`` to ``x1_hat`` and trains on the straight</span>
+<span class="sd">    line between that coupled pair, which straightens the learned trajectories.</span>
 
 <span class="sd">    Reference: "Improving the Training of Rectified Flows" (arXiv:2405.20320)</span>
 
@@ -872,32 +855,15 @@ window.runMermaid = runMermaid;</script>
         <span class="n">x0</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
         <span class="n">x1</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
         <span class="n">num_steps</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">50</span><span class="p">,</span>
+        <span class="n">y</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">model_kwargs</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Generate a trajectory from x0 to x1 using the current model.</span>
-
-<span class="sd">        This trajectory is used as the training target for reflow.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            model: Current velocity model</span>
-<span class="sd">            x0: Starting point (noise)</span>
-<span class="sd">            x1: Target point (data) - used to get endpoint</span>
-<span class="sd">            num_steps: Number of integration steps</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            x0_trajectory: Re-generated starting point</span>
-<span class="sd">            x1: Target (same as input)</span>
-<span class="sd">        """</span>
-        <span class="c1"># For reflow, we generate a trajectory from x0</span>
-        <span class="c1"># The target is still x1, but we use the model's learned path</span>
+<span class="w">        </span><span class="sd">"""Euler-integrate the current model from ``x0``; returns ``(x1_hat, x1)``."""</span>
+        <span class="n">model_kwargs</span> <span class="o">=</span> <span class="n">model_kwargs</span> <span class="ow">or</span> <span class="p">{}</span>
         <span class="n">x</span> <span class="o">=</span> <span class="n">x0</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
-        <span class="n">time_grid</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">linspace</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">,</span> <span class="n">num_steps</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x1</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-        <span class="n">dt</span> <span class="o">=</span> <span class="n">time_grid</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">-</span> <span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-
+        <span class="n">dt</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">/</span> <span class="n">num_steps</span>
         <span class="k">for</span> <span class="n">idx</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_steps</span><span class="p">):</span>
-            <span class="n">t_scalar</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">time_grid</span><span class="p">[</span><span class="n">idx</span><span class="p">])</span>
-            <span class="n">x</span> <span class="o">=</span> <span class="n">euler_step</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">t_scalar</span><span class="p">,</span> <span class="n">dt</span><span class="p">)</span>
-
+            <span class="n">x</span> <span class="o">=</span> <span class="n">euler_step</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">idx</span> <span class="o">*</span> <span class="n">dt</span><span class="p">,</span> <span class="n">dt</span><span class="p">,</span> <span class="n">y</span><span class="o">=</span><span class="n">y</span><span class="p">,</span> <span class="o">**</span><span class="n">model_kwargs</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">x</span><span class="p">,</span> <span class="n">x1</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">compute_reflow_loss</span><span class="p">(</span>
@@ -939,7 +905,9 @@ window.runMermaid = runMermaid;</script>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">current_iteration</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
             <span class="n">x_t</span><span class="p">,</span> <span class="n">target_v</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">rf</span><span class="o">.</span><span class="n">sample_path</span><span class="p">(</span><span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
-            <span class="n">x1_hat</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">generate_trajectory</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">num_steps</span><span class="o">=</span><span class="n">num_trajectory_steps</span><span class="p">)</span>
+            <span class="n">x1_hat</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">generate_trajectory</span><span class="p">(</span>
+                <span class="n">model</span><span class="p">,</span> <span class="n">x0</span><span class="p">,</span> <span class="n">x1</span><span class="p">,</span> <span class="n">num_steps</span><span class="o">=</span><span class="n">num_trajectory_steps</span><span class="p">,</span> <span class="n">y</span><span class="o">=</span><span class="n">y</span><span class="p">,</span> <span class="n">model_kwargs</span><span class="o">=</span><span class="n">model_kwargs</span>
+            <span class="p">)</span>
             <span class="n">x_t</span><span class="p">,</span> <span class="n">target_v</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">rf</span><span class="o">.</span><span class="n">sample_path</span><span class="p">(</span><span class="n">x0</span><span class="p">,</span> <span class="n">x1_hat</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
 
         <span class="n">pred_v</span> <span class="o">=</span> <span class="n">_call_model</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">y</span><span class="o">=</span><span class="n">y</span><span class="p">,</span> <span class="o">**</span><span class="n">model_kwargs</span><span class="p">)</span>

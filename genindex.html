@@ -859,11 +859,9 @@ window.runMermaid = runMermaid;</script>
       </ul></li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
-      <li><a href="api/post_training.html#medlatents.post_training.PostTrainingConfig.__post_init__">__post_init__() (medlatents.post_training.PostTrainingConfig method)</a>
+      <li><a href="api/post_training.html#medlatents.post_training.PreferencePair.__post_init__">__post_init__() (medlatents.post_training.PreferencePair method)</a>
 
       <ul>
-        <li><a href="api/post_training.html#medlatents.post_training.PreferencePair.__post_init__">(medlatents.post_training.PreferencePair method)</a>
-</li>
         <li><a href="api/post_training.html#medlatents.post_training.RankedSamples.__post_init__">(medlatents.post_training.RankedSamples method)</a>
 </li>
       </ul></li>
@@ -879,6 +877,8 @@ window.runMermaid = runMermaid;</script>
         <li><a href="api/post_training.html#medlatents.post_training.SPOStepOutput.accuracy">(medlatents.post_training.SPOStepOutput attribute)</a>
 </li>
       </ul></li>
+      <li><a href="api/post_training.html#medlatents.post_training.rl.Trajectory.action_mask">action_mask (medlatents.post_training.rl.Trajectory attribute)</a>
+</li>
       <li><a href="api/post_training.html#medlatents.post_training.rl.Trajectory.actions">actions (medlatents.post_training.rl.Trajectory attribute)</a>
 </li>
       <li><a href="api/sampling.html#medlatents.sampling.adaptive_masking">adaptive_masking() (in module medlatents.sampling)</a>
@@ -1025,8 +1025,6 @@ window.runMermaid = runMermaid;</script>
 </li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
-      <li><a href="api/training.html#medlatents.training.REPAEConfig.alignment_layers">alignment_layers (medlatents.training.REPAEConfig attribute)</a>
-</li>
       <li><a href="api/inference.html#medlatents.inference.PagedKVCache.allocate_sequence">allocate_sequence() (medlatents.inference.PagedKVCache method)</a>
 </li>
       <li><a href="api/diffusion.html#medlatents.diffusion.ContinuousTimeMDLM.alpha_schedule">alpha_schedule() (medlatents.diffusion.ContinuousTimeMDLM method)</a>
@@ -1172,6 +1170,8 @@ window.runMermaid = runMermaid;</script>
       <li><a href="api/post_training.html#medlatents.post_training.AutoregressiveDPOTrainer">AutoregressiveDPOTrainer (class in medlatents.post_training)</a>
 </li>
       <li><a href="api/autoregressive.html#medlatents.autoregressive.AutoregressiveTransformer">AutoregressiveTransformer (class in medlatents.autoregressive)</a>
+</li>
+      <li><a href="api/autoregressive.html#medlatents.autoregressive.MultiTokenPredictionLoss.auxiliary_loss">auxiliary_loss() (medlatents.autoregressive.MultiTokenPredictionLoss method)</a>
 </li>
   </ul></td>
 </tr></table>
@@ -2011,8 +2011,6 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="api/diffusion.html#medlatents.diffusion.compute_transition_matrices">compute_transition_matrices() (in module medlatents.diffusion)</a>
 </li>
-      <li><a href="api/diffusion.html#medlatents.diffusion.SEDDLoss.compute_transition_rates">compute_transition_rates() (medlatents.diffusion.SEDDLoss method)</a>
-</li>
       <li><a href="api/conditioning.html#medlatents.conditioning.ConditionalBatchConfig">ConditionalBatchConfig (class in medlatents.conditioning)</a>
 </li>
       <li><a href="api/training.html#medlatents.training.ConditionalLossWrapper">ConditionalLossWrapper (class in medlatents.training)</a>
@@ -2353,6 +2351,8 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="api/diffusion.html#medlatents.diffusion.D3PMKLASS">D3PMKLASS (class in medlatents.diffusion)</a>
 </li>
+      <li><a href="api/flow_matching.html#medlatents.flow_matching.PolynomialConvexScheduler.d_kappa">d_kappa() (medlatents.flow_matching.PolynomialConvexScheduler method)</a>
+</li>
       <li><a href="api/training.html#medlatents.training.DataLoaderConfig">DataLoaderConfig (class in medlatents.training)</a>
 </li>
       <li><a href="api/sampling.html#medlatents.sampling.DDIMScheduler">DDIMScheduler (class in medlatents.sampling)</a>
@@ -2419,6 +2419,18 @@ window.runMermaid = runMermaid;</script>
         <li><a href="api/networks.html#medlatents.networks.DiscreteDiT.device">(medlatents.networks.DiscreteDiT property)</a>
 </li>
         <li><a href="api/networks.html#medlatents.networks.DiscreteTransformer.device">(medlatents.networks.DiscreteTransformer property)</a>
+</li>
+      </ul></li>
+      <li><a href="api/post_training.html#medlatents.post_training.rl.BaseRLTrainer.diffusion">diffusion (medlatents.post_training.rl.BaseRLTrainer attribute)</a>
+
+      <ul>
+        <li><a href="api/post_training.html#medlatents.post_training.rl.DDPODiscreteFlowTrainer.diffusion">(medlatents.post_training.rl.DDPODiscreteFlowTrainer attribute)</a>
+</li>
+        <li><a href="api/post_training.html#medlatents.post_training.rl.DDPOTrainer.diffusion">(medlatents.post_training.rl.DDPOTrainer attribute)</a>
+</li>
+        <li><a href="api/post_training.html#medlatents.post_training.rl.GARDOTrainer.diffusion">(medlatents.post_training.rl.GARDOTrainer attribute)</a>
+</li>
+        <li><a href="api/post_training.html#medlatents.post_training.rl.GRPOTrainer.diffusion">(medlatents.post_training.rl.GRPOTrainer attribute)</a>
 </li>
       </ul></li>
       <li><a href="api/training.html#medlatents.training.REPAEConfig.diffusion_weight">diffusion_weight (medlatents.training.REPAEConfig attribute)</a>
@@ -3309,9 +3321,11 @@ window.runMermaid = runMermaid;</script>
       </ul></li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
-      <li><a href="api/conditioning.html#medlatents.conditioning.FrozenDINOv2.forward_features">forward_features() (medlatents.conditioning.FrozenDINOv2 method)</a>
+      <li><a href="api/autoregressive.html#medlatents.autoregressive.AutoregressiveTransformer.forward_features">forward_features() (medlatents.autoregressive.AutoregressiveTransformer method)</a>
 
       <ul>
+        <li><a href="api/conditioning.html#medlatents.conditioning.FrozenDINOv2.forward_features">(medlatents.conditioning.FrozenDINOv2 method)</a>
+</li>
         <li><a href="api/conditioning.html#medlatents.conditioning.FrozenEncoder.forward_features">(medlatents.conditioning.FrozenEncoder method)</a>
 </li>
         <li><a href="api/conditioning.html#medlatents.conditioning.FrozenMedSigLIP.forward_features">(medlatents.conditioning.FrozenMedSigLIP method)</a>
@@ -3325,6 +3339,8 @@ window.runMermaid = runMermaid;</script>
 
       <ul>
         <li><a href="api/networks.html#medlatents.networks.Attention.forward_with_cache">(medlatents.networks.Attention method)</a>
+</li>
+        <li><a href="api/networks.html#medlatents.networks.AttentionWithValueResidual.forward_with_cache">(medlatents.networks.AttentionWithValueResidual method)</a>
 </li>
         <li><a href="api/networks.html#medlatents.networks.TransformerBlock.forward_with_cache">(medlatents.networks.TransformerBlock method)</a>
 </li>
@@ -3757,10 +3773,10 @@ window.runMermaid = runMermaid;</script>
       </ul></li>
       <li><a href="api/sampling.html#medlatents.sampling.get_guidance_schedule">get_guidance_schedule() (in module medlatents.sampling)</a>
 </li>
-      <li><a href="api/data.html#medlatents.data.get_latent_dataloaders">get_latent_dataloaders() (in module medlatents.data)</a>
-</li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="api/data.html#medlatents.data.get_latent_dataloaders">get_latent_dataloaders() (in module medlatents.data)</a>
+</li>
       <li><a href="api/data.html#medlatents.data.ContinuousTokenizer.get_latent_shape">get_latent_shape() (medlatents.data.ContinuousTokenizer method)</a>
 
       <ul>
@@ -4094,8 +4110,6 @@ window.runMermaid = runMermaid;</script>
       <li><a href="api/post_training.html#medlatents.post_training.PostTrainingConfig.grad_clip">grad_clip (medlatents.post_training.PostTrainingConfig attribute)</a>
 </li>
       <li><a href="api/post_training.html#medlatents.post_training.PostTrainingConfig.gradient_accumulation_steps">gradient_accumulation_steps (medlatents.post_training.PostTrainingConfig attribute)</a>
-</li>
-      <li><a href="api/training.html#medlatents.training.DistributedConfig.gradient_checkpointing">gradient_checkpointing (medlatents.training.DistributedConfig attribute)</a>
 </li>
       <li><a href="api/inference.html#medlatents.inference.PruningConfig.granularity">granularity (medlatents.inference.PruningConfig attribute)</a>
 </li>
@@ -4459,6 +4473,12 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="api/flow_matching.html#medlatents.flow_matching.PolynomialConvexScheduler.kappa_inverse">kappa_inverse() (medlatents.flow_matching.PolynomialConvexScheduler method)</a>
 </li>
+      <li><a href="api/sampling.html#medlatents.sampling.MaskGITScheduler.keep_fraction">keep_fraction() (medlatents.sampling.MaskGITScheduler method)</a>
+
+      <ul>
+        <li><a href="api/sampling.html#medlatents.sampling.RunningConfidenceScheduler.keep_fraction">(medlatents.sampling.RunningConfidenceScheduler method)</a>
+</li>
+      </ul></li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api/post_training.html#medlatents.post_training.PostTrainingConfig.kl_coeff">kl_coeff (medlatents.post_training.PostTrainingConfig attribute)</a>
@@ -4486,6 +4506,8 @@ window.runMermaid = runMermaid;</script>
       <li><a href="api/bayesian_flow.html#medlatents.bayesian_flow.linear_entropy_schedule">linear_entropy_schedule() (in module medlatents.bayesian_flow)</a>
 </li>
       <li><a href="api/sampling.html#medlatents.sampling.linear_guidance">linear_guidance() (in module medlatents.sampling)</a>
+</li>
+      <li><a href="api/autoregressive.html#medlatents.autoregressive.AutoregressiveTransformer.lm_head">lm_head (medlatents.autoregressive.AutoregressiveTransformer property)</a>
 </li>
       <li><a href="api/post_training.html#medlatents.post_training.PreferenceDataset.load">load() (medlatents.post_training.PreferenceDataset class method)</a>
 </li>
@@ -4715,6 +4737,12 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="api/conditioning.html#medlatents.conditioning.ConditioningConfig.max_text_length">max_text_length (medlatents.conditioning.ConditioningConfig attribute)</a>
 </li>
+      <li><a href="api/sampling.html#medlatents.sampling.MaskGITScheduler.max_unmask">max_unmask() (medlatents.sampling.MaskGITScheduler method)</a>
+
+      <ul>
+        <li><a href="api/sampling.html#medlatents.sampling.RunningConfidenceScheduler.max_unmask">(medlatents.sampling.RunningConfidenceScheduler method)</a>
+</li>
+      </ul></li>
       <li><a href="api/diffusion.html#medlatents.diffusion.MDLMLoss">MDLMLoss (class in medlatents.diffusion)</a>
 </li>
       <li><a href="api/conditioning.html#medlatents.conditioning.FrozenDINOv2.MEAN">MEAN (medlatents.conditioning.FrozenDINOv2 attribute)</a>
@@ -4823,6 +4851,18 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="api/networks.html#medlatents.networks.MMDiTBlock">MMDiTBlock (class in medlatents.networks)</a>
 </li>
+      <li><a href="api/post_training.html#medlatents.post_training.rl.BaseRLTrainer.model_type">model_type (medlatents.post_training.rl.BaseRLTrainer attribute)</a>
+
+      <ul>
+        <li><a href="api/post_training.html#medlatents.post_training.rl.DDPODiscreteFlowTrainer.model_type">(medlatents.post_training.rl.DDPODiscreteFlowTrainer attribute)</a>
+</li>
+        <li><a href="api/post_training.html#medlatents.post_training.rl.DDPOTrainer.model_type">(medlatents.post_training.rl.DDPOTrainer attribute)</a>
+</li>
+        <li><a href="api/post_training.html#medlatents.post_training.rl.GARDOTrainer.model_type">(medlatents.post_training.rl.GARDOTrainer attribute)</a>
+</li>
+        <li><a href="api/post_training.html#medlatents.post_training.rl.GRPOTrainer.model_type">(medlatents.post_training.rl.GRPOTrainer attribute)</a>
+</li>
+      </ul></li>
       <li><a href="api/inference.html#medlatents.inference.ModelPruner">ModelPruner (class in medlatents.inference)</a>
 </li>
       <li><a href="api/inference.html#medlatents.inference.ModelQuantizer">ModelQuantizer (class in medlatents.inference)</a>
@@ -5963,6 +6003,8 @@ window.runMermaid = runMermaid;</script>
       <li><a href="api/post_training.html#medlatents.post_training.distillation.ReflowPairGenerator">ReflowPairGenerator (class in medlatents.post_training.distillation)</a>
 </li>
       <li><a href="api/post_training.html#medlatents.post_training.distillation.ReflowTrainer">ReflowTrainer (class in medlatents.post_training.distillation)</a>
+</li>
+      <li><a href="api/post_training.html#medlatents.post_training.self_play.SPINTrainer.refresh_opponent">refresh_opponent() (medlatents.post_training.self_play.SPINTrainer method)</a>
 </li>
       <li><a href="api/autoregressive.html#medlatents.autoregressive.AutoregressiveTransformer.register_backward_hook">register_backward_hook() (medlatents.autoregressive.AutoregressiveTransformer method)</a>
 
@@ -7442,8 +7484,6 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="api/post_training.html#medlatents.post_training.StepwisePreference.rejected_state">rejected_state (medlatents.post_training.StepwisePreference attribute)</a>
 </li>
-      <li><a href="api/training.html#medlatents.training.ConditionalTrainingConfig.repa_encoder_name">repa_encoder_name (medlatents.training.ConditionalTrainingConfig attribute)</a>
-</li>
       <li><a href="api/training.html#medlatents.training.ConditionalTrainingConfig.repa_timestep_threshold">repa_timestep_threshold (medlatents.training.ConditionalTrainingConfig attribute)</a>
 </li>
       <li><a href="api/training.html#medlatents.training.ConditionalTrainingConfig.repa_weight">repa_weight (medlatents.training.ConditionalTrainingConfig attribute)</a>
@@ -8674,8 +8714,6 @@ window.runMermaid = runMermaid;</script>
         <li><a href="api/training.html#medlatents.training.REPAProjection.T_destination">(medlatents.training.REPAProjection attribute)</a>
 </li>
       </ul></li>
-      <li><a href="api/training.html#medlatents.training.REPAProjection.target_proj">target_proj (medlatents.training.REPAProjection attribute)</a>
-</li>
       <li><a href="api/post_training.html#medlatents.post_training.PostTrainingConfig.teacher_path">teacher_path (medlatents.post_training.PostTrainingConfig attribute)</a>
 </li>
       <li><a href="api/sampling.html#medlatents.sampling.TemperatureScheduler">TemperatureScheduler (class in medlatents.sampling)</a>
@@ -8981,6 +9019,8 @@ window.runMermaid = runMermaid;</script>
       <li><a href="api/post_training.html#medlatents.post_training.RankedSamples.to_pairs">to_pairs() (medlatents.post_training.RankedSamples method)</a>
 </li>
       <li><a href="api/networks.html#medlatents.networks.LabelEmbedder.token_drop">token_drop() (medlatents.networks.LabelEmbedder method)</a>
+</li>
+      <li><a href="api/post_training.html#medlatents.post_training.rl.Trajectory.token_log_probs">token_log_probs (medlatents.post_training.rl.Trajectory attribute)</a>
 </li>
       <li><a href="guides/maskgit.html#medlatents.sampling.maskgit.TokenCritic">TokenCritic (class in medlatents.sampling.maskgit)</a>
 </li>
@@ -9344,6 +9384,18 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="api/post_training.html#medlatents.post_training.rl.Trajectory">Trajectory (class in medlatents.post_training.rl)</a>
 </li>
+      <li><a href="api/post_training.html#medlatents.post_training.rl.BaseRLTrainer.trajectory_log_probs">trajectory_log_probs() (medlatents.post_training.rl.BaseRLTrainer method)</a>
+
+      <ul>
+        <li><a href="api/post_training.html#medlatents.post_training.rl.DDPODiscreteFlowTrainer.trajectory_log_probs">(medlatents.post_training.rl.DDPODiscreteFlowTrainer method)</a>
+</li>
+        <li><a href="api/post_training.html#medlatents.post_training.rl.DDPOTrainer.trajectory_log_probs">(medlatents.post_training.rl.DDPOTrainer method)</a>
+</li>
+        <li><a href="api/post_training.html#medlatents.post_training.rl.GARDOTrainer.trajectory_log_probs">(medlatents.post_training.rl.GARDOTrainer method)</a>
+</li>
+        <li><a href="api/post_training.html#medlatents.post_training.rl.GRPOTrainer.trajectory_log_probs">(medlatents.post_training.rl.GRPOTrainer method)</a>
+</li>
+      </ul></li>
       <li><a href="api/post_training.html#medlatents.post_training.rl.TrajectoryBuffer">TrajectoryBuffer (class in medlatents.post_training.rl)</a>
 </li>
       <li><a href="api/networks.html#medlatents.networks.TransformerBlock">TransformerBlock (class in medlatents.networks)</a>
@@ -9556,11 +9608,7 @@ window.runMermaid = runMermaid;</script>
 <h2 id="V">V</h2>
 <table style="width: 100%" class="indextable genindextable"><tr>
   <td style="width: 33%; vertical-align: top;"><ul>
-      <li><a href="api/training.html#medlatents.training.REPAEConfig.vae_grad_scale">vae_grad_scale (medlatents.training.REPAEConfig attribute)</a>
-</li>
       <li><a href="api/training.html#medlatents.training.REPAEConfig.vae_recon_weight">vae_recon_weight (medlatents.training.REPAEConfig attribute)</a>
-</li>
-      <li><a href="api/training.html#medlatents.training.REPAEConfig.vae_warmup_steps">vae_warmup_steps (medlatents.training.REPAEConfig attribute)</a>
 </li>
       <li><a href="api/conditioning.html#medlatents.conditioning.ConditioningConfig.validate">validate() (medlatents.conditioning.ConditioningConfig method)</a>
 

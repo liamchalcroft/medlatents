@@ -630,14 +630,14 @@ window.runMermaid = runMermaid;</script>
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">prob</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">start_prob</span> <span class="o">*</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">end_prob</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">start_prob</span><span class="p">)</span> <span class="o">**</span> <span class="n">progress</span>
         <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">mode</span> <span class="o">==</span> <span class="s2">"inverse_sigmoid"</span><span class="p">:</span>
-            <span class="c1"># Handle edge case where start_prob or end_prob is 0</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">start_prob</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">end_prob</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
-                <span class="n">prob</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">start_prob</span> <span class="o">+</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">end_prob</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">start_prob</span><span class="p">)</span> <span class="o">*</span> <span class="n">progress</span>
-            <span class="k">else</span><span class="p">:</span>
-                <span class="n">k</span> <span class="o">=</span> <span class="mi">10</span>  <span class="c1"># Steepness</span>
-                <span class="n">prob</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">end_prob</span> <span class="o">/</span> <span class="p">(</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">end_prob</span> <span class="o">+</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">start_prob</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">end_prob</span><span class="p">)</span> <span class="o">*</span> <span class="n">math</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="n">k</span> <span class="o">*</span> <span class="n">progress</span><span class="p">)</span>
-                <span class="p">)</span>
+            <span class="c1"># Sigmoid ramp centred at progress 0.5, rescaled to hit start/end exactly.</span>
+            <span class="n">k</span> <span class="o">=</span> <span class="mf">10.0</span>  <span class="c1"># Steepness</span>
+
+            <span class="k">def</span><span class="w"> </span><span class="nf">sig</span><span class="p">(</span><span class="n">p</span><span class="p">:</span> <span class="nb">float</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
+                <span class="k">return</span> <span class="mf">1.0</span> <span class="o">/</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">+</span> <span class="n">math</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="n">k</span> <span class="o">*</span> <span class="p">(</span><span class="n">p</span> <span class="o">-</span> <span class="mf">0.5</span><span class="p">)))</span>
+
+            <span class="n">frac</span> <span class="o">=</span> <span class="p">(</span><span class="n">sig</span><span class="p">(</span><span class="n">progress</span><span class="p">)</span> <span class="o">-</span> <span class="n">sig</span><span class="p">(</span><span class="mf">0.0</span><span class="p">))</span> <span class="o">/</span> <span class="p">(</span><span class="n">sig</span><span class="p">(</span><span class="mf">1.0</span><span class="p">)</span> <span class="o">-</span> <span class="n">sig</span><span class="p">(</span><span class="mf">0.0</span><span class="p">))</span>
+            <span class="n">prob</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">start_prob</span> <span class="o">+</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">end_prob</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">start_prob</span><span class="p">)</span> <span class="o">*</span> <span class="n">frac</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unknown mode: </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">mode</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
@@ -829,12 +829,11 @@ window.runMermaid = runMermaid;</script>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">GradientNoiseInjection</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    Add noise to gradients for better generalization.</span>
+<span class="w">    </span><span class="sd">"""Annealed Gaussian gradient noise (Neelakantan et al., 2015,</span>
+<span class="sd">    "Adding Gradient Noise Improves Learning for Very Deep Networks").</span>
 
-<span class="sd">    Annealed Langevin dynamics - add noise that decreases over time.</span>
-
-<span class="sd">    Reference: "Adding Gradient Noise Improves Learning for Very Deep Networks"</span>
+<span class="sd">    Each call to :meth:`add_noise` adds ``N(0, sigma_t^2)`` to every gradient with</span>
+<span class="sd">    variance ``sigma_t^2 = eta / (1 + t)^gamma``.</span>
 <span class="sd">    """</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
@@ -844,8 +843,8 @@ window.runMermaid = runMermaid;</script>
     <span class="p">):</span>
 <span class="w">        </span><span class="sd">"""</span>
 <span class="sd">        Args:</span>
-<span class="sd">            eta: noise scale</span>
-<span class="sd">            gamma: annealing rate (noise ~ 1/t^gamma)</span>
+<span class="sd">            eta: noise *variance* scale (the paper uses 0.01, 0.3 or 1.0)</span>
+<span class="sd">            gamma: annealing exponent</span>
 <span class="sd">        """</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">eta</span> <span class="o">=</span> <span class="n">eta</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">gamma</span> <span class="o">=</span> <span class="n">gamma</span>
@@ -857,7 +856,7 @@ window.runMermaid = runMermaid;</script>
             <span class="k">return</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">t</span> <span class="o">+=</span> <span class="mi">1</span>
-        <span class="n">std</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">eta</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">t</span><span class="p">)</span> <span class="o">**</span> <span class="bp">self</span><span class="o">.</span><span class="n">gamma</span>
+        <span class="n">std</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">eta</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">t</span><span class="p">)</span> <span class="o">**</span> <span class="bp">self</span><span class="o">.</span><span class="n">gamma</span><span class="p">)</span>
 
         <span class="k">for</span> <span class="n">param</span> <span class="ow">in</span> <span class="n">model</span><span class="o">.</span><span class="n">parameters</span><span class="p">():</span>
             <span class="k">if</span> <span class="n">param</span><span class="o">.</span><span class="n">grad</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
@@ -888,12 +887,15 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">mode</span> <span class="o">=</span> <span class="n">mode</span>
 
         <span class="k">if</span> <span class="n">mode</span> <span class="o">==</span> <span class="s2">"uncertainty"</span><span class="p">:</span>
-            <span class="c1"># Learnable log variance parameters</span>
+            <span class="c1"># Learnable log variances; add them to the optimizer (and move them to</span>
+            <span class="c1"># the training device) yourself, since this class is not an nn.Module.</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">log_vars</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Parameter</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">num_losses</span><span class="p">))</span>
         <span class="k">elif</span> <span class="n">mode</span> <span class="o">==</span> <span class="s2">"grad_norm"</span><span class="p">:</span>
-            <span class="c1"># Track gradient norms</span>
+            <span class="c1"># Exponential moving average of each loss's global gradient L2 norm.</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">grad_norms</span> <span class="o">=</span> <span class="p">[</span><span class="mf">1.0</span><span class="p">]</span> <span class="o">*</span> <span class="n">num_losses</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">momentum</span> <span class="o">=</span> <span class="mf">0.9</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"mode must be 'uncertainty' or 'grad_norm', got </span><span class="si">{</span><span class="n">mode</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">compute_weighted_loss</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
@@ -929,12 +931,11 @@ window.runMermaid = runMermaid;</script>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">mode</span> <span class="o">!=</span> <span class="s2">"grad_norm"</span><span class="p">:</span>
             <span class="k">return</span>
 
+        <span class="n">params</span> <span class="o">=</span> <span class="p">[</span><span class="n">p</span> <span class="k">for</span> <span class="n">p</span> <span class="ow">in</span> <span class="n">model</span><span class="o">.</span><span class="n">parameters</span><span class="p">()</span> <span class="k">if</span> <span class="n">p</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">]</span>
         <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">loss</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">losses</span><span class="p">):</span>
-            <span class="c1"># Compute gradient of this loss</span>
-            <span class="n">grads</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">grad</span><span class="p">(</span>
-                <span class="n">loss</span><span class="p">,</span> <span class="n">model</span><span class="o">.</span><span class="n">parameters</span><span class="p">(),</span> <span class="n">retain_graph</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">allow_unused</span><span class="o">=</span><span class="kc">True</span>
-            <span class="p">)</span>
-            <span class="n">grad_norm</span> <span class="o">=</span> <span class="nb">sum</span><span class="p">(</span><span class="n">g</span><span class="o">.</span><span class="n">norm</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">()</span> <span class="k">for</span> <span class="n">g</span> <span class="ow">in</span> <span class="n">grads</span> <span class="k">if</span> <span class="n">g</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">)</span>
+            <span class="n">grads</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">grad</span><span class="p">(</span><span class="n">loss</span><span class="p">,</span> <span class="n">params</span><span class="p">,</span> <span class="n">retain_graph</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">allow_unused</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+            <span class="n">norms</span> <span class="o">=</span> <span class="p">[</span><span class="n">g</span><span class="o">.</span><span class="n">norm</span><span class="p">()</span> <span class="k">for</span> <span class="n">g</span> <span class="ow">in</span> <span class="n">grads</span> <span class="k">if</span> <span class="n">g</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">]</span>
+            <span class="n">grad_norm</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span><span class="n">norms</span><span class="p">)</span><span class="o">.</span><span class="n">norm</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">()</span> <span class="k">if</span> <span class="n">norms</span> <span class="k">else</span> <span class="mf">0.0</span>
 
             <span class="c1"># Update moving average</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">grad_norms</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>

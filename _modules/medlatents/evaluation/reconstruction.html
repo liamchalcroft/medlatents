@@ -513,10 +513,13 @@ window.runMermaid = runMermaid;</script>
     <span class="k">return</span> <span class="n">ref</span><span class="p">,</span> <span class="n">pred</span>
 
 
-<span class="k">def</span><span class="w"> </span><span class="nf">_infer_data_range</span><span class="p">(</span><span class="n">reference</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">prediction</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
-    <span class="n">min_value</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">minimum</span><span class="p">(</span><span class="n">reference</span><span class="o">.</span><span class="n">min</span><span class="p">(),</span> <span class="n">prediction</span><span class="o">.</span><span class="n">min</span><span class="p">())</span>
-    <span class="n">max_value</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">maximum</span><span class="p">(</span><span class="n">reference</span><span class="o">.</span><span class="n">max</span><span class="p">(),</span> <span class="n">prediction</span><span class="o">.</span><span class="n">max</span><span class="p">())</span>
-    <span class="n">data_range</span> <span class="o">=</span> <span class="p">(</span><span class="n">max_value</span> <span class="o">-</span> <span class="n">min_value</span><span class="p">)</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">_infer_data_range</span><span class="p">(</span><span class="n">reference</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Dynamic range of the *reference* only (torchmetrics convention).</span>
+
+<span class="sd">    The prediction must not enter: an out-of-range prediction would otherwise</span>
+<span class="sd">    widen the range and so raise PSNR/SSIM for a worse reconstruction.</span>
+<span class="sd">    """</span>
+    <span class="n">data_range</span> <span class="o">=</span> <span class="p">(</span><span class="n">reference</span><span class="o">.</span><span class="n">max</span><span class="p">()</span> <span class="o">-</span> <span class="n">reference</span><span class="o">.</span><span class="n">min</span><span class="p">())</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
     <span class="k">return</span> <span class="n">data_range</span> <span class="k">if</span> <span class="n">data_range</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="k">else</span> <span class="mf">1.0</span>
 
 
@@ -527,7 +530,11 @@ window.runMermaid = runMermaid;</script>
     <span class="n">prediction</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
     <span class="n">data_range</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Compute peak signal-to-noise ratio in dB."""</span>
+<span class="w">    </span><span class="sd">"""Peak signal-to-noise ratio in dB, from the MSE pooled over the whole batch.</span>
+
+<span class="sd">    Pass ``data_range`` explicitly (e.g. ``1.0`` for images in [0, 1]); if</span>
+<span class="sd">    omitted it is inferred from the reference's min/max.</span>
+<span class="sd">    """</span>
     <span class="n">ref</span><span class="p">,</span> <span class="n">pred</span> <span class="o">=</span> <span class="n">_validate_inputs</span><span class="p">(</span><span class="n">reference</span><span class="p">,</span> <span class="n">prediction</span><span class="p">)</span>
 
     <span class="n">mse</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">mse_loss</span><span class="p">(</span><span class="n">pred</span><span class="p">,</span> <span class="n">ref</span><span class="p">,</span> <span class="n">reduction</span><span class="o">=</span><span class="s2">"mean"</span><span class="p">)</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
@@ -535,7 +542,7 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)</span>
 
     <span class="k">if</span> <span class="n">data_range</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">data_range</span> <span class="o">=</span> <span class="n">_infer_data_range</span><span class="p">(</span><span class="n">ref</span><span class="p">,</span> <span class="n">pred</span><span class="p">)</span>
+        <span class="n">data_range</span> <span class="o">=</span> <span class="n">_infer_data_range</span><span class="p">(</span><span class="n">ref</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">data_range</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"data_range must be positive, got </span><span class="si">{</span><span class="n">data_range</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
@@ -582,7 +589,12 @@ window.runMermaid = runMermaid;</script>
     <span class="n">k1</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.01</span><span class="p">,</span>
     <span class="n">k2</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.03</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Compute structural similarity index (SSIM)."""</span>
+<span class="w">    </span><span class="sd">"""Mean SSIM (Wang et al. 2004) with an 11x11, sigma=1.5 Gaussian window.</span>
+
+<span class="sd">    Statistics are computed only where the window fits inside the image (no</span>
+<span class="sd">    padding), matching ``torchmetrics``/``skimage``. The result lies in</span>
+<span class="sd">    [-1, 1]. ``data_range`` is inferred from the reference if omitted.</span>
+<span class="sd">    """</span>
     <span class="n">ref</span><span class="p">,</span> <span class="n">pred</span> <span class="o">=</span> <span class="n">_validate_inputs</span><span class="p">(</span><span class="n">reference</span><span class="p">,</span> <span class="n">prediction</span><span class="p">)</span>
 
     <span class="k">if</span> <span class="n">ref</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">&lt;</span> <span class="n">window_size</span> <span class="ow">or</span> <span class="n">ref</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">2</span><span class="p">]</span> <span class="o">&lt;</span> <span class="n">window_size</span><span class="p">:</span>
@@ -592,21 +604,20 @@ window.runMermaid = runMermaid;</script>
 
     <span class="n">channels</span> <span class="o">=</span> <span class="n">ref</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span>
     <span class="n">window</span> <span class="o">=</span> <span class="n">_create_window</span><span class="p">(</span><span class="n">window_size</span><span class="p">,</span> <span class="n">channels</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">ref</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">ref</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-    <span class="n">padding</span> <span class="o">=</span> <span class="n">window_size</span> <span class="o">//</span> <span class="mi">2</span>
 
-    <span class="n">mu_ref</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">conv2d</span><span class="p">(</span><span class="n">ref</span><span class="p">,</span> <span class="n">window</span><span class="p">,</span> <span class="n">padding</span><span class="o">=</span><span class="n">padding</span><span class="p">,</span> <span class="n">groups</span><span class="o">=</span><span class="n">channels</span><span class="p">)</span>
-    <span class="n">mu_pred</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">conv2d</span><span class="p">(</span><span class="n">pred</span><span class="p">,</span> <span class="n">window</span><span class="p">,</span> <span class="n">padding</span><span class="o">=</span><span class="n">padding</span><span class="p">,</span> <span class="n">groups</span><span class="o">=</span><span class="n">channels</span><span class="p">)</span>
+    <span class="n">mu_ref</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">conv2d</span><span class="p">(</span><span class="n">ref</span><span class="p">,</span> <span class="n">window</span><span class="p">,</span> <span class="n">groups</span><span class="o">=</span><span class="n">channels</span><span class="p">)</span>
+    <span class="n">mu_pred</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">conv2d</span><span class="p">(</span><span class="n">pred</span><span class="p">,</span> <span class="n">window</span><span class="p">,</span> <span class="n">groups</span><span class="o">=</span><span class="n">channels</span><span class="p">)</span>
 
     <span class="n">mu_ref_sq</span> <span class="o">=</span> <span class="n">mu_ref</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="mi">2</span><span class="p">)</span>
     <span class="n">mu_pred_sq</span> <span class="o">=</span> <span class="n">mu_pred</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="mi">2</span><span class="p">)</span>
     <span class="n">mu_ref_pred</span> <span class="o">=</span> <span class="n">mu_ref</span> <span class="o">*</span> <span class="n">mu_pred</span>
 
-    <span class="n">sigma_ref_sq</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">conv2d</span><span class="p">(</span><span class="n">ref</span> <span class="o">*</span> <span class="n">ref</span><span class="p">,</span> <span class="n">window</span><span class="p">,</span> <span class="n">padding</span><span class="o">=</span><span class="n">padding</span><span class="p">,</span> <span class="n">groups</span><span class="o">=</span><span class="n">channels</span><span class="p">)</span> <span class="o">-</span> <span class="n">mu_ref_sq</span>
-    <span class="n">sigma_pred_sq</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">conv2d</span><span class="p">(</span><span class="n">pred</span> <span class="o">*</span> <span class="n">pred</span><span class="p">,</span> <span class="n">window</span><span class="p">,</span> <span class="n">padding</span><span class="o">=</span><span class="n">padding</span><span class="p">,</span> <span class="n">groups</span><span class="o">=</span><span class="n">channels</span><span class="p">)</span> <span class="o">-</span> <span class="n">mu_pred_sq</span>
-    <span class="n">sigma_ref_pred</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">conv2d</span><span class="p">(</span><span class="n">ref</span> <span class="o">*</span> <span class="n">pred</span><span class="p">,</span> <span class="n">window</span><span class="p">,</span> <span class="n">padding</span><span class="o">=</span><span class="n">padding</span><span class="p">,</span> <span class="n">groups</span><span class="o">=</span><span class="n">channels</span><span class="p">)</span> <span class="o">-</span> <span class="n">mu_ref_pred</span>
+    <span class="n">sigma_ref_sq</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">conv2d</span><span class="p">(</span><span class="n">ref</span> <span class="o">*</span> <span class="n">ref</span><span class="p">,</span> <span class="n">window</span><span class="p">,</span> <span class="n">groups</span><span class="o">=</span><span class="n">channels</span><span class="p">)</span> <span class="o">-</span> <span class="n">mu_ref_sq</span>
+    <span class="n">sigma_pred_sq</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">conv2d</span><span class="p">(</span><span class="n">pred</span> <span class="o">*</span> <span class="n">pred</span><span class="p">,</span> <span class="n">window</span><span class="p">,</span> <span class="n">groups</span><span class="o">=</span><span class="n">channels</span><span class="p">)</span> <span class="o">-</span> <span class="n">mu_pred_sq</span>
+    <span class="n">sigma_ref_pred</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">conv2d</span><span class="p">(</span><span class="n">ref</span> <span class="o">*</span> <span class="n">pred</span><span class="p">,</span> <span class="n">window</span><span class="p">,</span> <span class="n">groups</span><span class="o">=</span><span class="n">channels</span><span class="p">)</span> <span class="o">-</span> <span class="n">mu_ref_pred</span>
 
     <span class="k">if</span> <span class="n">data_range</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">data_range</span> <span class="o">=</span> <span class="n">_infer_data_range</span><span class="p">(</span><span class="n">ref</span><span class="p">,</span> <span class="n">pred</span><span class="p">)</span>
+        <span class="n">data_range</span> <span class="o">=</span> <span class="n">_infer_data_range</span><span class="p">(</span><span class="n">ref</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">data_range</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"data_range must be positive, got </span><span class="si">{</span><span class="n">data_range</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
@@ -615,14 +626,11 @@ window.runMermaid = runMermaid;</script>
 
     <span class="n">numerator</span> <span class="o">=</span> <span class="p">(</span><span class="mf">2.0</span> <span class="o">*</span> <span class="n">mu_ref_pred</span> <span class="o">+</span> <span class="n">c1</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="mf">2.0</span> <span class="o">*</span> <span class="n">sigma_ref_pred</span> <span class="o">+</span> <span class="n">c2</span><span class="p">)</span>
     <span class="n">denominator</span> <span class="o">=</span> <span class="p">(</span><span class="n">mu_ref_sq</span> <span class="o">+</span> <span class="n">mu_pred_sq</span> <span class="o">+</span> <span class="n">c1</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="n">sigma_ref_sq</span> <span class="o">+</span> <span class="n">sigma_pred_sq</span> <span class="o">+</span> <span class="n">c2</span><span class="p">)</span>
-    <span class="n">ssim_map</span> <span class="o">=</span> <span class="n">numerator</span> <span class="o">/</span> <span class="p">(</span><span class="n">denominator</span> <span class="o">+</span> <span class="mf">1e-12</span><span class="p">)</span>
-
-    <span class="n">ssim</span> <span class="o">=</span> <span class="n">ssim_map</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
-    <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="nb">max</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="nb">min</span><span class="p">(</span><span class="mf">1.0</span><span class="p">,</span> <span class="n">ssim</span><span class="p">)))</span></div>
+    <span class="k">return</span> <span class="nb">float</span><span class="p">((</span><span class="n">numerator</span> <span class="o">/</span> <span class="n">denominator</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">())</span></div>
 
 
 
-<span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"calculate_psnr"</span><span class="p">,</span> <span class="s2">"calculate_ssim"</span><span class="p">,</span> <span class="s2">"_create_window"</span><span class="p">]</span>
+<span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"calculate_psnr"</span><span class="p">,</span> <span class="s2">"calculate_ssim"</span><span class="p">]</span>
 </pre></div>
 
            </div>

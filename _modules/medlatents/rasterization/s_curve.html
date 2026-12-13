@@ -565,7 +565,8 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        Returns:</span>
 <span class="sd">            spatial: [batch, channels, height, width] or [batch, height, width]</span>
 <span class="sd">        """</span>
-        <span class="c1"># Reverse serpentine by flipping every other row</span>
+        <span class="c1"># Work on a copy: the un-flip below is in place and must not touch the caller's tensor.</span>
+        <span class="n">sequence</span> <span class="o">=</span> <span class="n">sequence</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
         <span class="k">if</span> <span class="n">order</span> <span class="o">==</span> <span class="s2">"row"</span><span class="p">:</span>
             <span class="c1"># Reshape to spatial</span>
             <span class="k">if</span> <span class="n">sequence</span><span class="o">.</span><span class="n">dim</span><span class="p">()</span> <span class="o">==</span> <span class="mi">3</span><span class="p">:</span>
@@ -660,7 +661,8 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        Returns:</span>
 <span class="sd">            spatial: [batch, channels, D, H, W] or [batch, D, H, W]</span>
 <span class="sd">        """</span>
-        <span class="c1"># Reshape</span>
+        <span class="c1"># Work on a copy: the un-flip below is in place and must not touch the caller's tensor.</span>
+        <span class="n">sequence</span> <span class="o">=</span> <span class="n">sequence</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
         <span class="k">if</span> <span class="n">sequence</span><span class="o">.</span><span class="n">dim</span><span class="p">()</span> <span class="o">==</span> <span class="mi">3</span><span class="p">:</span>
             <span class="n">batch</span><span class="p">,</span> <span class="n">channels</span><span class="p">,</span> <span class="n">seq_len</span> <span class="o">=</span> <span class="n">sequence</span><span class="o">.</span><span class="n">shape</span>
             <span class="n">spatial</span> <span class="o">=</span> <span class="n">sequence</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">batch</span><span class="p">,</span> <span class="n">channels</span><span class="p">,</span> <span class="n">depth</span><span class="p">,</span> <span class="n">height</span><span class="p">,</span> <span class="n">width</span><span class="p">)</span>

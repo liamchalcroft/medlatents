@@ -474,38 +474,20 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.training.conditional</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""Enhanced conditional training support with ConditioningBundle integration.</span>
-
-<span class="sd">This module provides utilities for training with rich conditioning information,</span>
-<span class="sd">including support for REPA alignment, multiple conditioning modalities, and</span>
-<span class="sd">CFG training.</span>
-<span class="sd">"""</span>
+<span></span><span class="sd">"""Conditional-training helpers built on ``ConditioningBundle``: batch</span>
+<span class="sd">preparation with CFG dropout, and a loss wrapper adding REPA / VeCoR terms."""</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Literal</span><span class="p">,</span> <span class="n">Protocol</span><span class="p">,</span> <span class="n">TypeVar</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Literal</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">nn</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">..conditioning.bundle</span><span class="w"> </span><span class="kn">import</span> <span class="n">ConditioningBundle</span><span class="p">,</span> <span class="n">ConditioningConfig</span>
-
-<span class="c1"># Type variable for model outputs</span>
-<span class="n">T</span> <span class="o">=</span> <span class="n">TypeVar</span><span class="p">(</span><span class="s2">"T"</span><span class="p">)</span>
-
-
-<span class="k">class</span><span class="w"> </span><span class="nc">ConditionalModel</span><span class="p">(</span><span class="n">Protocol</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Protocol for models that accept ConditioningBundle."""</span>
-
-    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">bundle</span><span class="p">:</span> <span class="n">ConditioningBundle</span><span class="p">,</span>
-        <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Forward pass with conditioning bundle."""</span>
-        <span class="o">...</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.losses</span><span class="w"> </span><span class="kn">import</span> <span class="n">VelocityContrastiveRegularization</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.repa</span><span class="w"> </span><span class="kn">import</span> <span class="n">HASTEScheduler</span><span class="p">,</span> <span class="n">REPALoss</span>
 
 
 <div class="viewcode-block" id="ConditionalTrainingConfig">
@@ -515,16 +497,22 @@ window.runMermaid = runMermaid;</script>
 <span class="w">    </span><span class="sd">"""Configuration for conditional training.</span>
 
 <span class="sd">    Attributes:</span>
-<span class="sd">        conditioning_config: Model conditioning capabilities</span>
-<span class="sd">        class_dropout_prob: CFG dropout probability for class labels</span>
+<span class="sd">        conditioning_config: Model conditioning capabilities. Class-labelled</span>
+<span class="sd">            batches need ``use_class=True`` so the CFG null label</span>
+<span class="sd">            (``num_classes``) is defined.</span>
+<span class="sd">        class_dropout_prob: CFG dropout probability for class labels. This, not</span>
+<span class="sd">            ``conditioning_config.class_dropout_prob``, is what</span>
+<span class="sd">            ``prepare_batch_with_conditioning`` applies.</span>
 <span class="sd">        text_dropout_prob: CFG dropout probability for text</span>
 <span class="sd">        use_repa: Whether to use REPA alignment loss</span>
 <span class="sd">        repa_weight: Weight for REPA loss</span>
-<span class="sd">        repa_timestep_threshold: Only apply REPA at t &gt; threshold</span>
+<span class="sd">        repa_timestep_threshold: Only apply REPA at t &gt; threshold (larger t = noisier)</span>
 <span class="sd">        use_vecor: Whether to use VeCoR contrastive loss</span>
 <span class="sd">        vecor_weight: Weight for VeCoR loss</span>
+<span class="sd">        vecor_temperature: VeCoR softmax temperature</span>
 <span class="sd">        use_haste: Whether to use HASTE termination scheduling</span>
-<span class="sd">        haste_termination_step: Step to terminate alignment (for HASTE)</span>
+<span class="sd">        haste_termination_step: Step to terminate alignment (default 100000)</span>
+<span class="sd">        haste_termination_type: HASTE decay shape after ``haste_termination_step``</span>
 <span class="sd">    """</span>
 
     <span class="n">conditioning_config</span><span class="p">:</span> <span class="n">ConditioningConfig</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
@@ -537,7 +525,6 @@ window.runMermaid = runMermaid;</script>
     <span class="n">use_repa</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
     <span class="n">repa_weight</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.5</span>
     <span class="n">repa_timestep_threshold</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.5</span>
-    <span class="n">repa_encoder_name</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"dinov2_vitb14"</span>
 
     <span class="c1"># VeCoR contrastive loss</span>
     <span class="n">use_vecor</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
@@ -614,21 +601,21 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="ConditionalLossWrapper">
 <a class="viewcode-back" href="../../../api/training.html#medlatents.training.ConditionalLossWrapper">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">ConditionalLossWrapper</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Wrapper that adds REPA and VeCoR losses to a base loss.</span>
+<span class="w">    </span><span class="sd">"""Adds optional REPA and VeCoR terms to a base denoising loss.</span>
 
-<span class="sd">    This wrapper can be added around any diffusion/flow loss to incorporate</span>
-<span class="sd">    representation alignment (REPA) and velocity contrastive regularization</span>
-<span class="sd">    (VeCoR) losses.</span>
+<span class="sd">    The REPA term is ``repa_weight * REPALoss`` (scaled further by the HASTE</span>
+<span class="sd">    schedule if enabled; call :meth:`step` once per optimizer step). The VeCoR</span>
+<span class="sd">    term is computed on ``pred`` and ``target``.</span>
 
 <span class="sd">    Example:</span>
-<span class="sd">        &gt;&gt;&gt; base_loss = MSELoss()</span>
 <span class="sd">        &gt;&gt;&gt; wrapper = ConditionalLossWrapper(</span>
-<span class="sd">        ...     base_loss_fn=base_loss,</span>
+<span class="sd">        ...     base_loss_fn=nn.MSELoss(),</span>
 <span class="sd">        ...     config=ConditionalTrainingConfig(use_repa=True),</span>
 <span class="sd">        ...     repa_projection=REPAProjection(1024, 768),</span>
 <span class="sd">        ...     frozen_encoder=encoder,</span>
 <span class="sd">        ... )</span>
-<span class="sd">        &gt;&gt;&gt; loss = wrapper(pred, target, hidden_states=hidden, original=x, timesteps=t)</span>
+<span class="sd">        &gt;&gt;&gt; losses = wrapper(pred, target, hidden_states=h, original_data=x, timesteps=t)</span>
+<span class="sd">        &gt;&gt;&gt; losses["total"].backward()</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="ConditionalLossWrapper.__init__">
@@ -643,43 +630,33 @@ window.runMermaid = runMermaid;</script>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">base_loss_fn</span> <span class="o">=</span> <span class="n">base_loss_fn</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">config</span> <span class="o">=</span> <span class="n">config</span>
-
-        <span class="c1"># REPA components</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">repa_projection</span> <span class="o">=</span> <span class="n">repa_projection</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">frozen_encoder</span> <span class="o">=</span> <span class="n">frozen_encoder</span>
 
         <span class="k">if</span> <span class="n">config</span><span class="o">.</span><span class="n">use_repa</span><span class="p">:</span>
             <span class="k">if</span> <span class="n">repa_projection</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">frozen_encoder</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"REPA requires repa_projection and frozen_encoder to be provided"</span><span class="p">)</span>
-
-            <span class="c1"># Import REPA loss</span>
-            <span class="kn">from</span><span class="w"> </span><span class="nn">.repa</span><span class="w"> </span><span class="kn">import</span> <span class="n">REPALoss</span>
-
             <span class="bp">self</span><span class="o">.</span><span class="n">repa_loss</span> <span class="o">=</span> <span class="n">REPALoss</span><span class="p">(</span>
-                <span class="n">hidden_dim</span><span class="o">=</span><span class="nb">int</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">repa_projection</span><span class="p">,</span> <span class="s2">"hidden_dim"</span><span class="p">,</span> <span class="mi">1024</span><span class="p">)),</span>
-                <span class="n">target_dim</span><span class="o">=</span><span class="nb">int</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">repa_projection</span><span class="p">,</span> <span class="s2">"target_dim"</span><span class="p">,</span> <span class="mi">768</span><span class="p">)),</span>
-                <span class="n">proj_dim</span><span class="o">=</span><span class="nb">int</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">repa_projection</span><span class="p">,</span> <span class="s2">"proj_dim"</span><span class="p">,</span> <span class="mi">256</span><span class="p">)),</span>
+                <span class="n">hidden_dim</span><span class="o">=</span><span class="n">repa_projection</span><span class="o">.</span><span class="n">hidden_dim</span><span class="p">,</span>  <span class="c1"># type: ignore[arg-type]</span>
+                <span class="n">target_dim</span><span class="o">=</span><span class="n">repa_projection</span><span class="o">.</span><span class="n">target_dim</span><span class="p">,</span>  <span class="c1"># type: ignore[arg-type]</span>
                 <span class="n">timestep_threshold</span><span class="o">=</span><span class="n">config</span><span class="o">.</span><span class="n">repa_timestep_threshold</span><span class="p">,</span>
                 <span class="n">weight</span><span class="o">=</span><span class="n">config</span><span class="o">.</span><span class="n">repa_weight</span><span class="p">,</span>
+                <span class="n">projection</span><span class="o">=</span><span class="n">repa_projection</span><span class="p">,</span>  <span class="c1"># type: ignore[arg-type]</span>
             <span class="p">)</span>
 
         <span class="k">if</span> <span class="n">config</span><span class="o">.</span><span class="n">use_vecor</span><span class="p">:</span>
-            <span class="c1"># Import VeCoR loss</span>
-            <span class="kn">from</span><span class="w"> </span><span class="nn">.losses</span><span class="w"> </span><span class="kn">import</span> <span class="n">VelocityContrastiveRegularization</span>
-
             <span class="bp">self</span><span class="o">.</span><span class="n">vecor_loss</span> <span class="o">=</span> <span class="n">VelocityContrastiveRegularization</span><span class="p">(</span>
                 <span class="n">temperature</span><span class="o">=</span><span class="n">config</span><span class="o">.</span><span class="n">vecor_temperature</span><span class="p">,</span>
                 <span class="n">weight</span><span class="o">=</span><span class="n">config</span><span class="o">.</span><span class="n">vecor_weight</span><span class="p">,</span>
             <span class="p">)</span>
 
-        <span class="c1"># HASTE scheduler</span>
+        <span class="c1"># HASTE weight is used as a multiplier on repa_weight, hence initial weight 1.</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">haste_scheduler</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="k">if</span> <span class="n">config</span><span class="o">.</span><span class="n">use_haste</span><span class="p">:</span>
-            <span class="kn">from</span><span class="w"> </span><span class="nn">.repa</span><span class="w"> </span><span class="kn">import</span> <span class="n">HASTEScheduler</span>
-
             <span class="bp">self</span><span class="o">.</span><span class="n">haste_scheduler</span> <span class="o">=</span> <span class="n">HASTEScheduler</span><span class="p">(</span>
                 <span class="n">termination_step</span><span class="o">=</span><span class="n">config</span><span class="o">.</span><span class="n">haste_termination_step</span> <span class="ow">or</span> <span class="mi">100000</span><span class="p">,</span>
                 <span class="n">termination_mode</span><span class="o">=</span><span class="n">config</span><span class="o">.</span><span class="n">haste_termination_type</span><span class="p">,</span>
+                <span class="n">initial_repa_weight</span><span class="o">=</span><span class="mf">1.0</span><span class="p">,</span>
             <span class="p">)</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">current_step</span> <span class="o">=</span> <span class="mi">0</span></div>
@@ -696,63 +673,40 @@ window.runMermaid = runMermaid;</script>
         <span class="n">timesteps</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="o">**</span><span class="n">base_loss_kwargs</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Compute combined loss with optional REPA and VeCoR.</span>
+<span class="w">        </span><span class="sd">"""Compute the combined loss.</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            pred: Model prediction (velocity, noise, or x0)</span>
-<span class="sd">            target: Target for denoising loss</span>
-<span class="sd">            hidden_states: DiT hidden states for REPA (optional)</span>
-<span class="sd">            original_data: Clean data for REPA encoder (optional)</span>
-<span class="sd">            timesteps: Current timesteps for REPA threshold (optional)</span>
-<span class="sd">            **base_loss_kwargs: Additional args for base loss</span>
+<span class="sd">            target: Regression target for ``pred``</span>
+<span class="sd">            hidden_states: DiT hidden states for REPA (REPA is skipped if None)</span>
+<span class="sd">            original_data: Clean data fed to the frozen encoder (REPA skipped if None)</span>
+<span class="sd">            timesteps: ``[batch]`` timesteps for the REPA threshold; all samples</span>
+<span class="sd">                are used if None</span>
+<span class="sd">            **base_loss_kwargs: Extra arguments for ``base_loss_fn``</span>
 
 <span class="sd">        Returns:</span>
-<span class="sd">            Dict with 'total', 'base', and optional 'repa', 'vecor' losses</span>
+<span class="sd">            Dict with ``"total"``, ``"base"`` and, when computed, ``"repa"``/``"vecor"``.</span>
 <span class="sd">        """</span>
-        <span class="n">losses</span> <span class="o">=</span> <span class="p">{}</span>
-
-        <span class="c1"># Base denoising loss</span>
         <span class="n">base_loss</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">base_loss_fn</span><span class="p">(</span><span class="n">pred</span><span class="p">,</span> <span class="n">target</span><span class="p">,</span> <span class="o">**</span><span class="n">base_loss_kwargs</span><span class="p">)</span>
-        <span class="n">losses</span><span class="p">[</span><span class="s2">"base"</span><span class="p">]</span> <span class="o">=</span> <span class="n">base_loss</span>
+        <span class="n">losses</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"base"</span><span class="p">:</span> <span class="n">base_loss</span><span class="p">}</span>
         <span class="n">total_loss</span> <span class="o">=</span> <span class="n">base_loss</span>
 
-        <span class="c1"># REPA alignment loss</span>
-        <span class="k">if</span> <span class="p">(</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">use_repa</span>
-            <span class="ow">and</span> <span class="n">hidden_states</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-            <span class="ow">and</span> <span class="n">original_data</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-            <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">repa_projection</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-        <span class="p">):</span>
-            <span class="c1"># Get HASTE weight (1.0 before termination, decays after)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">use_repa</span> <span class="ow">and</span> <span class="n">hidden_states</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">original_data</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">haste_weight</span> <span class="o">=</span> <span class="mf">1.0</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">haste_scheduler</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="n">haste_weight</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">haste_scheduler</span><span class="o">.</span><span class="n">get_repa_weight</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">current_step</span><span class="p">)</span>
 
-            <span class="k">if</span> <span class="n">haste_weight</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">frozen_encoder</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                <span class="c1"># Get encoder features</span>
+            <span class="k">if</span> <span class="n">haste_weight</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
                 <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
                     <span class="n">encoder_features</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">frozen_encoder</span><span class="p">(</span><span class="n">original_data</span><span class="p">)</span>  <span class="c1"># type: ignore[misc]</span>
-
-                <span class="c1"># Project hidden states</span>
-                <span class="n">proj_hidden</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">repa_projection</span><span class="p">(</span><span class="n">hidden_states</span><span class="p">)</span>  <span class="c1"># type: ignore[misc]</span>
-                <span class="n">proj_target</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">repa_projection</span><span class="o">.</span><span class="n">project_target</span><span class="p">(</span><span class="n">encoder_features</span><span class="p">)</span>  <span class="c1"># type: ignore[misc,union-attr,operator]</span>
-
-                <span class="c1"># Compute REPA loss (only at high-noise timesteps)</span>
-                <span class="n">repa_loss</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">repa_loss</span><span class="p">(</span>
-                    <span class="n">proj_hidden</span><span class="p">,</span>
-                    <span class="n">proj_target</span><span class="p">,</span>
-                    <span class="n">timesteps</span><span class="o">=</span><span class="n">timesteps</span><span class="p">,</span>
-                <span class="p">)</span>
+                <span class="k">if</span> <span class="n">timesteps</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">timesteps</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="n">hidden_states</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">hidden_states</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+                <span class="n">repa_loss</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">repa_loss</span><span class="p">(</span><span class="n">hidden_states</span><span class="p">,</span> <span class="n">encoder_features</span><span class="p">,</span> <span class="n">timesteps</span><span class="p">)</span>
                 <span class="n">losses</span><span class="p">[</span><span class="s2">"repa"</span><span class="p">]</span> <span class="o">=</span> <span class="n">repa_loss</span>
                 <span class="n">total_loss</span> <span class="o">=</span> <span class="n">total_loss</span> <span class="o">+</span> <span class="n">haste_weight</span> <span class="o">*</span> <span class="n">repa_loss</span>
 
-        <span class="c1"># VeCoR contrastive loss</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">use_vecor</span> <span class="ow">and</span> <span class="n">timesteps</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">vecor_loss</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">vecor_loss</span><span class="p">(</span>
-                <span class="n">pred</span><span class="p">,</span>
-                <span class="n">target</span><span class="p">,</span>
-                <span class="n">timesteps</span><span class="p">,</span>
-            <span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">use_vecor</span><span class="p">:</span>
+            <span class="n">vecor_loss</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">vecor_loss</span><span class="p">(</span><span class="n">pred</span><span class="p">,</span> <span class="n">target</span><span class="p">)</span>
             <span class="n">losses</span><span class="p">[</span><span class="s2">"vecor"</span><span class="p">]</span> <span class="o">=</span> <span class="n">vecor_loss</span>
             <span class="n">total_loss</span> <span class="o">=</span> <span class="n">total_loss</span> <span class="o">+</span> <span class="n">vecor_loss</span>
 
@@ -763,7 +717,7 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="ConditionalLossWrapper.step">
 <a class="viewcode-back" href="../../../api/training.html#medlatents.training.ConditionalLossWrapper.step">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">step</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Increment internal step counter (call after each optimizer step)."""</span>
+<span class="w">        </span><span class="sd">"""Advance the HASTE step counter (call after each optimizer step)."""</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">current_step</span> <span class="o">+=</span> <span class="mi">1</span></div>
 </div>
 
@@ -779,23 +733,24 @@ window.runMermaid = runMermaid;</script>
     <span class="n">loss_fn</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span> <span class="o">|</span> <span class="n">ConditionalLossWrapper</span><span class="p">,</span>
     <span class="n">return_hidden</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="nb">dict</span><span class="p">]:</span>
-<span class="w">    </span><span class="sd">"""Compute loss for conditional diffusion/flow training.</span>
+<span class="w">    </span><span class="sd">"""Noise the data, run the model with conditioning, and compute the loss.</span>
 
-<span class="sd">    This is a high-level utility that handles:</span>
-<span class="sd">    1. Sampling noisy data from the noise process</span>
-<span class="sd">    2. Forward pass with conditioning</span>
-<span class="sd">    3. Loss computation (optionally with REPA/VeCoR)</span>
+<span class="sd">    ``noise_process.add_noise(data, t)`` must return an object with ``x_t`` and</span>
+<span class="sd">    ``target`` attributes; none of the medlatents diffusion/flow classes expose</span>
+<span class="sd">    this interface, so callers supply their own adapter. Hidden states are not</span>
+<span class="sd">    extracted, so a ``ConditionalLossWrapper`` contributes no REPA term here.</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        model: Denoising model</span>
+<span class="sd">        model: Denoising model (``forward_with_bundle`` is used if present)</span>
 <span class="sd">        data: Clean data tensor</span>
-<span class="sd">        bundle: Conditioning bundle</span>
-<span class="sd">        noise_process: Diffusion or flow matching process</span>
-<span class="sd">        loss_fn: Loss function (optionally ConditionalLossWrapper)</span>
-<span class="sd">        return_hidden: Whether to return hidden states (for REPA)</span>
+<span class="sd">        bundle: Conditioning bundle (``bundle.timesteps`` is used as t)</span>
+<span class="sd">        noise_process: Object implementing ``add_noise`` as described above</span>
+<span class="sd">        loss_fn: Loss module, optionally a ``ConditionalLossWrapper``</span>
+<span class="sd">        return_hidden: Also return the dict of loss terms (misnamed; kept for</span>
+<span class="sd">            compatibility)</span>
 
 <span class="sd">    Returns:</span>
-<span class="sd">        Loss tensor, or (loss, info_dict) if return_hidden=True</span>
+<span class="sd">        Loss tensor, or ``(loss, loss_terms)`` if ``return_hidden``.</span>
 <span class="sd">    """</span>
     <span class="c1"># Sample noisy data</span>
     <span class="n">t</span> <span class="o">=</span> <span class="n">bundle</span><span class="o">.</span><span class="n">timesteps</span>
@@ -838,7 +793,6 @@ window.runMermaid = runMermaid;</script>
 <span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span>
     <span class="s2">"ConditionalTrainingConfig"</span><span class="p">,</span>
     <span class="s2">"ConditionalLossWrapper"</span><span class="p">,</span>
-    <span class="s2">"ConditionalModel"</span><span class="p">,</span>
     <span class="s2">"prepare_batch_with_conditioning"</span><span class="p">,</span>
     <span class="s2">"compute_conditional_loss"</span><span class="p">,</span>
 <span class="p">]</span>

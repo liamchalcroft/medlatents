@@ -492,16 +492,15 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">    itself --- a memorization signal.</span>
 <span class="sd">    ``R &gt; 1``: generations more diverse than training (mode underfitting).</span>
 
-<span class="sd">  * **auth_pct** : fraction of generated samples whose nearest training</span>
-<span class="sd">    neighbor is closer than the *second*-nearest training neighbor; this</span>
-<span class="sd">    flags samples that look like a single specific training exemplar</span>
-<span class="sd">    rather than a regional average. Inspired by the AuthPct metric of</span>
-<span class="sd">    Stein et al. (2024).</span>
+<span class="sd">  * **auth_pct** : fraction of generated samples that are closer to their</span>
+<span class="sd">    nearest training neighbour than that training image is to *its* nearest</span>
+<span class="sd">    other training image (the authenticity test of Alaa et al. 2022, as used</span>
+<span class="sd">    by Stein et al. 2024). Higher means more copy-like samples; note this is</span>
+<span class="sd">    the complement of Stein et al.'s "fraction authentic".</span>
 
-<span class="sd">Features default to InceptionV3 pool3 (192-dim, the same backbone used by</span>
-<span class="sd">the FID-192 metric in this codebase), so memorization scores are</span>
-<span class="sd">comparable to the FID values reported in the paper without introducing a</span>
-<span class="sd">new feature space.</span>
+<span class="sd">Features default to the 192-d InceptionV3 features used for FID-192 in this</span>
+<span class="sd">codebase (global average of the second max-pool block), so the probe lives in</span>
+<span class="sd">the same feature space as the reported FID values.</span>
 
 <span class="sd">Typical usage::</span>
 
@@ -537,11 +536,10 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="InceptionPool3FeatureExtractor">
 <a class="viewcode-back" href="../../../api/evaluation.html#medlatents.evaluation.InceptionPool3FeatureExtractor">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">InceptionPool3FeatureExtractor</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Extract 192-d Inception V3 pool3 features (matches FID-192).</span>
+<span class="w">    </span><span class="sd">"""192-d InceptionV3 features, identical to ``torchmetrics`` FID with ``feature=192``.</span>
 
-<span class="sd">    The backbone is the same one used by ``torchmetrics.image.fid`` with</span>
-<span class="sd">    ``feature=192``; sharing the feature space ensures the memorization</span>
-<span class="sd">    metric and the reported FID values live on the same Inception manifold.</span>
+<span class="sd">    Despite the class name these are not the 2048-d pool3 features: ``192`` is</span>
+<span class="sd">    the global average of the second max-pool block (the FID-192 space).</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="InceptionPool3FeatureExtractor.__init__">
@@ -561,13 +559,11 @@ window.runMermaid = runMermaid;</script>
 <a class="viewcode-back" href="../../../api/evaluation.html#medlatents.evaluation.InceptionPool3FeatureExtractor.extract">[docs]</a>
     <span class="nd">@torch</span><span class="o">.</span><span class="n">inference_mode</span><span class="p">()</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">extract</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">images</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Return ``(N, 192)`` float features for the given images.</span>
+<span class="w">        </span><span class="sd">"""Return ``(N, 192)`` features of ``(N, 1|3, H, W)`` uint8 or [0, 1] float images.</span>
 
-<span class="sd">        ``images`` may be ``(N, 1, H, W)`` or ``(N, 3, H, W)``, dtype uint8 or</span>
-<span class="sd">        float in [0,1]. Grayscale inputs are tiled to RGB. The inception</span>
-<span class="sd">        backbone in ``torchmetrics.image.fid`` expects uint8 inputs (the</span>
-<span class="sd">        normalisation is handled internally), so floats are rescaled to</span>
-<span class="sd">        ``[0, 255]`` and cast.</span>
+<span class="sd">        Floats are converted with ``(x * 255).to(uint8)`` (truncation), the same</span>
+<span class="sd">        conversion ``torchmetrics`` applies with ``normalize=True``. Grayscale is</span>
+<span class="sd">        tiled to RGB.</span>
 <span class="sd">        """</span>
         <span class="k">if</span> <span class="n">images</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">4</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"images must be (N, C, H, W); got shape </span><span class="si">{</span><span class="n">images</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
@@ -603,20 +599,48 @@ window.runMermaid = runMermaid;</script>
     <span class="n">device</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span> <span class="o">=</span> <span class="s2">"cpu"</span><span class="p">,</span>
     <span class="n">block</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">1024</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Compute ``(N_q, N_r)`` cosine-distance matrix in blocks.</span>
+<span class="w">    </span><span class="sd">"""Full ``(N_q, N_r)`` cosine-distance matrix, computed in row blocks, on CPU.</span>
 
-<span class="sd">    Returns a CPU tensor; switches to GPU for the matmul if ``device`` is</span>
-<span class="sd">    cuda. Block size keeps memory bounded for large reference sets.</span>
+<span class="sd">    Memory is ``O(N_q * N_r)``; use :func:`_nearest_neighbors` when only the</span>
+<span class="sd">    nearest neighbours are needed.</span>
 <span class="sd">    """</span>
     <span class="n">q</span> <span class="o">=</span> <span class="n">_l2_normalise</span><span class="p">(</span><span class="n">query</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">)</span>
     <span class="n">r</span> <span class="o">=</span> <span class="n">_l2_normalise</span><span class="p">(</span><span class="n">reference</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">)</span>
     <span class="n">out</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">empty</span><span class="p">((</span><span class="n">q</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">r</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">)</span>
     <span class="k">for</span> <span class="n">start</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">q</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">block</span><span class="p">):</span>
         <span class="n">end</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="n">start</span> <span class="o">+</span> <span class="n">block</span><span class="p">,</span> <span class="n">q</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
-        <span class="n">sim</span> <span class="o">=</span> <span class="n">q</span><span class="p">[</span><span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">]</span> <span class="o">@</span> <span class="n">r</span><span class="o">.</span><span class="n">T</span>  <span class="c1"># (block, N_r) cosine similarity</span>
-        <span class="n">out</span><span class="p">[</span><span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">sim</span><span class="p">)</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span>
+        <span class="n">out</span><span class="p">[</span><span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">q</span><span class="p">[</span><span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">]</span> <span class="o">@</span> <span class="n">r</span><span class="o">.</span><span class="n">T</span><span class="p">)</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span>
     <span class="k">return</span> <span class="n">out</span></div>
 
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_nearest_neighbors</span><span class="p">(</span>
+    <span class="n">query</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
+    <span class="n">reference</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
+    <span class="n">device</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span> <span class="o">=</span> <span class="s2">"cpu"</span><span class="p">,</span>
+    <span class="n">block</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">1024</span><span class="p">,</span>
+    <span class="n">exclude_self</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Cosine distance to, and index of, each query row's nearest reference row.</span>
+
+<span class="sd">    Never materialises the full distance matrix (``O(block * N_r)`` memory).</span>
+<span class="sd">    ``exclude_self`` requires ``query is reference`` semantics: row ``i`` may not</span>
+<span class="sd">    match reference ``i``.</span>
+<span class="sd">    """</span>
+    <span class="n">q</span> <span class="o">=</span> <span class="n">_l2_normalise</span><span class="p">(</span><span class="n">query</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">)</span>
+    <span class="n">r</span> <span class="o">=</span> <span class="n">_l2_normalise</span><span class="p">(</span><span class="n">reference</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">)</span>
+    <span class="n">dists</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">empty</span><span class="p">(</span><span class="n">q</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+    <span class="n">idx</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">empty</span><span class="p">(</span><span class="n">q</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">)</span>
+    <span class="k">for</span> <span class="n">start</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">q</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">block</span><span class="p">):</span>
+        <span class="n">end</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="n">start</span> <span class="o">+</span> <span class="n">block</span><span class="p">,</span> <span class="n">q</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
+        <span class="n">d</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="n">q</span><span class="p">[</span><span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">]</span> <span class="o">@</span> <span class="n">r</span><span class="o">.</span><span class="n">T</span>
+        <span class="k">if</span> <span class="n">exclude_self</span><span class="p">:</span>
+            <span class="n">rows</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">end</span> <span class="o">-</span> <span class="n">start</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">d</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+            <span class="n">d</span><span class="p">[</span><span class="n">rows</span><span class="p">,</span> <span class="n">rows</span> <span class="o">+</span> <span class="n">start</span><span class="p">]</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)</span>
+        <span class="n">bd</span><span class="p">,</span> <span class="n">bi</span> <span class="o">=</span> <span class="n">d</span><span class="o">.</span><span class="n">min</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">dists</span><span class="p">[</span><span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">]</span> <span class="o">=</span> <span class="n">bd</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span>
+        <span class="n">idx</span><span class="p">[</span><span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">]</span> <span class="o">=</span> <span class="n">bi</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span>
+    <span class="k">return</span> <span class="n">dists</span><span class="p">,</span> <span class="n">idx</span>
 
 
 <span class="c1"># ---------------------------------------------------------------------------</span>
@@ -636,30 +660,22 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">    Returns a dict with keys:</span>
 
 <span class="sd">    - ``memorization_ratio``: median(d_g-&gt;t) / median(d_t-&gt;t)</span>
-<span class="sd">    - ``auth_pct``: fraction of generated samples for which</span>
-<span class="sd">      d(gen, NN_train) &lt; d(NN_train, NN2_train)</span>
+<span class="sd">    - ``auth_pct``: fraction of generated samples with</span>
+<span class="sd">      d(gen, NN_train(gen)) &lt; d(NN_train(gen), its nearest other training image)</span>
 <span class="sd">    - ``median_d_gen_to_train``: median nearest-neighbor distance from generated to training</span>
 <span class="sd">    - ``median_d_train_to_train``: median nearest-neighbor distance within training (excluding self)</span>
 <span class="sd">    - ``mean_d_gen_to_train``: mean version of the above</span>
 <span class="sd">    - ``mean_d_train_to_train``: ditto</span>
 <span class="sd">    - ``n_gen``, ``n_train``: sample counts</span>
 <span class="sd">    """</span>
-    <span class="c1"># Distance from generated to training (find nearest training neighbor)</span>
-    <span class="n">d_gt</span> <span class="o">=</span> <span class="n">cosine_distance_matrix</span><span class="p">(</span><span class="n">gen_features</span><span class="p">,</span> <span class="n">train_features</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
-    <span class="n">nn_dist_gt</span><span class="p">,</span> <span class="n">nn_idx_gt</span> <span class="o">=</span> <span class="n">d_gt</span><span class="o">.</span><span class="n">min</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>  <span class="c1"># (N_gen,)</span>
+    <span class="n">nn_dist_gt</span><span class="p">,</span> <span class="n">nn_idx_gt</span> <span class="o">=</span> <span class="n">_nearest_neighbors</span><span class="p">(</span><span class="n">gen_features</span><span class="p">,</span> <span class="n">train_features</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+    <span class="n">nn_dist_tt</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">_nearest_neighbors</span><span class="p">(</span>
+        <span class="n">train_features</span><span class="p">,</span> <span class="n">train_features</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">exclude_self</span><span class="o">=</span><span class="kc">True</span>
+    <span class="p">)</span>
 
-    <span class="c1"># Distance from training to training (excluding self)</span>
-    <span class="n">d_tt</span> <span class="o">=</span> <span class="n">cosine_distance_matrix</span><span class="p">(</span><span class="n">train_features</span><span class="p">,</span> <span class="n">train_features</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
-    <span class="n">d_tt</span><span class="o">.</span><span class="n">fill_diagonal_</span><span class="p">(</span><span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">))</span>
-    <span class="n">nn_dist_tt</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">d_tt</span><span class="o">.</span><span class="n">min</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>  <span class="c1"># (N_train,)</span>
-
-    <span class="c1"># AuthPct: for each generated sample, is its NN training neighbor closer</span>
-    <span class="c1"># to it than that training neighbor's own nearest training neighbor?</span>
-    <span class="c1"># i.e. is the gen "authentic" (further from any training sample than</span>
-    <span class="c1"># training samples are from each other)?</span>
-    <span class="n">nn_train_distances</span> <span class="o">=</span> <span class="n">nn_dist_tt</span><span class="p">[</span><span class="n">nn_idx_gt</span><span class="p">]</span>  <span class="c1"># (N_gen,) — d(NN_train, NN2_train)</span>
-    <span class="n">is_close_to_specific_train</span> <span class="o">=</span> <span class="p">(</span><span class="n">nn_dist_gt</span> <span class="o">&lt;</span> <span class="n">nn_train_distances</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
-    <span class="n">auth_pct</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">is_close_to_specific_train</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">())</span>
+    <span class="c1"># Copy-like: closer to its NN training image than that image is to its own</span>
+    <span class="c1"># nearest other training image.</span>
+    <span class="n">auth_pct</span> <span class="o">=</span> <span class="nb">float</span><span class="p">((</span><span class="n">nn_dist_gt</span> <span class="o">&lt;</span> <span class="n">nn_dist_tt</span><span class="p">[</span><span class="n">nn_idx_gt</span><span class="p">])</span><span class="o">.</span><span class="n">float</span><span class="p">()</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">())</span>
 
     <span class="n">median_gt</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">nn_dist_gt</span><span class="o">.</span><span class="n">median</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">())</span>
     <span class="n">median_tt</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">nn_dist_tt</span><span class="o">.</span><span class="n">median</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">())</span>
@@ -689,8 +705,7 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">    the smallest gen→train distances --- the most likely memorisation</span>
 <span class="sd">    suspects to display in a side-by-side gallery.</span>
 <span class="sd">    """</span>
-    <span class="n">d</span> <span class="o">=</span> <span class="n">cosine_distance_matrix</span><span class="p">(</span><span class="n">gen_features</span><span class="p">,</span> <span class="n">train_features</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
-    <span class="n">nn_dist</span><span class="p">,</span> <span class="n">nn_idx</span> <span class="o">=</span> <span class="n">d</span><span class="o">.</span><span class="n">min</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>  <span class="c1"># (N_gen,)</span>
+    <span class="n">nn_dist</span><span class="p">,</span> <span class="n">nn_idx</span> <span class="o">=</span> <span class="n">_nearest_neighbors</span><span class="p">(</span><span class="n">gen_features</span><span class="p">,</span> <span class="n">train_features</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
     <span class="n">order</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">argsort</span><span class="p">(</span><span class="n">nn_dist</span><span class="p">)[:</span><span class="n">top_k</span><span class="p">]</span>
     <span class="k">return</span> <span class="p">[</span>
         <span class="p">(</span><span class="nb">int</span><span class="p">(</span><span class="n">gen_idx</span><span class="o">.</span><span class="n">item</span><span class="p">()),</span> <span class="nb">int</span><span class="p">(</span><span class="n">nn_idx</span><span class="p">[</span><span class="n">gen_idx</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()),</span> <span class="nb">float</span><span class="p">(</span><span class="n">nn_dist</span><span class="p">[</span><span class="n">gen_idx</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()))</span>

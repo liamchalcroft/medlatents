@@ -552,10 +552,7 @@ window.runMermaid = runMermaid;</script>
         <span class="c1"># Get guidance scale at this progress</span>
         <span class="n">scale</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">guidance_schedule</span><span class="p">(</span><span class="n">progress</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">base_scale</span><span class="p">)</span>
 
-        <span class="c1"># CFG: cond + scale * (cond - uncond)</span>
-        <span class="n">guided_logits</span> <span class="o">=</span> <span class="n">uncond_logits</span> <span class="o">+</span> <span class="n">scale</span> <span class="o">*</span> <span class="p">(</span><span class="n">cond_logits</span> <span class="o">-</span> <span class="n">uncond_logits</span><span class="p">)</span>
-
-        <span class="k">return</span> <span class="n">guided_logits</span></div>
+        <span class="k">return</span> <span class="n">uncond_logits</span> <span class="o">+</span> <span class="n">scale</span> <span class="o">*</span> <span class="p">(</span><span class="n">cond_logits</span> <span class="o">-</span> <span class="n">uncond_logits</span><span class="p">)</span></div>
 </div>
 
 

@@ -482,7 +482,7 @@ window.runMermaid = runMermaid;</script>
 
 <span class="sd">References:</span>
 <span class="sd">- "Improving Discrete Optimisation Via Decoupled Straight-Through Gumbel-Softmax" (arXiv:2410.13331)</span>
-<span class="sd">- "Bridging Discrete and Backpropagation: Straight-Through Estimators" (NeurIPS 2023)</span>
+<span class="sd">- Liu et al., "Bridging Discrete and Backpropagation: Straight-Through and Beyond" (NeurIPS 2023)</span>
 <span class="sd">"""</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
@@ -537,9 +537,7 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        Returns:</span>
 <span class="sd">            samples: [batch, seq_len, vocab_size] one-hot if hard=True, else soft samples</span>
 <span class="sd">        """</span>
-        <span class="c1"># Sample Gumbel noise (use eps=1e-6 for fp16 stability)</span>
-        <span class="n">eps</span> <span class="o">=</span> <span class="mf">1e-6</span>
-        <span class="n">u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand_like</span><span class="p">(</span><span class="n">logits</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="n">eps</span><span class="p">,</span> <span class="mi">1</span> <span class="o">-</span> <span class="n">eps</span><span class="p">)</span>
+        <span class="n">u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand_like</span><span class="p">(</span><span class="n">logits</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="mf">1e-6</span><span class="p">,</span> <span class="mi">1</span> <span class="o">-</span> <span class="mf">1e-6</span><span class="p">)</span>
         <span class="n">gumbel_noise</span> <span class="o">=</span> <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">u</span><span class="p">))</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">training</span><span class="p">:</span>
@@ -571,16 +569,12 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="ReinMax">
 <a class="viewcode-back" href="../../../api/sampling.html#medlatents.sampling.ReinMax">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">ReinMax</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    ReinMax: Second-order accurate straight-through estimator.</span>
+<span class="w">    </span><span class="sd">"""ReinMax straight-through estimator (Liu et al., NeurIPS 2023, Algorithm 2).</span>
 
-<span class="sd">    Provides better gradient estimates than standard ST-Gumbel.</span>
-
-<span class="sd">    Reference: "Bridging Discrete and Backpropagation: Straight-Through...=" (NeurIPS 2023)</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        temperature: Sampling temperature</span>
-<span class="sd">        dim: Dimension to softmax over</span>
+<span class="sd">    The forward value is a one-hot sample D ~ Categorical(softmax(logits)). In</span>
+<span class="sd">    training the gradient is that of ``2 * pi_1 - softmax(logits) / 2`` with</span>
+<span class="sd">    ``pi_1 = (D + softmax(logits / temperature)) / 2``, which is second-order</span>
+<span class="sd">    accurate. In eval mode the hard sample is returned without a surrogate.</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="ReinMax.__init__">
@@ -594,40 +588,17 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="ReinMax.forward">
 <a class="viewcode-back" href="../../../api/sampling.html#medlatents.sampling.ReinMax.forward">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">logits</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Apply ReinMax estimator.</span>
+        <span class="n">u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand_like</span><span class="p">(</span><span class="n">logits</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="mf">1e-6</span><span class="p">,</span> <span class="mi">1</span> <span class="o">-</span> <span class="mf">1e-6</span><span class="p">)</span>
+        <span class="n">index</span> <span class="o">=</span> <span class="p">(</span><span class="n">logits</span> <span class="o">-</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">u</span><span class="p">)))</span><span class="o">.</span><span class="n">argmax</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+        <span class="n">hard_one_hot</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">logits</span><span class="p">)</span><span class="o">.</span><span class="n">scatter_</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">,</span> <span class="n">index</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">training</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">hard_one_hot</span>
 
-<span class="sd">        Args:</span>
-<span class="sd">            logits: [batch, seq_len, vocab_size] unnormalized logits</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            samples: [batch, seq_len, vocab_size]</span>
-<span class="sd">        """</span>
-        <span class="c1"># Sample Gumbel noise (use eps=1e-6 for fp16 stability)</span>
-        <span class="n">eps</span> <span class="o">=</span> <span class="mf">1e-6</span>
-        <span class="n">u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand_like</span><span class="p">(</span><span class="n">logits</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="n">eps</span><span class="p">,</span> <span class="mi">1</span> <span class="o">-</span> <span class="n">eps</span><span class="p">)</span>
-        <span class="n">gumbel_noise</span> <span class="o">=</span> <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">u</span><span class="p">))</span>
-
-        <span class="c1"># Perturbed logits</span>
-        <span class="n">perturbed</span> <span class="o">=</span> <span class="p">(</span><span class="n">logits</span> <span class="o">+</span> <span class="n">gumbel_noise</span><span class="p">)</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">temperature</span>
-
-        <span class="c1"># Soft probabilities</span>
-        <span class="n">soft_probs</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">perturbed</span><span class="p">,</span> <span class="n">dim</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">)</span>
-
-        <span class="c1"># Hard samples</span>
-        <span class="n">index</span> <span class="o">=</span> <span class="n">soft_probs</span><span class="o">.</span><span class="n">max</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)[</span><span class="mi">1</span><span class="p">]</span>
-        <span class="n">hard_one_hot</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">soft_probs</span><span class="p">)</span>
-        <span class="n">hard_one_hot</span><span class="o">.</span><span class="n">scatter_</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">,</span> <span class="n">index</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">)</span>
-
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">training</span><span class="p">:</span>
-            <span class="c1"># ReinMax: second-order correction</span>
-            <span class="n">max_val</span> <span class="o">=</span> <span class="n">perturbed</span><span class="o">.</span><span class="n">max</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
-            <span class="n">log_sum_exp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">logsumexp</span><span class="p">(</span><span class="n">perturbed</span><span class="p">,</span> <span class="n">dim</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-            <span class="n">variance</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">log_sum_exp</span> <span class="o">-</span> <span class="n">max_val</span><span class="p">)</span> <span class="o">-</span> <span class="mf">1.0</span>
-            <span class="n">correction</span> <span class="o">=</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">variance</span> <span class="o">*</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">hard_one_hot</span><span class="p">)</span>
-            <span class="k">return</span> <span class="n">hard_one_hot</span> <span class="o">-</span> <span class="p">(</span><span class="n">soft_probs</span> <span class="o">+</span> <span class="n">correction</span><span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">+</span> <span class="p">(</span><span class="n">soft_probs</span> <span class="o">+</span> <span class="n">correction</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="k">return</span> <span class="n">hard_one_hot</span></div>
+        <span class="n">pi_0</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">)</span>
+        <span class="n">pi_1</span> <span class="o">=</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="p">(</span><span class="n">hard_one_hot</span> <span class="o">+</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">temperature</span><span class="p">,</span> <span class="n">dim</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">))</span>
+        <span class="n">pi_1</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">((</span><span class="n">pi_1</span><span class="o">.</span><span class="n">log</span><span class="p">()</span> <span class="o">-</span> <span class="n">logits</span><span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">+</span> <span class="n">logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">)</span>
+        <span class="n">pi_2</span> <span class="o">=</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="n">pi_1</span> <span class="o">-</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">pi_0</span>
+        <span class="k">return</span> <span class="n">hard_one_hot</span> <span class="o">+</span> <span class="p">(</span><span class="n">pi_2</span> <span class="o">-</span> <span class="n">pi_2</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span></div>
 </div>
 
 

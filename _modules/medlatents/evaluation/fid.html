@@ -474,43 +474,23 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medlatents.evaluation.fid</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""FID-192 utilities with bootstrap CI estimation.</span>
-
-<span class="sd">Two reasons this lives in ``medlatents.evaluation`` rather than as a one-off</span>
-<span class="sd">script:</span>
-
-<span class="sd">  * The fast ``fid_from_features`` (eigendecomposition-based, ~50× faster</span>
-<span class="sd">    than ``scipy.linalg.sqrtm`` on 192-dim covariances) is broadly useful.</span>
-
-<span class="sd">  * Bootstrap CI estimation for FID --- both the "real-vs-real noise floor"</span>
-<span class="sd">    (split a held-out set in two, repeat) and "real-vs-gen estimator CI"</span>
-<span class="sd">    (resample (real_idx, gen_idx) pairs, repeat) --- shows whether a gap</span>
-<span class="sd">    between two FID numbers is larger than the estimator's sampling noise.</span>
-<span class="sd">    Exposing it as a library function lets</span>
-<span class="sd">    users of medlatents reproduce the same uncertainty bound on their own</span>
-<span class="sd">    generators with three lines of code.</span>
+<span></span><span class="sd">"""FID from pre-extracted features, with bootstrap uncertainty estimates.</span>
 
 <span class="sd">Typical usage::</span>
 
 <span class="sd">    from medlatents.evaluation import (</span>
 <span class="sd">        InceptionPool3FeatureExtractor,</span>
-<span class="sd">        fid_from_features,</span>
 <span class="sd">        bootstrap_fid_noise_floor,</span>
 <span class="sd">        bootstrap_fid_real_vs_gen,</span>
+<span class="sd">        fid_from_features,</span>
 <span class="sd">    )</span>
 
 <span class="sd">    extractor = InceptionPool3FeatureExtractor(device="cuda")</span>
 <span class="sd">    real_feats = extractor.extract(real_test_uint8).numpy()</span>
-<span class="sd">    gen_feats  = extractor.extract(generated_uint8).numpy()</span>
+<span class="sd">    gen_feats = extractor.extract(generated_uint8).numpy()</span>
 
-<span class="sd">    # Single FID:</span>
 <span class="sd">    fid = fid_from_features(real_feats, gen_feats)</span>
-
-<span class="sd">    # 95% CI on the FID estimator at a given sample size:</span>
 <span class="sd">    ci = bootstrap_fid_real_vs_gen(real_feats, gen_feats, n=10_000, B=200)</span>
-<span class="sd">    # {'mean': ..., 'p2.5': ..., 'p97.5': ..., 'ci_width_95': ...}</span>
-
-<span class="sd">    # Noise floor of FID at this domain at varying sample sizes:</span>
 <span class="sd">    noise = bootstrap_fid_noise_floor(real_feats, n_per_half=[1000, 5000, 10000])</span>
 <span class="sd">"""</span>
 
@@ -525,16 +505,26 @@ window.runMermaid = runMermaid;</script>
 <span class="n">logger</span> <span class="o">=</span> <span class="n">logging</span><span class="o">.</span><span class="n">getLogger</span><span class="p">(</span><span class="vm">__name__</span><span class="p">)</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_summarise</span><span class="p">(</span><span class="n">fids</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">]:</span>
+    <span class="n">p_lo</span><span class="p">,</span> <span class="n">p_hi</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">percentile</span><span class="p">(</span><span class="n">fids</span><span class="p">,</span> <span class="p">[</span><span class="mf">2.5</span><span class="p">,</span> <span class="mf">97.5</span><span class="p">])</span>
+    <span class="k">return</span> <span class="p">{</span>
+        <span class="s2">"mean"</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">fids</span><span class="o">.</span><span class="n">mean</span><span class="p">()),</span>
+        <span class="s2">"std"</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">fids</span><span class="o">.</span><span class="n">std</span><span class="p">()),</span>
+        <span class="s2">"p2.5"</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">p_lo</span><span class="p">),</span>
+        <span class="s2">"p97.5"</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">p_hi</span><span class="p">),</span>
+        <span class="s2">"ci_width_95"</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">p_hi</span> <span class="o">-</span> <span class="n">p_lo</span><span class="p">),</span>
+    <span class="p">}</span>
+
+
 <div class="viewcode-block" id="fid_from_features">
 <a class="viewcode-back" href="../../../api/evaluation.html#medlatents.evaluation.fid_from_features">[docs]</a>
 <span class="k">def</span><span class="w"> </span><span class="nf">fid_from_features</span><span class="p">(</span><span class="n">real_feats</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">gen_feats</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">ridge</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-6</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Closed-form Fréchet Inception Distance on already-extracted features.</span>
+<span class="w">    </span><span class="sd">"""Frechet distance between Gaussians fitted to two ``(N, D)`` feature sets.</span>
 
-<span class="sd">    Uses the symmetric form</span>
-<span class="sd">    ``tr( (sigma_r sigma_g)^{1/2} ) = sum sqrt eig( sigma_r^{1/2} sigma_g sigma_r^{1/2} )``</span>
-<span class="sd">    computed via two ``eigh`` calls. ~50× faster than ``scipy.linalg.sqrtm``</span>
-<span class="sd">    on the 192-dim covariances used for FID-192 at low resolution, and</span>
-<span class="sd">    numerically more stable (eigenvalues are non-negative by construction).</span>
+<span class="sd">    Covariances use ``ddof=1`` (as pytorch-fid/torchmetrics) plus ``ridge * I``.</span>
+<span class="sd">    The trace of the matrix square root is computed from the symmetric product</span>
+<span class="sd">    ``sigma_r^{1/2} sigma_g sigma_r^{1/2}`` with two ``eigh`` calls, which is</span>
+<span class="sd">    faster and more stable than ``scipy.linalg.sqrtm(sigma_r @ sigma_g)``.</span>
 <span class="sd">    """</span>
     <span class="k">if</span> <span class="n">real_feats</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">2</span> <span class="ow">or</span> <span class="n">gen_feats</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">2</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
@@ -595,15 +585,10 @@ window.runMermaid = runMermaid;</script>
         <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">B</span><span class="p">):</span>
             <span class="n">idx</span> <span class="o">=</span> <span class="n">rng</span><span class="o">.</span><span class="n">permutation</span><span class="p">(</span><span class="n">N</span><span class="p">)[:</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">n</span><span class="p">]</span>
             <span class="n">fids</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">fid_from_features</span><span class="p">(</span><span class="n">features</span><span class="p">[</span><span class="n">idx</span><span class="p">[:</span><span class="n">n</span><span class="p">]],</span> <span class="n">features</span><span class="p">[</span><span class="n">idx</span><span class="p">[</span><span class="n">n</span><span class="p">:]]))</span>
-        <span class="n">fids</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">(</span><span class="n">fids</span><span class="p">)</span>
         <span class="n">out</span><span class="p">[</span><span class="nb">str</span><span class="p">(</span><span class="n">n</span><span class="p">)]</span> <span class="o">=</span> <span class="p">{</span>
             <span class="s2">"n_per_half"</span><span class="p">:</span> <span class="nb">int</span><span class="p">(</span><span class="n">n</span><span class="p">),</span>
             <span class="s2">"B"</span><span class="p">:</span> <span class="nb">int</span><span class="p">(</span><span class="n">B</span><span class="p">),</span>
-            <span class="s2">"mean"</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">fids</span><span class="o">.</span><span class="n">mean</span><span class="p">()),</span>
-            <span class="s2">"std"</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">fids</span><span class="o">.</span><span class="n">std</span><span class="p">()),</span>
-            <span class="s2">"p2.5"</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">percentile</span><span class="p">(</span><span class="n">fids</span><span class="p">,</span> <span class="mf">2.5</span><span class="p">)),</span>
-            <span class="s2">"p97.5"</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">percentile</span><span class="p">(</span><span class="n">fids</span><span class="p">,</span> <span class="mf">97.5</span><span class="p">)),</span>
-            <span class="s2">"ci_width_95"</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">percentile</span><span class="p">(</span><span class="n">fids</span><span class="p">,</span> <span class="mf">97.5</span><span class="p">)</span> <span class="o">-</span> <span class="n">np</span><span class="o">.</span><span class="n">percentile</span><span class="p">(</span><span class="n">fids</span><span class="p">,</span> <span class="mf">2.5</span><span class="p">)),</span>
+            <span class="o">**</span><span class="n">_summarise</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">(</span><span class="n">fids</span><span class="p">)),</span>
             <span class="s2">"time_s"</span><span class="p">:</span> <span class="n">time</span><span class="o">.</span><span class="n">time</span><span class="p">()</span> <span class="o">-</span> <span class="n">t0</span><span class="p">,</span>
         <span class="p">}</span>
         <span class="k">if</span> <span class="n">verbose</span><span class="p">:</span>
@@ -625,14 +610,14 @@ window.runMermaid = runMermaid;</script>
     <span class="n">seed</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">42</span><span class="p">,</span>
     <span class="n">verbose</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""95% CI for FID(real, gen) via paired bootstrap of feature indices.</span>
+<span class="w">    </span><span class="sd">"""Bootstrap distribution of FID(real, gen) at sample size ``n``.</span>
 
-<span class="sd">    For ``B`` reps, sample ``n`` indices with replacement from each of</span>
-<span class="sd">    ``real_feats`` and ``gen_feats``, recompute FID. The resulting</span>
-<span class="sd">    distribution captures the *estimator* uncertainty at the given sample</span>
-<span class="sd">    size, given a fixed underlying generator. It does *not* capture</span>
-<span class="sd">    train-time stochasticity (which requires re-sampling the model itself).</span>
-<span class="sd">    Defaults ``n`` to ``min(len(real_feats), len(gen_feats))``.</span>
+<span class="sd">    Each of ``B`` replicates draws ``n`` rows with replacement from each feature</span>
+<span class="sd">    set and recomputes FID; ``n`` defaults to the smaller set size. This is</span>
+<span class="sd">    estimator uncertainty for a fixed generator, not training-seed variance.</span>
+<span class="sd">    FID is biased upward at finite ``n`` and resampling with replacement adds</span>
+<span class="sd">    to that bias, so the bootstrap ``mean`` sits above ``point`` (the FID of</span>
+<span class="sd">    the full feature sets, also returned).</span>
 <span class="sd">    """</span>
     <span class="n">rng</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">random</span><span class="o">.</span><span class="n">default_rng</span><span class="p">(</span><span class="n">seed</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">n</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
@@ -643,15 +628,11 @@ window.runMermaid = runMermaid;</script>
         <span class="n">r_idx</span> <span class="o">=</span> <span class="n">rng</span><span class="o">.</span><span class="n">choice</span><span class="p">(</span><span class="n">real_feats</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">size</span><span class="o">=</span><span class="n">n</span><span class="p">,</span> <span class="n">replace</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
         <span class="n">g_idx</span> <span class="o">=</span> <span class="n">rng</span><span class="o">.</span><span class="n">choice</span><span class="p">(</span><span class="n">gen_feats</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">size</span><span class="o">=</span><span class="n">n</span><span class="p">,</span> <span class="n">replace</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
         <span class="n">fids</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">fid_from_features</span><span class="p">(</span><span class="n">real_feats</span><span class="p">[</span><span class="n">r_idx</span><span class="p">],</span> <span class="n">gen_feats</span><span class="p">[</span><span class="n">g_idx</span><span class="p">]))</span>
-    <span class="n">fids</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">(</span><span class="n">fids</span><span class="p">)</span>
     <span class="n">out</span> <span class="o">=</span> <span class="p">{</span>
         <span class="s2">"n"</span><span class="p">:</span> <span class="nb">int</span><span class="p">(</span><span class="n">n</span><span class="p">),</span>
         <span class="s2">"B"</span><span class="p">:</span> <span class="nb">int</span><span class="p">(</span><span class="n">B</span><span class="p">),</span>
-        <span class="s2">"mean"</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">fids</span><span class="o">.</span><span class="n">mean</span><span class="p">()),</span>
-        <span class="s2">"std"</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">fids</span><span class="o">.</span><span class="n">std</span><span class="p">()),</span>
-        <span class="s2">"p2.5"</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">percentile</span><span class="p">(</span><span class="n">fids</span><span class="p">,</span> <span class="mf">2.5</span><span class="p">)),</span>
-        <span class="s2">"p97.5"</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">percentile</span><span class="p">(</span><span class="n">fids</span><span class="p">,</span> <span class="mf">97.5</span><span class="p">)),</span>
-        <span class="s2">"ci_width_95"</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">percentile</span><span class="p">(</span><span class="n">fids</span><span class="p">,</span> <span class="mf">97.5</span><span class="p">)</span> <span class="o">-</span> <span class="n">np</span><span class="o">.</span><span class="n">percentile</span><span class="p">(</span><span class="n">fids</span><span class="p">,</span> <span class="mf">2.5</span><span class="p">)),</span>
+        <span class="s2">"point"</span><span class="p">:</span> <span class="n">fid_from_features</span><span class="p">(</span><span class="n">real_feats</span><span class="p">,</span> <span class="n">gen_feats</span><span class="p">),</span>
+        <span class="o">**</span><span class="n">_summarise</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">(</span><span class="n">fids</span><span class="p">)),</span>
         <span class="s2">"time_s"</span><span class="p">:</span> <span class="n">time</span><span class="o">.</span><span class="n">time</span><span class="p">()</span> <span class="o">-</span> <span class="n">t0</span><span class="p">,</span>
     <span class="p">}</span>
     <span class="k">if</span> <span class="n">verbose</span><span class="p">:</span>

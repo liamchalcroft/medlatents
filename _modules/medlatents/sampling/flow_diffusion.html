@@ -487,22 +487,10 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">enum</span><span class="w"> </span><span class="kn">import</span> <span class="n">Enum</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Literal</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">nn</span>
-
-
-<span class="k">class</span><span class="w"> </span><span class="nc">GuidanceType</span><span class="p">(</span><span class="n">Enum</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Type of guidance to apply."""</span>
-
-    <span class="n">ORIGINAL</span> <span class="o">=</span> <span class="s2">"original"</span>  <span class="c1"># Standard CFG</span>
-    <span class="n">REG</span> <span class="o">=</span> <span class="s2">"reg"</span>  <span class="c1"># Rectified Gradient Guidance</span>
-    <span class="n">LINEAR</span> <span class="o">=</span> <span class="s2">"linear"</span>  <span class="c1"># Linear schedule CFG</span>
-    <span class="n">COSINE</span> <span class="o">=</span> <span class="s2">"cosine"</span>  <span class="c1"># Cosine schedule CFG</span>
-    <span class="n">REG_LINEAR</span> <span class="o">=</span> <span class="s2">"reg_linear"</span>  <span class="c1"># REG with linear schedule</span>
-    <span class="n">REG_COSINE</span> <span class="o">=</span> <span class="s2">"reg_cosine"</span>  <span class="c1"># REG with cosine schedule</span>
 
 
 <span class="nd">@dataclass</span>
@@ -934,48 +922,30 @@ window.runMermaid = runMermaid;</script>
     <span class="n">cosine_power</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1.0</span><span class="p">,</span>
     <span class="n">t_max</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1.0</span><span class="p">,</span>
     <span class="n">output_ndim</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">3</span><span class="p">,</span>
+    <span class="n">noise_schedule</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"ddpm"</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""</span>
-<span class="sd">    Compute time-dependent guidance scale.</span>
+<span class="w">    </span><span class="sd">"""Time-dependent guidance scale, broadcast to ``output_ndim`` dims.</span>
 
-<span class="sd">    Args:</span>
-<span class="sd">        t: Current timestep [batch]</span>
-<span class="sd">        guidance_scale: Base/start guidance scale</span>
-<span class="sd">        schedule_type: 'constant', 'linear', or 'cosine'</span>
-<span class="sd">        end_scale: End scale for linear schedule</span>
-<span class="sd">        cosine_power: Power s for cosine schedule</span>
-<span class="sd">        t_max: Maximum timestep value (1.0 for flow, 1000 for DDPM)</span>
-<span class="sd">        output_ndim: Number of dimensions in output tensor (for proper broadcasting)</span>
+<span class="sd">    ``progress`` runs from 0 at the start of sampling to 1 at the end: ``1 - t/t_max``</span>
+<span class="sd">    for DDPM (t counts down from ``t_max``) and ``t`` for flow matching (t counts up).</span>
 
-<span class="sd">    Returns:</span>
-<span class="sd">        Guidance scale tensor [batch, 1, 1, ...] with output_ndim dimensions</span>
+<span class="sd">    - ``constant``: ``guidance_scale``.</span>
+<span class="sd">    - ``linear``: ``guidance_scale`` at the start to ``end_scale`` at the end.</span>
+<span class="sd">    - ``cosine`` (MDT): ``guidance_scale * (1 - cos(pi * progress**cosine_power)) / 2``.</span>
 <span class="sd">    """</span>
-    <span class="c1"># Ensure t is 1D</span>
-    <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
-        <span class="n">t</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">squeeze</span><span class="p">()</span>
+    <span class="n">t</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
+    <span class="n">progress</span> <span class="o">=</span> <span class="n">t</span> <span class="o">/</span> <span class="n">t_max</span> <span class="k">if</span> <span class="n">noise_schedule</span> <span class="o">==</span> <span class="s2">"flow"</span> <span class="k">else</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="n">t</span> <span class="o">/</span> <span class="n">t_max</span>
 
     <span class="k">if</span> <span class="n">schedule_type</span> <span class="o">==</span> <span class="s2">"constant"</span><span class="p">:</span>
         <span class="n">scale</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">guidance_scale</span><span class="p">)</span>
-
     <span class="k">elif</span> <span class="n">schedule_type</span> <span class="o">==</span> <span class="s2">"linear"</span><span class="p">:</span>
-        <span class="c1"># Linear from guidance_scale to end_scale as t goes from t_max to 0</span>
-        <span class="n">k</span> <span class="o">=</span> <span class="p">(</span><span class="n">end_scale</span> <span class="o">-</span> <span class="n">guidance_scale</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="mi">0</span> <span class="o">-</span> <span class="n">t_max</span><span class="p">)</span>
-        <span class="n">scale</span> <span class="o">=</span> <span class="n">t</span> <span class="o">*</span> <span class="n">k</span> <span class="o">+</span> <span class="n">guidance_scale</span>
-
+        <span class="n">scale</span> <span class="o">=</span> <span class="n">guidance_scale</span> <span class="o">+</span> <span class="p">(</span><span class="n">end_scale</span> <span class="o">-</span> <span class="n">guidance_scale</span><span class="p">)</span> <span class="o">*</span> <span class="n">progress</span>
     <span class="k">elif</span> <span class="n">schedule_type</span> <span class="o">==</span> <span class="s2">"cosine"</span><span class="p">:</span>
-        <span class="c1"># Cosine schedule from MDT paper</span>
-        <span class="n">progress</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="n">t</span> <span class="o">/</span> <span class="n">t_max</span>  <span class="c1"># 0 to 1 as sampling progresses</span>
-        <span class="n">scale</span> <span class="o">=</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">torch</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">math</span><span class="o">.</span><span class="n">pi</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">progress</span><span class="p">,</span> <span class="n">cosine_power</span><span class="p">)))</span> <span class="o">*</span> <span class="mf">0.5</span>
-        <span class="n">scale</span> <span class="o">=</span> <span class="n">scale</span> <span class="o">*</span> <span class="n">guidance_scale</span>
-
+        <span class="n">scale</span> <span class="o">=</span> <span class="n">guidance_scale</span> <span class="o">*</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">torch</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">math</span><span class="o">.</span><span class="n">pi</span> <span class="o">*</span> <span class="n">progress</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">cosine_power</span><span class="p">)))</span>
     <span class="k">else</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unknown schedule_type: </span><span class="si">{</span><span class="n">schedule_type</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
-    <span class="c1"># Expand to match output dimensions: [batch] -&gt; [batch, 1, 1, ...]</span>
-    <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">output_ndim</span> <span class="o">-</span> <span class="mi">1</span><span class="p">):</span>
-        <span class="n">scale</span> <span class="o">=</span> <span class="n">scale</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
-
-    <span class="k">return</span> <span class="n">scale</span>
+    <span class="k">return</span> <span class="n">scale</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">*</span><span class="p">([</span><span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="p">(</span><span class="n">output_ndim</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)))</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">sample_with_reg_diffusion</span><span class="p">(</span>
@@ -1072,6 +1042,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">reg_config</span><span class="o">.</span><span class="n">cosine_power</span><span class="p">,</span>
         <span class="n">t_max</span><span class="p">,</span>
         <span class="n">output_ndim</span><span class="o">=</span><span class="n">pred_cond</span><span class="o">.</span><span class="n">ndim</span><span class="p">,</span>
+        <span class="n">noise_schedule</span><span class="o">=</span><span class="n">reg_config</span><span class="o">.</span><span class="n">noise_schedule</span><span class="p">,</span>
     <span class="p">)</span>
 
     <span class="c1"># Apply REG: cond + scale * reg_coeff * (cond - uncond)</span>
@@ -1162,6 +1133,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">reg_config</span><span class="o">.</span><span class="n">cosine_power</span><span class="p">,</span>
         <span class="n">t_max</span><span class="o">=</span><span class="mf">1.0</span><span class="p">,</span>
         <span class="n">output_ndim</span><span class="o">=</span><span class="n">output_cond</span><span class="o">.</span><span class="n">ndim</span><span class="p">,</span>
+        <span class="n">noise_schedule</span><span class="o">=</span><span class="s2">"flow"</span><span class="p">,</span>
     <span class="p">)</span>
 
     <span class="c1"># Apply REG</span>
