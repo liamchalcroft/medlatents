@@ -6,6 +6,56 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-13
+
+### Added
+
+- `medlatents.causal`: flow-based structural causal models over tabular
+  variables (`CausalGraph`, `Variable`, `TabularCodec`, `FlowSCM`), with
+  abduction, interventions, counterfactuals and imputation of missing
+  variables. Categorical and binary-vector noise is abducted by rejection
+  then elliptical slice sampling; two-class variables use a probit threshold
+  mechanism with exact abduction. Variables can carry tiers and edges can be
+  forbidden. Diagnostics: per-variable scores, HSIC noise-parent independence
+  tests (`noise_dependence`) and composition / reversibility checks
+  (`consistency`).
+- `medlatents.phenotypes`: a PyTorch port of SynthSeg 2.0 (`SynthSeg`, robust
+  and standard modes, parcellation, QC), volume markers, shape markers
+  (mid-sagittal plane, midline shift, ventricle and lesion measures) and a
+  tumour-label convention registry. No weights are shipped or downloaded:
+  `convert_synthseg_weights` converts a local FreeSurfer install, whose licence
+  applies (optional extra `phenotypes`, for h5py).
+- `SEDD` (score entropy discrete diffusion, with absorbing and uniform graphs)
+  and `MDLM`.
+- The token dataset loader reads `.jvol` volumes.
+
+### Changed
+
+- Requires medrs 0.3 or later (`.jvol` format version 2) and medtokenizers
+  0.2 or later.
+- `SEDDLoss` and the old discrete-diffusion schedulers are deprecated in
+  favour of `SEDD`.
+
+### Fixed
+
+- Discrete flow matching masks tokens independently (not one draw per
+  sequence), and its Euler solver only resamples positions that are still
+  masked.
+- MaskGIT no longer passes the token mask as an attention mask (queries could
+  only attend to masked positions); its loss and validation use masked
+  positions only; inpainting is fixed.
+- D3PM variational-bound weighting, the strided Gaussian posterior, the BFN
+  accuracy schedule, REG schedules, the CFG call signature, and AR training
+  without a BOS token.
+- Training: EMA updates once per optimiser step, learning-rate units, resume,
+  and no CUDA initialisation at import.
+- Post-training: speculative decoding samples from the target distribution,
+  DPO uses common random numbers, GRPO receives a gradient.
+- The trainers no longer pass wandb's removed `Settings(start_method=...)`,
+  which made tracker start-up fail with wandb 0.31.
+
+Results in the NeurIPS 2026 paper were produced with 0.1.x and are unchanged.
+
 ## [0.1.2] - 2026-09-25
 
 ### Changed
