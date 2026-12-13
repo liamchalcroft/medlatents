@@ -7,7 +7,6 @@ from typing import Literal
 
 import numpy as np
 import torch
-import wandb
 from torch.utils.data import DataLoader, Dataset
 
 from medlatents.common.schedules import get_cosine_schedule_with_warmup
@@ -239,7 +238,6 @@ def get_wandb_init_kwargs(args, checkpoint=None) -> dict:
 
     kwargs = {
         "name": args.name,
-        "settings": wandb.Settings(start_method="fork"),
         "resume": "must" if should_resume else None,
         "id": checkpoint["wandb"] if should_resume and checkpoint else None,
     }

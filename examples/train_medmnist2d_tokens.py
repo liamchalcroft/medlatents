@@ -1103,7 +1103,6 @@ def run_training(trainer: BaseTrainer, args, accelerator: Accelerator) -> None:
                 "wandb": {
                     "entity": args.wandb_entity,
                     "name": args.name,
-                    "settings": wandb.Settings(start_method="fork"),
                 }
             },
         )

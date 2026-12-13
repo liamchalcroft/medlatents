@@ -503,7 +503,6 @@ class DiscreteLatentTrainer:
                 "wandb": {
                     "entity": getattr(self.args, "wandb_entity", None),
                     "name": self.args.name,
-                    "settings": wandb.Settings(start_method="fork"),
                     "resume": "must" if resume_run else None,
                     "id": wandb_id if resume_run else None,
                 }
