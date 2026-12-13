@@ -22,7 +22,7 @@ EPS_DIV = 1e-6  # For safe division x / (y + eps)
 EPS_CLAMP = 1e-6  # For clamping denominators
 EPS_PROB = 1e-6  # For probability clamping (critical for multinomial)
 EPS_TIME = 1e-5  # For timestep boundaries [eps, 1-eps]
-EPS_LAYERNORM = 1e-6  # Standard LayerNorm epsilon (PyTorch default)
+EPS_LAYERNORM = 1e-6  # LayerNorm epsilon (PyTorch's own default is 1e-5)
 
 # Loss computation
 EPS_LOSS = 1e-8  # For loss stability
@@ -242,37 +242,34 @@ def safe_multinomial(
     eps: float = EPS_PROB,
     validate: bool = True,
 ) -> Tensor:
-    """Multinomial sampling with probability validation and clamping.
+    """``torch.multinomial`` over the last dim of an arbitrarily-shaped probability tensor.
 
-    This function ensures probabilities are valid before calling torch.multinomial,
-    which can produce undefined behavior or crashes with invalid inputs.
+    Negative values are clipped to 0 and each row is renormalized; entries with
+    probability 0 (e.g. forbidden tokens) are never sampled.
 
     Args:
-        probs: Probability tensor [..., vocab_size]
-        num_samples: Number of samples per distribution
-        eps: Minimum probability value
-        validate: If True, check for NaN/Inf before sampling
+        probs: Non-negative (possibly unnormalized) weights ``[..., vocab_size]``
+        num_samples: Number of samples per distribution (with replacement if > 1)
+        eps: Rows whose total mass is below ``eps`` are rejected
+        validate: If True, raise on NaN/Inf
 
     Returns:
-        Sampled indices [..., num_samples]
+        Indices of shape ``[...]`` if ``num_samples == 1`` else ``[..., num_samples]``
 
     Raises:
-        ValueError: If probs contains NaN/Inf and validate=True
+        ValueError: If ``probs`` has NaN/Inf (when ``validate``) or a row has no mass.
     """
     if validate:
         validate_finite(probs, "probs for multinomial")
 
-    # Clamp to avoid numerical issues
-    probs = probs.clamp(min=eps)
+    probs = probs.clamp(min=0)
+    row_mass = probs.sum(dim=-1, keepdim=True)
+    if bool((row_mass < eps).any()):
+        raise ValueError("safe_multinomial: at least one distribution has (near-)zero total mass")
+    probs = probs / row_mass
 
-    # Renormalize to ensure they sum to 1
-    probs = probs / probs.sum(dim=-1, keepdim=True).clamp(min=eps)
-
-    # Flatten for multinomial if needed, then reshape back
     original_shape = probs.shape[:-1]
-    vocab_size = probs.shape[-1]
-    flat_probs = probs.reshape(-1, vocab_size)
-
+    flat_probs = probs.reshape(-1, probs.shape[-1])
     samples = torch.multinomial(flat_probs, num_samples, replacement=(num_samples > 1))
 
     if num_samples == 1:

@@ -15,6 +15,8 @@ attached, with a lightweight stub accelerator for the optimization path.
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 import torch.nn as nn
@@ -194,11 +196,15 @@ class TestRFTSelection:
         assert selected[1, 0].item() == 8
 
     def test_default_top_k_is_half_of_num_samples(self):
-        # Exercises the real __init__ default-derivation logic indirectly:
-        # top_k defaults to max(1, num_samples // 2).
         for num_samples, expected in [(8, 4), (5, 2), (1, 1), (2, 1)]:
-            top_k = None or max(1, num_samples // 2)
-            assert top_k == expected
+            trainer = RFTTrainer(
+                TinyTokenModel(8),
+                reward_fn=lambda s: s[:, 0].float(),
+                config=PostTrainingConfig(method="rft", use_ema=False),
+                accelerator=_StubAccelerator(),
+                num_samples_per_prompt=num_samples,
+            )
+            assert trainer.top_k == expected
 
     def test_compute_loss_is_scalar_and_differentiable_maskgit(self):
         torch.manual_seed(0)
@@ -231,6 +237,29 @@ class TestRFTSelection:
         loss = trainer._compute_loss(samples)
         assert torch.isfinite(loss)
         assert loss.requires_grad
+
+    @pytest.mark.parametrize("model_type", ["maskgit", "flow"])
+    def test_compute_loss_cannot_be_solved_by_copying_input(self, model_type):
+        # Regression: the flow loss fed the clean samples to the model (no corruption)
+        # and the maskgit loss scored unmasked positions, so a model that copies its
+        # input got (near) zero loss.
+        vocab = 8
+
+        class Copy(nn.Module):
+            def forward(self, x=None, t=None, mask=None):  # noqa: ANN001
+                visible = F.one_hot(x.clamp(max=vocab - 1), vocab).float() * 50.0
+                return torch.where((x < vocab).unsqueeze(-1), visible, torch.zeros_like(visible))
+
+        torch.manual_seed(0)
+        trainer = _make_rft_trainer(
+            reward_fn=lambda s: s[:, 0].float(),
+            model=Copy(),
+            vocab_size=vocab,
+            model_type=model_type,
+        )
+        samples = torch.randint(0, vocab, (16, 32))
+        loss = trainer._compute_loss(samples)
+        assert loss.item() == pytest.approx(math.log(vocab), rel=1e-4)
 
     def test_train_step_runs_and_advances_global_step(self):
         torch.manual_seed(0)
@@ -327,11 +356,8 @@ def _make_spin_trainer(*, model, vocab_size=8, model_type="flow", config=None):
     trainer.ema = None
     trainer.global_step = 0
     trainer.iteration = 0
-    trainer.dpo_loss = DPOLoss(
-        beta=trainer.config.beta,
-        loss_type=trainer.config.loss_type,
-        reference_free=True,
-    )
+    trainer.dpo_loss = DPOLoss(beta=trainer.config.beta, loss_type=trainer.config.loss_type)
+    trainer.opponent = None
     return trainer
 
 
@@ -387,6 +413,52 @@ class TestSPINLogProbsAndStep:
         trainer.train_step(real)
         for b, p in zip(before, model.parameters()):
             torch.testing.assert_close(b, p.detach())
+
+
+class TestSPINOpponent:
+    """SPIN compares the model against a frozen copy of itself (Chen et al., 2024)."""
+
+    @pytest.mark.parametrize("model_type", ["flow", "maskgit"])
+    def test_first_step_loss_is_log2(self, model_type):
+        # Regression: SPIN ran DPO reference-free, so the implicit reward was the raw
+        # log-likelihood. With the opponent as reference, model == opponent at the
+        # start of an iteration, so every implicit reward is 0 and the loss is log 2.
+        torch.manual_seed(0)
+        vocab = 8
+        model = TinyTokenModel(vocab)
+        trainer = _make_spin_trainer(model=model, vocab_size=vocab, model_type=model_type)
+        trainer.optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
+        metrics = trainer.train_step(torch.randint(0, vocab, (4, 6)))
+        assert metrics["loss"] == pytest.approx(math.log(2.0), abs=1e-5)
+
+    def test_opponent_is_frozen_copy(self):
+        torch.manual_seed(0)
+        vocab = 8
+        model = TinyTokenModel(vocab)
+        trainer = _make_spin_trainer(model=model, vocab_size=vocab, model_type="flow")
+        trainer.optimizer = torch.optim.SGD(model.parameters(), lr=1.0)
+        trainer.refresh_opponent()
+        opp_before = [p.detach().clone() for p in trainer.opponent.parameters()]
+        assert trainer.opponent is not model
+        assert all(not p.requires_grad for p in trainer.opponent.parameters())
+
+        for _ in range(2):
+            trainer.train_step(torch.randint(0, vocab, (4, 6)))
+        assert all(torch.equal(a, b) for a, b in zip(opp_before, trainer.opponent.parameters()))
+        assert any(not torch.equal(a, b) for a, b in zip(opp_before, model.parameters())), (
+            "model should have moved away from the opponent"
+        )
+
+    def test_maskgit_generation_unmasks_everything(self):
+        # Regression: the fallback sampler unmasked one position per step, leaving
+        # mask tokens in samples whenever seq_len > num_generation_steps.
+        torch.manual_seed(0)
+        vocab = 8
+        trainer = _make_spin_trainer(
+            model=TinyTokenModel(vocab), vocab_size=vocab, model_type="maskgit"
+        )
+        samples = trainer._generate_samples(3, 10)
+        assert (samples < vocab).all()
 
 
 class TestSPINIterativeLoop:

@@ -1,106 +1,82 @@
-"""Tests for common utilities in medlatents.common."""
+"""Tests for medlatents.common (LR schedule and flow-matching timestep samplers)."""
+
+import math
 
 import pytest
 import torch
 
-from medlatents.common.schedules import (
-    get_cosine_schedule_with_warmup,
-)
+from medlatents.common.schedules import get_cosine_schedule_with_warmup
 from medlatents.common.time import (
-    get_timestep_sampler,
-    sample_timesteps_logit_normal,
-    sample_timesteps_u_shaped,
-    sample_timesteps_uniform,
+    get_timestep_sampler_flow,
+    sample_timesteps_logit_normal_flow,
+    sample_timesteps_u_shaped_flow,
     sample_timesteps_uniform_shifted,
 )
 
-# =============================================================================
-# SCHEDULE TESTS
-# =============================================================================
-
 
 class TestCosineScheduleWithWarmup:
-    """Tests for get_cosine_schedule_with_warmup function."""
+    def test_warmup_is_linear_from_zero(self):
+        assert get_cosine_schedule_with_warmup(0, 100, 1000, 1e-4, 0) == 0.0
+        assert get_cosine_schedule_with_warmup(50, 100, 1000, 1e-4, 0) == pytest.approx(5e-5)
+        assert get_cosine_schedule_with_warmup(100, 100, 1000, 1e-4, 0) == pytest.approx(1e-4)
 
-    def test_warmup_linear_increase(self):
-        """During warmup, LR should increase linearly from 0 to max."""
-        max_lr = 1e-4
-        warmup_steps = 100
-        total_steps = 1000
+    def test_cosine_midpoint_and_end(self):
+        max_lr, min_lr = 1e-4, 1e-6
+        mid = get_cosine_schedule_with_warmup(550, 100, 1000, max_lr, min_lr)
+        assert mid == pytest.approx(min_lr + 0.5 * (max_lr - min_lr))
+        end = get_cosine_schedule_with_warmup(1000, 100, 1000, max_lr, min_lr)
+        assert end == pytest.approx(min_lr)
 
-        # At step 0
-        lr_0 = get_cosine_schedule_with_warmup(0, warmup_steps, total_steps, max_lr, 0)
-        assert lr_0 == 0.0
+    def test_stays_at_min_lr_past_total_steps(self):
+        """Regression: past total_steps the cosine used to climb back up to max_lr."""
+        max_lr, min_lr = 1.0, 0.1
+        for step in (1000, 1200, 1500, 1900, 5000):
+            assert get_cosine_schedule_with_warmup(step, 100, 1000, max_lr, min_lr) == (
+                pytest.approx(min_lr)
+            )
 
-        # At half warmup
-        lr_half = get_cosine_schedule_with_warmup(50, warmup_steps, total_steps, max_lr, 0)
-        assert abs(lr_half - max_lr * 0.5) < 1e-10
+    def test_monotone_after_warmup(self):
+        lrs = [get_cosine_schedule_with_warmup(s, 10, 100, 1.0, 0.0) for s in range(10, 150)]
+        assert all(a >= b for a, b in zip(lrs, lrs[1:], strict=False))
 
-        # At end of warmup
-        lr_end = get_cosine_schedule_with_warmup(warmup_steps, warmup_steps, total_steps, max_lr, 0)
-        assert abs(lr_end - max_lr) < 1e-10
-
-    def test_cosine_decay_after_warmup(self):
-        """After warmup, LR should decay following cosine schedule."""
-        max_lr = 1e-4
-        min_lr = 1e-6
-        warmup_steps = 100
-        total_steps = 1000
-
-        # At end of warmup should be max_lr
-        lr_warmup_end = get_cosine_schedule_with_warmup(
-            warmup_steps, warmup_steps, total_steps, max_lr, min_lr
-        )
-        assert abs(lr_warmup_end - max_lr) < 1e-10
-
-        # At end of training should be close to min_lr
-        lr_final = get_cosine_schedule_with_warmup(
-            total_steps - 1, warmup_steps, total_steps, max_lr, min_lr
-        )
-        # Allow some tolerance for cosine
-        assert abs(lr_final - min_lr) < 1e-6
-
-    def test_warmup_equals_total_returns_max(self):
-        """When warmup_steps == total_steps, should return max_lr."""
-        max_lr = 1e-4
-        lr = get_cosine_schedule_with_warmup(50, 100, 100, max_lr, 1e-6)
-        assert lr == max_lr
+    def test_warmup_ge_total_is_constant(self):
+        assert get_cosine_schedule_with_warmup(50, 100, 100, 1e-4, 1e-6) == 1e-4
 
 
-# =============================================================================
-# TIME/TIMESTEP TESTS
-# =============================================================================
+class TestFlowTimestepSamplers:
+    def test_uniform_shifted_avoids_boundaries(self):
+        t = sample_timesteps_uniform_shifted(1000, eps=1e-3)
+        assert t.shape == (1000,)
+        assert torch.all(t >= 1e-3) and torch.all(t <= 1 - 1e-3)
 
+    @pytest.mark.parametrize("concentration", [0.5, 0.75])
+    def test_u_shaped_puts_more_mass_at_edges(self, concentration):
+        torch.manual_seed(0)
+        t = sample_timesteps_u_shaped_flow(20000, concentration=concentration)
+        assert torch.all(t > 0) and torch.all(t < 1)
+        edges = ((t < 0.1) | (t > 0.9)).float().mean().item()
+        middle = ((t > 0.45) & (t < 0.55)).float().mean().item()
+        # Uniform would give edges=0.2, middle=0.1; a U-shape must beat both.
+        assert edges > 0.2 and middle < 0.1
 
-class TestTimestepSampling:
-    """Tests for timestep sampling functions."""
+    def test_arcsine_matches_beta_half_mean_and_variance(self):
+        torch.manual_seed(0)
+        t = sample_timesteps_u_shaped_flow(50000, concentration=0.5)
+        # Beta(0.5, 0.5): mean 1/2, variance 1/8.
+        assert t.mean().item() == pytest.approx(0.5, abs=0.01)
+        assert t.var().item() == pytest.approx(1 / 8, abs=0.01)
 
-    def test_uniform_timesteps_in_range(self):
-        """Uniform timesteps should be in [0, 1]."""
-        t = sample_timesteps_uniform(100, device=None)
-        assert torch.all(t >= 0) and torch.all(t <= 1)
+    def test_logit_normal_median_is_sigmoid_loc(self):
+        torch.manual_seed(0)
+        t = sample_timesteps_logit_normal_flow(20000, loc=1.0, scale=0.5)
+        assert t.median().item() == pytest.approx(1 / (1 + math.exp(-1.0)), abs=0.01)
+
+    def test_factory_forwards_kwargs(self):
+        sampler = get_timestep_sampler_flow("uniform", eps=0.25)
+        t = sampler(100)
         assert t.shape == (100,)
+        assert torch.all(t >= 0.25) and torch.all(t <= 0.75)
 
-    def test_uniform_shifted_timesteps_avoid_boundaries(self):
-        """Uniform shifted timesteps should avoid exact 0 and 1."""
-        t = sample_timesteps_uniform_shifted(100, eps=1e-3, device=None)
-        assert torch.all(t > 1e-3) and torch.all(t < 1 - 1e-3)
-
-    def test_u_shaped_timesteps_in_range(self):
-        """U-shaped timesteps should be in [0, 1]."""
-        t = sample_timesteps_u_shaped(100, concentration=2.0, device=None)
-        assert torch.all(t >= 0) and torch.all(t <= 1)
-
-    def test_logit_normal_timesteps_in_range(self):
-        """Logit-normal timesteps should be in [0, 1]."""
-        t = sample_timesteps_logit_normal(100, mean=0.0, std=1.0, device=None)
-        assert torch.all(t >= 0) and torch.all(t <= 1)
-
-    def test_get_timestep_sampler(self):
-        """Factory function should return correct sampler."""
-        sampler = get_timestep_sampler("uniform")
-        t = sampler(10, None)
-        assert t.shape == (10,)
-
-        with pytest.raises(ValueError):
-            get_timestep_sampler("unknown")
+    def test_factory_rejects_unknown(self):
+        with pytest.raises(ValueError, match="Unknown strategy"):
+            get_timestep_sampler_flow("unknown")

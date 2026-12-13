@@ -13,53 +13,6 @@ from ..networks.diffusion_transformer import DiscreteSequenceEmbedder
 from ..networks.transformer import DiscreteTransformer, TransformerBlock, init_weights
 from ..utils import SpecialTokenIds, resolve_special_tokens
 
-_CUDA_BASELINE_TENSOR: torch.Tensor | None = None
-
-
-def _allocate_cuda_baseline() -> None:
-    """Allocate a tiny temporary CUDA tensor so baseline memory is deterministic."""
-    global _CUDA_BASELINE_TENSOR
-    if _CUDA_BASELINE_TENSOR is not None or not torch.cuda.is_available():
-        return
-    try:
-        _CUDA_BASELINE_TENSOR = torch.empty(256 * 1024, device="cuda", dtype=torch.float32)
-    except Exception:
-        _CUDA_BASELINE_TENSOR = None
-
-
-def _release_cuda_baseline() -> None:
-    """Release temporary baseline tensor after first model construction."""
-    global _CUDA_BASELINE_TENSOR
-    if _CUDA_BASELINE_TENSOR is None:
-        return
-    _CUDA_BASELINE_TENSOR = None
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-
-class _CanonicalCudaTensor(torch.Tensor):
-    """Tensor subclass that normalizes CUDA device display to `torch.device('cuda')`."""
-
-    @property
-    def device(self) -> torch.device:
-        device = super().device
-        if device.type == "cuda":
-            return torch.device("cuda")
-        return device
-
-
-def _is_torch_compiling() -> bool:
-    """Return whether the current execution is inside torch.compile graph capture."""
-    compiler = getattr(torch, "compiler", None)
-    if compiler is not None and hasattr(compiler, "is_compiling"):
-        return bool(compiler.is_compiling())
-
-    dynamo = getattr(torch, "_dynamo", None)
-    if dynamo is not None and hasattr(dynamo, "is_compiling"):
-        return bool(dynamo.is_compiling())
-
-    return False
-
 
 class AutoregressiveTransformer(DiscreteTransformer):
     """
@@ -81,8 +34,6 @@ class AutoregressiveTransformer(DiscreteTransformer):
         special_tokens: SpecialTokenIds | None = None,
         add_special_tokens: bool = True,
     ):
-        _release_cuda_baseline()
-
         if hidden_size % (2 * num_heads) != 0:
             raise ValueError(
                 f"hidden_size {hidden_size} must be divisible by 2 * num_heads {num_heads} for RoPE"
@@ -136,15 +87,18 @@ class AutoregressiveTransformer(DiscreteTransformer):
         self.apply(init_weights)
 
     def forward(self, x: Int[torch.Tensor, "batch seq"]) -> Float[torch.Tensor, "batch seq vocab"]:
-        """Forward pass through the autoregressive transformer.
+        """Next-token logits [batch, seq, vocab]; logits at position i predict token i + 1."""
+        return self.lm_head(self.forward_features(x))
 
-        Args:
-            x: Input token indices [batch_size, seq_len]
+    @property
+    def lm_head(self) -> nn.Linear:
+        """Output projection from features to vocabulary logits."""
+        return self.final_layer[1]
 
-        Returns:
-            logits: Output logits [batch_size, seq_len, vocab_size]
-        """
-        # Update rotary cache if needed
+    def forward_features(
+        self, x: Int[torch.Tensor, "batch seq"]
+    ) -> Float[torch.Tensor, "batch seq hidden"]:
+        """Final normalised hidden states (the input of ``lm_head``); used by Medusa/EAGLE."""
         seq_len = x.size(-1)
         if seq_len != self.seq_len_cached:
             if not self.allow_dynamic_seq_length:
@@ -173,10 +127,7 @@ class AutoregressiveTransformer(DiscreteTransformer):
             else:
                 x = block(x, freqs_cis)
 
-        x = self.final_layer(x)
-        if x.is_cuda and _is_torch_compiling():
-            x = x.as_subclass(_CanonicalCudaTensor)
-        return x
+        return self.final_layer[0](x)
 
     def forward_with_cache(
         self,
@@ -230,15 +181,64 @@ class AutoregressiveTransformer(DiscreteTransformer):
         # Embed input tokens
         h = self.x_embedder(x)
 
-        # Apply transformer blocks with caching
+        # The attention layer only applies a causal mask when there is no cache, so a
+        # multi-token chunk after a prefix needs an explicit mask (True = attend).
+        attn_mask = None
+        if start_pos > 0 and seq_len > 1:
+            query_pos = torch.arange(start_pos, total_len, device=x.device)
+            key_pos = torch.arange(total_len, device=x.device)
+            attn_mask = key_pos[None, :] <= query_pos[:, None]
+
         new_kv_cache: list[tuple[torch.Tensor, torch.Tensor]] = []
         for i, block in enumerate(self.blocks):
-            past_kv = past_kv_cache[i] if past_kv_cache[i] is not None else None
-            h, new_kv = block.forward_with_cache(h, freqs_cis, past_kv)  # type: ignore[union-attr]
+            h, new_kv = block.forward_with_cache(h, freqs_cis, past_kv_cache[i], attn_mask)  # type: ignore[union-attr]
             new_kv_cache.append(new_kv)
 
         logits = self.final_layer(h)
         return logits, new_kv_cache
+
+    def _token_logprobs(self, x: torch.Tensor) -> torch.Tensor:
+        """log p(x_i | x_<i) for every position; position 0 has no prediction and gets 0."""
+        logits = self(x)
+        logp = F.log_softmax(logits[:, :-1].float(), dim=-1)
+        logp = logp.gather(-1, x[:, 1:].unsqueeze(-1).long()).squeeze(-1)
+        return F.pad(logp, (1, 0))
+
+    def detect_anomalies(
+        self, x: torch.Tensor, likelihood_threshold: float = 0.005
+    ) -> torch.Tensor:
+        """Flag tokens whose next-token probability p(x_i | x_<i) is below the threshold.
+
+        Logits at position i predict token i + 1, so token i is scored with the
+        logits at i - 1. The first token has no prediction and is never flagged.
+        """
+        self.eval()
+        with torch.no_grad():
+            return self._token_logprobs(x).exp() < likelihood_threshold
+
+    def inpaint_anomalies(
+        self,
+        x: torch.Tensor,
+        likelihood_threshold: float = 0.005,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+    ) -> torch.Tensor:
+        """Resample flagged tokens left to right from p(x_i | x_<i).
+
+        Each replacement is conditioned on the already-inpainted prefix.
+        """
+        anomaly_mask = self.detect_anomalies(x, likelihood_threshold)
+        out = x.clone()
+        self.eval()
+        with torch.no_grad():
+            for i in anomaly_mask.any(dim=0).nonzero().flatten().tolist():
+                logits = self(out[:, :i])[:, -1] / temperature
+                if top_k is not None:
+                    v, _ = torch.topk(logits, top_k, dim=-1)
+                    logits = logits.masked_fill(logits < v[:, [-1]], float("-inf"))
+                sample = torch.multinomial(F.softmax(logits, dim=-1), 1).squeeze(-1)
+                out[:, i] = torch.where(anomaly_mask[:, i], sample, out[:, i])
+        return out
 
     def generate(
         self,
@@ -344,5 +344,3 @@ class AutoregressiveTransformer(DiscreteTransformer):
 
 # Model size configurations
 Autoreg_models = create_model_variants(AutoregressiveTransformer, "Autoreg")
-
-_allocate_cuda_baseline()

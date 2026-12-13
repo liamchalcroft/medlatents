@@ -1,16 +1,11 @@
-"""Distributed training utilities with DDP and FSDP support.
-
-Provides easy-to-use wrappers for:
-- DistributedDataParallel (DDP) for multi-GPU training
-- FullyShardedDataParallel (FSDP) for memory-efficient large model training
-- Automatic mixed precision integration
-- Gradient accumulation helpers
-"""
+"""Plain-PyTorch distributed helpers (DDP/FSDP wrapping, gradient accumulation,
+collectives). The medlatents trainers use ``accelerate`` instead; these are for
+custom training loops."""
 
 from __future__ import annotations
 
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -35,7 +30,7 @@ class DistributedConfig:
         master_port: Master node port
         use_fsdp: Use FSDP instead of DDP
         fsdp_sharding_strategy: FSDP sharding strategy
-        mixed_precision: Mixed precision dtype ('fp16', 'bf16', or None)
+        mixed_precision: FSDP mixed precision dtype ('fp16', 'bf16', or None)
     """
 
     backend: str = "nccl"
@@ -47,13 +42,13 @@ class DistributedConfig:
     use_fsdp: bool = False
     fsdp_sharding_strategy: str = "full"  # 'full', 'shard_grad_op', 'no_shard'
     mixed_precision: str | None = "bf16"
-    gradient_checkpointing: bool = True
 
     @classmethod
     def from_env(cls) -> "DistributedConfig":
         """Create config from environment variables (set by torchrun)."""
+        default_backend = "nccl" if torch.cuda.is_available() else "gloo"
         return cls(
-            backend=os.environ.get("DIST_BACKEND", "nccl"),
+            backend=os.environ.get("DIST_BACKEND", default_backend),
             world_size=int(os.environ.get("WORLD_SIZE", 1)),
             rank=int(os.environ.get("RANK", 0)),
             local_rank=int(os.environ.get("LOCAL_RANK", 0)),
@@ -87,21 +82,19 @@ def setup_distributed(config: DistributedConfig | None = None) -> DistributedCon
     if not config.is_distributed:
         return config
 
-    # Set environment variables
     os.environ["MASTER_ADDR"] = config.master_addr
     os.environ["MASTER_PORT"] = config.master_port
 
-    # Initialize process group
+    # Bind the device before creating the NCCL communicator.
+    if torch.cuda.is_available():
+        torch.cuda.set_device(config.local_rank)
+
     if not dist.is_initialized():
         dist.init_process_group(
             backend=config.backend,
             world_size=config.world_size,
             rank=config.rank,
         )
-
-    # Set device
-    if torch.cuda.is_available():
-        torch.cuda.set_device(config.local_rank)
 
     return config
 
@@ -208,7 +201,7 @@ def wrap_model_fsdp(
         mixed_precision=mp_policy,
         cpu_offload=cpu_offload_config,
         auto_wrap_policy=auto_wrap_policy,
-        device_id=config.local_rank,
+        device_id=config.local_rank if torch.cuda.is_available() else None,
     )
 
 
@@ -255,26 +248,25 @@ def sync_gradients(model: nn.Module, sync: bool = True) -> Iterator[None]:
                 optimizer.step()
                 optimizer.zero_grad()
     """
-    if isinstance(model, nn.parallel.DistributedDataParallel):
-        with model.no_sync() if not sync else contextmanager(lambda: (yield))():
-            yield
-    else:
+    skip_sync = not sync and hasattr(model, "no_sync")  # DDP and FSDP
+    with model.no_sync() if skip_sync else nullcontext():  # type: ignore[operator]
         yield
 
 
 class GradientAccumulator:
-    """Helper for gradient accumulation with DDP sync control.
+    """Gradient accumulation with DDP/FSDP sync control.
 
-    Automatically handles gradient synchronization, accumulation,
-    and optimizer stepping.
+    Call :meth:`backward` (not ``loss.backward()``) inside :meth:`accumulate`:
+    it divides the loss by ``steps`` so the accumulated gradient is the mean
+    over micro-batches, and applies the AMP ``scaler`` if one is given. The
+    optimizer step (with optional clipping) runs on every ``steps``-th call.
 
     Usage:
         accumulator = GradientAccumulator(model, optimizer, steps=4)
 
         for batch in loader:
             with accumulator.accumulate():
-                loss = model(batch)
-                loss.backward()
+                accumulator.backward(compute_loss(model, batch))
     """
 
     def __init__(
@@ -283,17 +275,19 @@ class GradientAccumulator:
         optimizer: torch.optim.Optimizer,
         steps: int = 1,
         max_grad_norm: float | None = None,
-        scaler: torch.cuda.amp.GradScaler | None = None,
+        scaler: torch.amp.GradScaler | None = None,
     ):
         """Initialize gradient accumulator.
 
         Args:
             model: Model (may be DDP/FSDP wrapped)
             optimizer: Optimizer
-            steps: Number of accumulation steps
+            steps: Number of micro-batches per optimizer step
             max_grad_norm: Gradient clipping threshold
-            scaler: AMP grad scaler (for mixed precision)
+            scaler: AMP grad scaler (for fp16 mixed precision)
         """
+        if steps < 1:
+            raise ValueError(f"steps must be >= 1, got {steps}")
         self.model = model
         self.optimizer = optimizer
         self.steps = steps
@@ -304,10 +298,10 @@ class GradientAccumulator:
 
     @contextmanager
     def accumulate(self) -> Iterator[bool]:
-        """Context manager for a single accumulation step.
+        """Context manager for one micro-batch.
 
         Yields:
-            bool: Whether this step should trigger an optimizer update
+            bool: Whether this micro-batch triggers an optimizer update
         """
         self._step_count += 1
         should_sync = self._step_count >= self.steps
@@ -319,44 +313,52 @@ class GradientAccumulator:
             self._do_step()
             self._step_count = 0
 
+    def backward(self, loss: torch.Tensor) -> None:
+        """Backpropagate ``loss / steps`` (through the scaler if present)."""
+        loss = loss / self.steps
+        if self.scaler is not None:
+            loss = self.scaler.scale(loss)
+        loss.backward()
+
+    def _clip(self) -> None:
+        if self.max_grad_norm is None:
+            return
+        if hasattr(self.model, "clip_grad_norm_"):  # FSDP must clip across shards
+            self.model.clip_grad_norm_(self.max_grad_norm)  # type: ignore[operator]
+        else:
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+
     def _do_step(self) -> None:
-        """Perform optimizer step with optional gradient clipping."""
+        """Optimizer step with optional unscale + clipping."""
         if self.scaler is not None:
             if self.max_grad_norm is not None:
                 self.scaler.unscale_(self.optimizer)
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+            self._clip()
             self.scaler.step(self.optimizer)
             self.scaler.update()
         else:
-            if self.max_grad_norm is not None:
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+            self._clip()
             self.optimizer.step()
 
         self.optimizer.zero_grad(set_to_none=True)
 
     @property
     def is_sync_step(self) -> bool:
-        """Whether current step will trigger synchronization."""
+        """Whether the next micro-batch will trigger an optimizer update."""
         return (self._step_count + 1) >= self.steps
 
 
 def all_reduce_mean(tensor: torch.Tensor) -> torch.Tensor:
-    """All-reduce tensor and compute mean across processes.
+    """Return the mean of ``tensor`` across processes (the input is not modified).
 
-    Useful for aggregating loss values across distributed processes.
-
-    Args:
-        tensor: Input tensor (will be modified in-place)
-
-    Returns:
-        Reduced tensor (averaged across all processes)
+    Returns ``tensor`` itself when torch.distributed is not initialized.
     """
     if not dist.is_initialized():
         return tensor
 
-    dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
-    tensor = tensor / dist.get_world_size()
-    return tensor
+    reduced = tensor.clone()
+    dist.all_reduce(reduced, op=dist.ReduceOp.SUM)
+    return reduced / dist.get_world_size()
 
 
 def broadcast_object(obj: Any, src: int = 0) -> Any:

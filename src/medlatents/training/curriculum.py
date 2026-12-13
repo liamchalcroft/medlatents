@@ -261,10 +261,10 @@ class MaskingRatioCurriculum(CurriculumScheduler):
 
 
 class NoiseLevelCurriculum(CurriculumScheduler):
-    """Curriculum that adjusts noise level for diffusion training.
+    """Curriculum on the maximum diffusion timestep.
 
-    For diffusion models, can start with higher noise levels (easier denoising)
-    and progress to full noise schedule.
+    Training starts on timesteps ``< start_t_max * num_timesteps`` (the lower,
+    less noisy part of the schedule) and widens to ``end_t_max``.
 
     Args:
         start_t_max: Initial maximum timestep (fraction of full schedule)
@@ -307,7 +307,7 @@ class NoiseLevelCurriculum(CurriculumScheduler):
             device: Device for tensor
 
         Returns:
-            Timesteps [batch_size] in range [0, max_t]
+            Integer timesteps [batch_size] in ``[0, max_t)``
         """
         t_max_frac = self.get_value()
         max_t = int(num_timesteps * t_max_frac)
@@ -384,17 +384,8 @@ class TokenDifficultyCurriculum(CurriculumScheduler):
         Returns:
             Filtered targets
         """
-        active_tokens = self.get_active_tokens()
-        active_set = set(active_tokens.tolist())
-
-        filtered = targets.clone()
-        mask = torch.tensor(
-            [[t.item() not in active_set for t in row] for row in targets],
-            device=targets.device,
-        )
-        filtered[mask] = ignore_index
-
-        return filtered
+        active = self.get_active_tokens().to(targets.device)
+        return targets.masked_fill(~torch.isin(targets, active), ignore_index)
 
 
 class MultiScaleCurriculum(CurriculumScheduler):
@@ -404,9 +395,9 @@ class MultiScaleCurriculum(CurriculumScheduler):
     and progressively increase.
 
     Args:
-        scales: List of scales (e.g., [0.25, 0.5, 1.0])
-        steps_per_scale: Steps at each scale, or total_steps / len(scales)
-        blend_steps: Steps to blend between scales
+        scales: Scales to step through in increasing order (e.g. [0.25, 0.5, 1.0])
+        total_steps: Total training steps
+        steps_per_scale: Steps at each scale (default ``total_steps // len(scales)``)
     """
 
     def __init__(
@@ -414,21 +405,14 @@ class MultiScaleCurriculum(CurriculumScheduler):
         scales: list[float],
         total_steps: int,
         steps_per_scale: int | None = None,
-        blend_steps: int = 1000,
     ):
         self.scales = sorted(scales)
         self.total_steps = total_steps
-        self.blend_steps = blend_steps
+        self.steps_per_scale = max(1, steps_per_scale or total_steps // len(scales))
 
-        if steps_per_scale is None:
-            self.steps_per_scale = total_steps // len(scales)
-        else:
-            self.steps_per_scale = steps_per_scale
-
-        # Use linear config for underlying progress
         config = CurriculumConfig(
-            start_value=scales[0],
-            end_value=scales[-1],
+            start_value=self.scales[0],
+            end_value=self.scales[-1],
             total_steps=total_steps,
             schedule=CurriculumSchedule.STEP,
         )

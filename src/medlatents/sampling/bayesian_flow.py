@@ -27,11 +27,10 @@ def _ensure_finite_positive(value: float, name: str) -> None:
         raise ValueError(f"{name} must be finite and > 0, got {value}")
 
 
-def _ensure_probability(value: float, name: str, *, strict: bool = True) -> None:
+def _ensure_probability(value: float, name: str) -> None:
     if not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be a float, got {type(value)}")
-    lo, hi = (0.0, 1.0) if strict else (-1e-6, 1.0 + 1e-6)
-    if not (lo < value <= hi):
+    if not (0.0 < value <= 1.0):
         raise ValueError(f"{name} must be in (0, 1], got {value}")
 
 
@@ -48,6 +47,7 @@ def sample_bayesian_flow(
     null_condition: torch.Tensor | None = None,
     **model_kwargs,
 ) -> Int[torch.Tensor, "batch seq"]:
+    """Validate arguments and call :meth:`BayesianFlowTransformer.sample`."""
     _ensure_positive_int(batch_size, "batch_size")
     _ensure_positive_int(seq_len, "seq_len")
     if num_steps is not None:
@@ -57,85 +57,16 @@ def sample_bayesian_flow(
         if not isinstance(guidance_scale, (int, float)) or not math.isfinite(guidance_scale):
             raise ValueError(f"guidance_scale must be finite, got {guidance_scale}")
 
-    if temperature_schedule is not None:
-        return _sample_with_temperature_schedule(
-            model,
-            (batch_size, seq_len),
-            num_steps or model.num_steps,
-            temperature_schedule,
-            condition=condition,
-            guidance_scale=guidance_scale,
-            null_condition=null_condition,
-            **model_kwargs,
-        )
-
     return model.sample(
         (batch_size, seq_len),
         num_steps=num_steps,
         temperature=temperature,
+        temperature_schedule=temperature_schedule,
         condition=condition,
         guidance_scale=guidance_scale,
         null_condition=null_condition,
         **model_kwargs,
     )
-
-
-@torch.no_grad()
-def _sample_with_temperature_schedule(
-    model: BayesianFlowTransformer,
-    shape: tuple[int, int],
-    num_steps: int,
-    temperature_schedule: Callable[[int, int], float],
-    *,
-    condition: torch.Tensor | None = None,
-    guidance_scale: float | None = None,
-    null_condition: torch.Tensor | None = None,
-    **model_kwargs,
-) -> Int[torch.Tensor, "batch seq"]:
-    batch_size, seq_len = shape
-    device = model.device
-
-    params = model.get_prior_params(batch_size, seq_len)
-
-    for i in range(num_steps):
-        temp = temperature_schedule(i, num_steps)
-        alpha = model.get_accuracy(
-            torch.full((batch_size,), float(i), device=device),
-            continuous_time=False,
-        )
-
-        probs = F.softmax(params / temp, dim=-1)
-        if hasattr(model, "_sanitize_probs"):
-            probs = model._sanitize_probs(probs)
-        x_current = torch.multinomial(
-            probs.view(-1, model.num_classes),
-            num_samples=1,
-        ).view(batch_size, seq_len)
-
-        t = torch.full((batch_size,), i / num_steps, device=device)
-        y_receiver = model.sample_receiver_distribution(
-            x_current,
-            t,
-            alpha,
-            temperature=temp,
-            condition=condition,
-            guidance_scale=guidance_scale,
-            null_condition=null_condition,
-            **model_kwargs,
-        )
-
-        params = model.update_params_bayesian(params, y_receiver)
-
-    final_temp = temperature_schedule(num_steps - 1, num_steps)
-    final_probs = F.softmax(params / final_temp, dim=-1)
-    if hasattr(model, "_sanitize_probs"):
-        final_probs = model._sanitize_probs(final_probs)
-    samples = torch.multinomial(
-        final_probs.view(-1, model.num_classes),
-        num_samples=1,
-    ).view(batch_size, seq_len)
-
-    return samples
 
 
 def get_confidence(
@@ -156,6 +87,9 @@ def sample_with_early_stopping(
     temperature: float = 1.0,
     **model_kwargs,
 ) -> tuple[Int[torch.Tensor, "batch seq"], int]:
+    """Run the n-step sampler (n = ``max_steps``) but stop once at least ``min_steps`` steps
+    have run and the mean max-probability of the input distribution reaches
+    ``confidence_threshold``. Returns ``(samples, steps_taken)``."""
     _ensure_positive_int(batch_size, "batch_size")
     _ensure_positive_int(seq_len, "seq_len")
     _ensure_probability(confidence_threshold, "confidence_threshold")
@@ -165,51 +99,19 @@ def sample_with_early_stopping(
     _ensure_finite_positive(temperature, "temperature")
 
     steps = max_steps or model.num_steps
-    device = model.device
 
     params = model.get_prior_params(batch_size, seq_len)
     steps_taken = 0
-
     for i in range(steps):
+        params = model._sampling_step(params, i, steps, temperature, **model_kwargs)
         steps_taken = i + 1
-        alpha = model.get_accuracy(
-            torch.full((batch_size,), float(i), device=device),
-            continuous_time=False,
-        )
+        if (
+            steps_taken >= min_steps
+            and get_confidence(params).mean().item() >= confidence_threshold
+        ):
+            break
 
-        probs = F.softmax(params / temperature, dim=-1)
-        if hasattr(model, "_sanitize_probs"):
-            probs = model._sanitize_probs(probs)
-        x_current = torch.multinomial(
-            probs.view(-1, model.num_classes),
-            num_samples=1,
-        ).view(batch_size, seq_len)
-
-        t = torch.full((batch_size,), i / steps, device=device)
-        y_receiver = model.sample_receiver_distribution(
-            x_current,
-            t,
-            alpha,
-            temperature=temperature,
-            **model_kwargs,
-        )
-
-        params = model.update_params_bayesian(params, y_receiver)
-
-        if i >= min_steps:
-            confidence = get_confidence(params)
-            if confidence.mean().item() >= confidence_threshold:
-                break
-
-    final_probs = F.softmax(params / temperature, dim=-1)
-    if hasattr(model, "_sanitize_probs"):
-        final_probs = model._sanitize_probs(final_probs)
-    samples = torch.multinomial(
-        final_probs.view(-1, model.num_classes),
-        num_samples=1,
-    ).view(batch_size, seq_len)
-
-    return samples, steps_taken
+    return model._sample_tokens(params / temperature), steps_taken
 
 
 class BayesianFlowSampler:

@@ -325,3 +325,150 @@ class TestLossFunctionIntegration:
 
         assert isinstance(loss.item(), float)
         assert torch.isfinite(loss)
+
+
+class _ConstantPosterior(torch.nn.Module):
+    """Predicts token 1 everywhere and records the masked fraction it sees."""
+
+    def __init__(self, vocab_size: int, mask_token: int):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.mask_token = mask_token
+        self.seen: list[tuple[float, float]] = []
+
+    def forward(self, x, t):
+        self.seen.append((float(t[0]), (x == self.mask_token).float().mean().item()))
+        logits = torch.full((*x.shape, self.vocab_size), -1e4)
+        logits[..., 1] = 0.0
+        return logits
+
+
+class TestMixtureDiscreteEulerSolver:
+    def test_follows_mixture_path(self):
+        """Masked fraction at time t must track 1 - kappa(t), not collapse after one step."""
+        from medlatents.flow_matching.core import MixtureDiscreteEulerSolver
+
+        torch.manual_seed(0)
+        vocab, mask = 4, 4
+        model = _ConstantPosterior(vocab + 1, mask)
+        path = get_path("polynomial", exponent=1.0)
+        solver = MixtureDiscreteEulerSolver(model, path, vocabulary_size=vocab + 1)
+        x0 = torch.full((64, 256), mask)
+        out = solver.sample(x0, step_size=0.05)
+
+        assert (out == 1).all()
+        assert len(model.seen) == 20
+        for t, masked in model.seen:
+            assert abs(masked - (1.0 - t)) < 0.05, (t, masked)
+
+    def test_time_grid_endpoints_with_step_size(self):
+        """time_grid=[t0, t1] plus step_size discretises the interval (flow_matching semantics)."""
+        from medlatents.flow_matching.core import MixtureDiscreteEulerSolver
+
+        model = _ConstantPosterior(5, 4)
+        solver = MixtureDiscreteEulerSolver(model, get_path("polynomial", 1.0), 5)
+        solver.sample(torch.full((2, 8), 4), step_size=0.01, time_grid=torch.tensor([0.0, 0.5]))
+        assert len(model.seen) == 50
+        assert model.seen[-1][0] == pytest.approx(0.49, abs=1e-5)
+
+    def test_generate_samples_uses_all_steps_and_logits(self):
+        """generate_samples must take `sampling_steps` steps and not double-softmax."""
+        from medlatents.flow_matching.generate import generate_samples
+
+        class Model(torch.nn.Module):
+            calls = 0
+
+            def forward(self, x_t, time):
+                Model.calls += 1
+                logits = torch.zeros(*x_t.shape, 5)
+                logits[..., 2] = 50.0
+                return logits
+
+        class Tok:
+            def batch_decode(self, x):
+                return [""] * len(x)
+
+        torch.manual_seed(0)
+        out = generate_samples(
+            Model(),
+            0,
+            4,
+            Tok(),
+            0,
+            torch.device("cpu"),
+            get_path("polynomial", 1.0),
+            get_source_distribution("mask", 4),
+            3,
+            16,
+            sampling_steps=10,
+        )
+        assert Model.calls == 10
+        assert (out == 2).all()
+
+
+class TestMixturePathGeneralizedKL:
+    def test_matches_closed_form(self):
+        """Generalized KL of Gat et al. (2024) eq. for mixture paths."""
+        torch.manual_seed(0)
+        path = get_path("polynomial", exponent=2.0)
+        loss_fn = MixturePathGeneralizedKL(path, reduction="none")
+        logits = torch.randn(3, 5, 7)
+        x_1 = torch.randint(0, 7, (3, 5))
+        x_t = torch.where(torch.rand(3, 5) < 0.5, x_1, torch.randint(0, 7, (3, 5)))
+        t = torch.tensor([0.1, 0.5, 0.8])
+
+        log_p = logits.log_softmax(-1)
+        coef = (2 * t / (1 - t**2))[:, None]
+        delta = (x_t == x_1).float()
+        p_xt = log_p.gather(-1, x_t[..., None]).squeeze(-1).exp()
+        log_p_x1 = log_p.gather(-1, x_1[..., None]).squeeze(-1)
+        expected = -coef * (p_xt - delta + (1 - delta) * log_p_x1)
+
+        torch.testing.assert_close(loss_fn(logits, x_1, x_t, t), expected)
+
+    def test_zero_at_perfect_prediction_and_depends_on_t(self):
+        path = get_path("polynomial", exponent=1.0)
+        loss_fn = MixturePathGeneralizedKL(path, reduction="mean")
+        x_1 = torch.tensor([[0, 1, 2]])
+        x_t = torch.tensor([[3, 1, 3]])
+        perfect = torch.nn.functional.one_hot(x_1, 4).float() * 1e4
+        assert loss_fn(perfect, x_1, x_t, torch.tensor([0.5])).abs() < 1e-3
+
+        logits = torch.zeros(1, 3, 4)
+        lo = loss_fn(logits, x_1, x_t, torch.tensor([0.1]))
+        hi = loss_fn(logits, x_1, x_t, torch.tensor([0.9]))
+        assert hi > 5 * lo > 0
+
+
+def test_mixture_path_masks_tokens_independently():
+    """Each token is drawn from Bernoulli(kappa_t) independently, not one draw per sequence."""
+    torch.manual_seed(0)
+    path = get_path("polynomial", exponent=1.0)
+    x_0 = torch.zeros(8, 512, dtype=torch.long)
+    x_1 = torch.ones(8, 512, dtype=torch.long)
+    x_t = path.sample(t=torch.full((8,), 0.5), x_0=x_0, x_1=x_1).x_t
+    per_seq = x_t.float().mean(dim=1)
+    assert ((per_seq > 0.4) & (per_seq < 0.6)).all()
+
+
+def test_step_invariant_model_masks_tokens_independently():
+    from medlatents.flow_matching import StepInvariantModel
+
+    seen = []
+
+    class Base(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(()))
+
+        def forward(self, x, t):
+            seen.append(x.clone())
+            return torch.zeros(*x.shape, 2) + self.w
+
+    torch.manual_seed(0)
+    model = StepInvariantModel(Base(), vocab_size=2)
+    x_1 = torch.ones(256, 64, dtype=torch.long)
+    model.compute_loss(x_1, get_source_distribution("uniform", 1))
+    per_seq = seen[0].float().mean(dim=1)
+    partial = ((per_seq > 0.05) & (per_seq < 0.95)).float().mean()
+    assert partial > 0.8

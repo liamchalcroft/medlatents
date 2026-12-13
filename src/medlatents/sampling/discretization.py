@@ -6,7 +6,7 @@ Provides improved gradient estimators for sampling discrete tokens:
 
 References:
 - "Improving Discrete Optimisation Via Decoupled Straight-Through Gumbel-Softmax" (arXiv:2410.13331)
-- "Bridging Discrete and Backpropagation: Straight-Through Estimators" (NeurIPS 2023)
+- Liu et al., "Bridging Discrete and Backpropagation: Straight-Through and Beyond" (NeurIPS 2023)
 """
 
 import torch
@@ -54,9 +54,7 @@ class DecoupledSTGumbelSoftmax(nn.Module):
         Returns:
             samples: [batch, seq_len, vocab_size] one-hot if hard=True, else soft samples
         """
-        # Sample Gumbel noise (use eps=1e-6 for fp16 stability)
-        eps = 1e-6
-        u = torch.rand_like(logits).clamp(eps, 1 - eps)
+        u = torch.rand_like(logits).clamp(1e-6, 1 - 1e-6)
         gumbel_noise = -torch.log(-torch.log(u))
 
         if self.training:
@@ -84,16 +82,12 @@ class DecoupledSTGumbelSoftmax(nn.Module):
 
 
 class ReinMax(nn.Module):
-    """
-    ReinMax: Second-order accurate straight-through estimator.
+    """ReinMax straight-through estimator (Liu et al., NeurIPS 2023, Algorithm 2).
 
-    Provides better gradient estimates than standard ST-Gumbel.
-
-    Reference: "Bridging Discrete and Backpropagation: Straight-Through...=" (NeurIPS 2023)
-
-    Args:
-        temperature: Sampling temperature
-        dim: Dimension to softmax over
+    The forward value is a one-hot sample D ~ Categorical(softmax(logits)). In
+    training the gradient is that of ``2 * pi_1 - softmax(logits) / 2`` with
+    ``pi_1 = (D + softmax(logits / temperature)) / 2``, which is second-order
+    accurate. In eval mode the hard sample is returned without a surrogate.
     """
 
     def __init__(self, temperature: float = 1.0, dim: int = -1):
@@ -102,40 +96,17 @@ class ReinMax(nn.Module):
         self.dim = dim
 
     def forward(self, logits: torch.Tensor) -> torch.Tensor:
-        """
-        Apply ReinMax estimator.
-
-        Args:
-            logits: [batch, seq_len, vocab_size] unnormalized logits
-
-        Returns:
-            samples: [batch, seq_len, vocab_size]
-        """
-        # Sample Gumbel noise (use eps=1e-6 for fp16 stability)
-        eps = 1e-6
-        u = torch.rand_like(logits).clamp(eps, 1 - eps)
-        gumbel_noise = -torch.log(-torch.log(u))
-
-        # Perturbed logits
-        perturbed = (logits + gumbel_noise) / self.temperature
-
-        # Soft probabilities
-        soft_probs = F.softmax(perturbed, dim=self.dim)
-
-        # Hard samples
-        index = soft_probs.max(dim=self.dim, keepdim=True)[1]
-        hard_one_hot = torch.zeros_like(soft_probs)
-        hard_one_hot.scatter_(self.dim, index, 1.0)
-
-        if self.training:
-            # ReinMax: second-order correction
-            max_val = perturbed.max(dim=self.dim, keepdim=True)[0]
-            log_sum_exp = torch.logsumexp(perturbed, dim=self.dim, keepdim=True)
-            variance = torch.exp(log_sum_exp - max_val) - 1.0
-            correction = 0.5 * variance * (1.0 - hard_one_hot)
-            return hard_one_hot - (soft_probs + correction).detach() + (soft_probs + correction)
-        else:
+        u = torch.rand_like(logits).clamp(1e-6, 1 - 1e-6)
+        index = (logits - torch.log(-torch.log(u))).argmax(dim=self.dim, keepdim=True)
+        hard_one_hot = torch.zeros_like(logits).scatter_(self.dim, index, 1.0)
+        if not self.training:
             return hard_one_hot
+
+        pi_0 = F.softmax(logits, dim=self.dim)
+        pi_1 = 0.5 * (hard_one_hot + F.softmax(logits / self.temperature, dim=self.dim))
+        pi_1 = F.softmax((pi_1.log() - logits).detach() + logits, dim=self.dim)
+        pi_2 = 2.0 * pi_1 - 0.5 * pi_0
+        return hard_one_hot + (pi_2 - pi_2.detach())
 
 
 __all__ = [

@@ -15,9 +15,11 @@ from .discrete import SourceDistribution
 
 
 class WrappedModel(ModelWrapper):
+    """Adapts a ``model(x_t=..., time=...)`` network to the solver; returns float logits."""
+
     @torch.no_grad()
     def forward(self, x: Tensor, t: Tensor, **extras) -> Tensor:
-        return torch.softmax(self.model(x_t=x, time=t, **extras).float(), dim=-1)
+        return self.model(x_t=x, time=t, **extras).float()
 
 
 @torch.no_grad()
@@ -31,7 +33,7 @@ def generate_counterfactual(
     likelihood_threshold: float = 0.1,  # Threshold for identifying anomalies
     time_epsilon: float = 0.0,
     dtype_categorical: torch.dtype = torch.float64,
-) -> Tensor:
+) -> tuple[Tensor, Tensor]:
     """Generate healthy counterfactuals by masking and regenerating anomalous tokens."""
     wrapped_probability_denoiser = WrappedModel(model=model)
 
@@ -46,7 +48,7 @@ def generate_counterfactual(
     # Get token probabilities at t=1.0 (final distribution)
     probs = wrapped_probability_denoiser(
         x_input, torch.ones(x_input.size(0), device=device, dtype=torch.float32)
-    )  # [B, L, V]
+    ).softmax(dim=-1)  # [B, L, V]
 
     # Get probability of each actual token
     token_probs = torch.gather(probs, dim=-1, index=x_input.unsqueeze(-1)).squeeze(-1)  # [B, L]
@@ -62,7 +64,6 @@ def generate_counterfactual(
     sample = solver.sample(
         x_init=x_masked,
         step_size=1 / sampling_steps,
-        verbose=True,
         dtype_categorical=dtype_categorical,
         time_grid=torch.tensor([0.0, 1.0 - time_epsilon], device=device),
     )
@@ -88,8 +89,12 @@ def generate_samples(
     time_epsilon: float = 0.0,
     sample_dir: Path | None = None,
     dtype_categorical: torch.dtype = torch.float64,
-) -> Tensor:
-    """Extended generate_samples with counterfactual generation option."""
+) -> Tensor | tuple[Tensor, Tensor, Tensor]:
+    """Sample from a discrete flow model, optionally also returning counterfactuals.
+
+    Returns ``sample``, or ``(sample, counterfactual, anomaly_mask)`` when
+    ``generate_counterfactuals`` is set.
+    """
     wrapped_probability_denoiser = WrappedModel(model=model)
 
     add_token = 1 if source_distribution.masked else 0
@@ -106,7 +111,6 @@ def generate_samples(
     sample = solver.sample(
         x_init=x_init,
         step_size=1 / sampling_steps,
-        verbose=True,
         dtype_categorical=dtype_categorical,
         time_grid=torch.tensor([0.0, 1.0 - time_epsilon], device=device),
     )

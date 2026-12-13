@@ -1,14 +1,10 @@
-"""KLASS (KL-Adaptive Stability Sampling) for MaskGIT.
-
-Provides:
-- KL divergence computation utilities
-- KLASSGenerator for early stopping based on KL divergence
-"""
+"""KL-based early stopping for MaskGIT decoding."""
 
 import torch
 import torch.nn.functional as F
 
-from .sampling import MaskGITScheduler, gumbel_max_sampling
+from .compile import step_final_kernel
+from .sampling import MaskGITScheduler
 
 
 def compute_kl_divergence(
@@ -61,20 +57,22 @@ def compute_js_divergence(
 
 
 class KLASSGenerator:
-    """
-    KL-Adaptive Stability Sampling (KLASS) for MaskGIT and masked diffusion.
+    """MaskGIT decoding that stops early once predictions stop changing.
 
-    Dynamically stops generation when predictions stabilize, rather than using
-    a fixed number of steps. Can significantly speed up inference.
+    After every step the mean ``KL(p_prev || p_curr)`` over still-masked positions is
+    tracked; once its average over the last ``window_size`` steps falls below
+    ``kl_threshold`` (and at least ``min_steps`` steps have run), all remaining masked
+    positions are sampled in one final step and decoding stops.
 
-    Reference: "KL-Guided Fast Inference in Masked Diffusion Models" (arXiv:2511.05664)
+    This is a sequence-level stopping rule inspired by KLASS (arXiv:2511.05664), which
+    instead decides per token.
 
     Args:
-        scheduler: Base MaskGITScheduler for masking and temperature
-        kl_threshold: Stop when KL divergence falls below this threshold
-        min_steps: Minimum number of steps before early stopping
-        max_steps: Maximum number of steps (hard limit)
-        window_size: Number of steps to average KL over
+        scheduler: Provides the masking/temperature schedule.
+        kl_threshold: Stop when the windowed mean KL drops below this.
+        min_steps: Never stop before this many steps.
+        max_steps: Hard step limit (defaults to and may not exceed ``scheduler.num_steps``).
+        window_size: Number of recent KL values to average.
     """
 
     def __init__(
@@ -89,8 +87,13 @@ class KLASSGenerator:
             raise ValueError(f"kl_threshold must be >= 0, got {kl_threshold}")
         if not isinstance(min_steps, int) or min_steps < 0:
             raise ValueError(f"min_steps must be non-negative int, got {min_steps}")
-        if max_steps is not None and (not isinstance(max_steps, int) or max_steps <= 0):
-            raise ValueError(f"max_steps must be positive int, got {max_steps}")
+        if max_steps is not None and (
+            not isinstance(max_steps, int) or not 0 < max_steps <= scheduler.num_steps
+        ):
+            raise ValueError(
+                f"max_steps must be an int in [1, scheduler.num_steps={scheduler.num_steps}], "
+                f"got {max_steps}"
+            )
         if not isinstance(window_size, int) or window_size < 1:
             raise ValueError(f"window_size must be >= 1, got {window_size}")
 
@@ -99,168 +102,73 @@ class KLASSGenerator:
         self.min_steps = min_steps
         self.max_steps = max_steps or scheduler.num_steps
         self.window_size = window_size
-        # Store KL history as tensors to avoid GPU->CPU sync in hot loop
-        self._kl_history_tensors: list[torch.Tensor] = []
+        self._kl_history: list[torch.Tensor] = []
 
     def should_stop(self, step: int, kl_divergence: torch.Tensor) -> bool:
-        """
-        Determine if generation should stop based on KL divergence.
-
-        Uses tensor operations to avoid GPU->CPU sync in the hot sampling loop.
-
-        Args:
-            step: Current step number
-            kl_divergence: KL divergence tensor (scalar)
-
-        Returns:
-            True if generation should stop, False otherwise
-        """
-        if step < self.min_steps:
-            return False
-
-        self._kl_history_tensors.append(kl_divergence)
-
-        if len(self._kl_history_tensors) >= self.window_size:
-            # Stack recent tensors and compute mean on GPU
-            recent_kl = torch.stack(self._kl_history_tensors[-self.window_size :])
-            avg_kl = recent_kl.mean()
-            # Tensor comparison - only syncs when Python needs the bool result
-            if avg_kl < self.kl_threshold:
+        """Record ``kl_divergence`` for ``step`` and return whether decoding should stop."""
+        self._kl_history.append(kl_divergence)
+        if step >= self.min_steps and len(self._kl_history) >= self.window_size:
+            if torch.stack(self._kl_history[-self.window_size :]).mean() < self.kl_threshold:
                 return True
-
         return step >= self.max_steps - 1
 
+    @torch.no_grad()
     def generate(
         self,
         model: torch.nn.Module,
         initial_tokens: torch.Tensor,
         mask_token: int,
     ) -> tuple[torch.Tensor, dict]:
-        """
-        Generate tokens with KL-guided early stopping.
-
-        Uses fixed-iteration loop (no Python breaks for compile-friendliness).
+        """Decode ``initial_tokens`` (positions equal to ``mask_token`` are generated).
 
         Args:
-            model: Model that takes (tokens, mask_ratio) and returns logits
-            initial_tokens: [batch, seq_len] initial tokens (typically all masked)
-            mask_token: Mask token ID
+            model: Callable ``model(tokens) -> [batch, seq_len, vocab]`` logits.
+            initial_tokens: ``[batch, seq_len]`` tokens, typically all ``mask_token``.
+            mask_token: Mask token id.
 
         Returns:
-            tokens: [batch, seq_len] generated tokens
-            metrics: Dict with generation statistics
+            ``(tokens, metrics)``; metrics has ``steps_taken``, ``early_stopped``,
+            ``final_kl`` and ``kl_history`` (one value per step after the first).
         """
         tokens = initial_tokens.clone()
-        batch_size, seq_len = tokens.shape
-        device = tokens.device
-        mask = torch.ones_like(tokens, dtype=torch.bool)
+        mask = tokens == mask_token
+        self._kl_history = []
+        prev_probs = None
+        steps_taken = 0
+        early_stopped = False
 
-        metrics: dict = {
-            "steps_taken": 0,
-            "final_kl": 0.0,
-            "kl_history": [],
-            "early_stopped": False,
-        }
-
-        # Reset KL history for new generation
-        self._kl_history_tensors = []
-
-        # Track KL tensors for deferred .item() conversion (avoids GPU->CPU sync in loop)
-        kl_tensors: list[torch.Tensor] = []
-        final_kl_tensor: torch.Tensor | None = None
-
-        # Note: Loop runs to completion for compile-friendliness (no data-dependent breaks).
-        # Early stopping is tracked via metrics but doesn't exit early.
-
-        # Ensure model is in eval mode during generation
         was_training = model.training
         model.eval()
-
         try:
-            prev_probs = None
-
             for step in range(self.max_steps):
-                mask_ratio = self.scheduler.get_mask_ratio(step)
-                logits = model(tokens, mask_ratio=mask_ratio)
+                logits = model(tokens)
+                probs = F.softmax(logits.float(), dim=-1)
+                steps_taken = step + 1
 
-                probs = F.softmax(logits, dim=-1)
-
-                # Compute KL divergence - keep as tensor to avoid GPU->CPU sync
-                kl_div: torch.Tensor
+                stop = step == self.max_steps - 1
                 if prev_probs is not None:
-                    kl_div = (
-                        (prev_probs * torch.log((prev_probs + 1e-10) / (probs + 1e-10)))
-                        .sum(dim=-1)
-                        .mean()
-                    )
-                else:
-                    # Use tensor infinity to stay on device
-                    kl_div = torch.tensor(float("inf"), device=device)
-
-                # Check KL threshold for early stopping (tracked in metrics, no Python break)
-                if step >= self.min_steps:
-                    self._kl_history_tensors.append(kl_div)
-                    if len(self._kl_history_tensors) >= self.window_size:
-                        recent_kl = torch.stack(self._kl_history_tensors[-self.window_size :])
-                        avg_kl = recent_kl.mean()
-                        # Tensor comparison - only syncs when metrics are collected
-                        if avg_kl < self.kl_threshold:
-                            metrics["early_stopped"] = True
-                            metrics["steps_taken"] = step + 1
-                            final_kl_tensor = kl_div
+                    kl = compute_kl_divergence(prev_probs, probs)
+                    denom = mask.sum().clamp(min=1)
+                    stop = self.should_stop(step, (kl * mask).sum() / denom)
+                    early_stopped = stop and step < self.max_steps - 1
+                prev_probs = probs
 
                 temperature = self.scheduler.get_temperature(step)
-                sampled = gumbel_max_sampling(probs, temperature=temperature, hard=True)
-
-                mask_ratio = self.scheduler.get_mask_ratio(step)
-
-                token_probs = torch.gather(probs, dim=-1, index=sampled.unsqueeze(-1)).squeeze(-1)
-                token_probs = token_probs.masked_fill(~mask, -float("inf"))
-
-                num_masked = mask.sum(dim=1)
-                num_to_unmask = torch.ceil((1 - mask_ratio) * num_masked.float()).long()
-                num_to_unmask = torch.clamp(num_to_unmask, min=1)
-
-                is_final_step = step == self.max_steps - 1
-
-                if is_final_step:
-                    # Final step: unmask all remaining masked positions (no topk)
-                    tokens = torch.where(mask, sampled, tokens)
-                    mask = torch.zeros_like(mask)
-                else:
-                    # Normal step: use capped topk selection (no .item())
-                    K_MAX = max(
-                        1, int(getattr(self.scheduler, "max_unmask_per_step", 0.25) * seq_len + 0.5)
-                    )
-                    effective_k = torch.minimum(num_to_unmask, num_masked)
-                    effective_k = torch.clamp(effective_k, min=0, max=K_MAX)
-
-                    # Fixed-shape topk (compile-friendly)
-                    _, topk_indices = torch.topk(token_probs, k=K_MAX, dim=-1, largest=True)
-
-                    k_range = torch.arange(K_MAX, device=device)
-                    valid_k = k_range.unsqueeze(0) < effective_k.unsqueeze(1)
-
-                    update_mask = torch.zeros(batch_size, seq_len, dtype=torch.bool, device=device)
-                    update_mask.scatter_(1, topk_indices, valid_k)
-
-                    tokens = torch.where(update_mask, sampled, tokens)
-                    mask = mask & ~update_mask
-
-                prev_probs = probs.detach().clone()
-                kl_tensors.append(kl_div)
-
-            if not metrics["early_stopped"]:
-                metrics["steps_taken"] = self.max_steps
+                if stop or step == self.scheduler.num_steps - 1:
+                    tokens, mask = step_final_kernel(logits, tokens, mask, temperature)
+                    break
+                tokens, mask = self.scheduler.step(logits, tokens, mask, step)
         finally:
             if was_training:
                 model.train()
 
-        # Convert KL history to Python floats AFTER loop completes (single sync point)
-        metrics["kl_history"] = [kl.item() for kl in kl_tensors]
-        if final_kl_tensor is not None:
-            metrics["final_kl"] = final_kl_tensor.item()
-
+        kl_history = [kl.item() for kl in self._kl_history]
+        metrics = {
+            "steps_taken": steps_taken,
+            "early_stopped": early_stopped,
+            "final_kl": kl_history[-1] if kl_history else float("inf"),
+            "kl_history": kl_history,
+        }
         return tokens, metrics
 
 

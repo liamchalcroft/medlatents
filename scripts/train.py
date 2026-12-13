@@ -88,7 +88,7 @@ def create_model(args):
             num_heads=config["num_heads"],
             chunk_size=args.chunk_size,
             allow_dynamic_seq_length=True,
-            masked=False,
+            masked=args.source_dist == "mask",
         )
     elif args.model_type == "d3pm":
         return DiscreteDiT(
@@ -321,8 +321,10 @@ def main():
         "vocab_size": args.vocab_size,
         "allow_dynamic_seq_length": True,
     }
-    if args.model_type in {"flow", "d3pm"}:
-        args.hparams["masked"] = args.model_type == "d3pm"
+    if args.model_type == "flow":
+        args.hparams["masked"] = args.source_dist == "mask"
+    elif args.model_type == "d3pm":
+        args.hparams["masked"] = True
 
     # Create trainer and train
     trainer = DiscreteLatentTrainer(

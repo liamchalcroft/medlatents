@@ -1,11 +1,5 @@
-"""Performance optimization utilities for training.
-
-Provides functions to enable hardware-specific optimizations:
-- cuDNN benchmarking for consistent input sizes
-- TF32 for Ampere+ GPUs (2-3x faster matmuls)
-- Fused optimizer options
-- torch.compile integration
-"""
+"""Hardware/performance settings: cuDNN/TF32 flags, fused AdamW, torch.compile,
+mixed-precision dtype selection and DataLoader defaults."""
 
 from __future__ import annotations
 
@@ -22,6 +16,8 @@ __all__ = [
     "create_fused_adamw",
     "compile_model",
     "get_optimal_dtype",
+    "ZeroGradOptimizer",
+    "optimize_dataloader",
 ]
 
 
@@ -138,14 +134,18 @@ def compile_model(
         model: Model to compile
         mode: Compilation mode:
             - "default": Good balance of compile time and speedup
-            - "reduce-overhead": Minimize CUDA graph overhead (best for training)
+            - "reduce-overhead": Use CUDA graphs to cut launch overhead
             - "max-autotune": Maximum optimization (slower compile, faster run)
         fullgraph: Require full graph capture (fails if dynamic control flow)
         dynamic: Support dynamic shapes. None = auto, True = force, False = static.
         backend: Compiler backend ("inductor" is PyTorch's default)
 
     Returns:
-        Compiled model (or original if compilation fails/unavailable)
+        Compiled model. Compilation is lazy, so graph errors surface on the
+        first forward pass, not here.
+
+    Raises:
+        RuntimeError: If ``torch.compile`` is unavailable or rejects the arguments.
     """
     if not hasattr(torch, "compile"):
         raise RuntimeError(
@@ -198,22 +198,20 @@ def get_optimal_dtype(
 
 
 class ZeroGradOptimizer:
-    """Wrapper that uses set_to_none=True for zero_grad.
+    """Optimizer wrapper whose ``zero_grad`` defaults to ``set_to_none=True``.
 
-    set_to_none=True is faster than setting gradients to zero tensors
-    because it avoids a memset operation.
+    This is already PyTorch's default since 2.0; the wrapper is kept for API
+    compatibility. Other attributes are delegated to the wrapped optimizer.
     """
 
     def __init__(self, optimizer: "Optimizer"):
         self.optimizer = optimizer
 
-    def zero_grad(self):
-        """Zero gradients using set_to_none=True for performance."""
-        self.optimizer.zero_grad(set_to_none=True)
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        self.optimizer.zero_grad(set_to_none=set_to_none)
 
-    def step(self):
-        """Perform optimization step."""
-        self.optimizer.step()
+    def step(self, closure=None):
+        return self.optimizer.step(closure)
 
     def __getattr__(self, name):
         return getattr(self.optimizer, name)
@@ -231,7 +229,7 @@ def optimize_dataloader(
     Returns a dict of recommended settings (does not modify the dataloader).
 
     Args:
-        dataloader: Existing dataloader to analyze
+        dataloader: Unused; kept for API compatibility
         pin_memory: Pin memory for faster GPU transfer. None = auto.
         num_workers: Number of data loading workers. None = auto.
         prefetch_factor: Batches to prefetch per worker
@@ -249,9 +247,9 @@ def optimize_dataloader(
         pin_memory = torch.cuda.is_available()
     settings["pin_memory"] = pin_memory
 
-    # Workers - use half of CPU cores, capped at 8
+    # Same default as DataLoaderConfig: half the CPU cores, capped at 8.
     if num_workers is None:
-        num_workers = min(os.cpu_count() or 4, 8) // 2
+        num_workers = min((os.cpu_count() or 4) // 2, 8)
     settings["num_workers"] = num_workers
 
     if num_workers > 0:

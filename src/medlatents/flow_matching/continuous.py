@@ -12,8 +12,6 @@ import torch
 import torch.nn.functional as F
 from jaxtyping import Float
 
-from ..sampling.flow_diffusion import sample_with_cfg_flow
-
 # ============================================================================
 # ODE Solvers
 # ============================================================================
@@ -290,25 +288,13 @@ class RectifiedFlow:
         else:
             raise ValueError(f"Unknown solver: {solver}")
 
-        # Create CFG model wrapper outside loop to avoid closure issues
-        use_cfg = guidance_scale != 1.0 and y is not None and null_y is not None
-        if use_cfg:
-            # Capture current values explicitly to avoid closure variable capture issues
-            _y = y
-            _null_y = null_y
-            _guidance_scale = guidance_scale
+        if guidance_scale != 1.0 and y is not None and null_y is not None:
 
-            def cfg_model(x, t, **kwargs):
-                return sample_with_cfg_flow(
-                    model,
-                    x,
-                    t,
-                    condition=_y,
-                    guidance_scale=_guidance_scale,
-                    null_condition=_null_y,
-                )
+            def effective_model(x, t, y=None, **kwargs):
+                cond = _call_model(model, x, t, y=y, **kwargs)
+                uncond = _call_model(model, x, t, y=null_y, **kwargs)
+                return uncond + guidance_scale * (cond - uncond)
 
-            effective_model = cfg_model
         else:
             effective_model = model
 
@@ -323,12 +309,9 @@ class RectifiedFlowPP:
     """
     Rectified Flow++ (RF++): Iterative reflow for straighter paths.
 
-    RF++ improves rectified flow by iteratively straightening the trajectories:
-
-    1. Train initial RF model
-    2. Generate trajectories using the learned model
-    3. Retrain on the generated trajectories (not straight lines)
-    4. Repeat for further straightening
+    Iteration 0 is plain rectified flow. Each later iteration integrates the
+    current model from fresh noise ``x0`` to ``x1_hat`` and trains on the straight
+    line between that coupled pair, which straightens the learned trajectories.
 
     Reference: "Improving the Training of Rectified Flows" (arXiv:2405.20320)
 
@@ -378,32 +361,15 @@ class RectifiedFlowPP:
         x0: torch.Tensor,
         x1: torch.Tensor,
         num_steps: int = 50,
+        y=None,
+        model_kwargs: dict | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Generate a trajectory from x0 to x1 using the current model.
-
-        This trajectory is used as the training target for reflow.
-
-        Args:
-            model: Current velocity model
-            x0: Starting point (noise)
-            x1: Target point (data) - used to get endpoint
-            num_steps: Number of integration steps
-
-        Returns:
-            x0_trajectory: Re-generated starting point
-            x1: Target (same as input)
-        """
-        # For reflow, we generate a trajectory from x0
-        # The target is still x1, but we use the model's learned path
+        """Euler-integrate the current model from ``x0``; returns ``(x1_hat, x1)``."""
+        model_kwargs = model_kwargs or {}
         x = x0.clone()
-        time_grid = torch.linspace(0.0, 1.0, num_steps + 1, device=x1.device)
-        dt = time_grid[1] - time_grid[0]
-
+        dt = 1.0 / num_steps
         for idx in range(num_steps):
-            t_scalar = float(time_grid[idx])
-            x = euler_step(model, x, t_scalar, dt)
-
+            x = euler_step(model, x, idx * dt, dt, y=y, **model_kwargs)
         return x, x1
 
     def compute_reflow_loss(
@@ -445,7 +411,9 @@ class RectifiedFlowPP:
         if self.current_iteration == 0:
             x_t, target_v = self.rf.sample_path(x0, x1, t)
         else:
-            x1_hat, _ = self.generate_trajectory(model, x0, x1, num_steps=num_trajectory_steps)
+            x1_hat, _ = self.generate_trajectory(
+                model, x0, x1, num_steps=num_trajectory_steps, y=y, model_kwargs=model_kwargs
+            )
             x_t, target_v = self.rf.sample_path(x0, x1_hat, t)
 
         pred_v = _call_model(model, x_t, t, y=y, **model_kwargs)

@@ -17,15 +17,31 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from .data import PreferencePair, RankedSamples
+from .data import PreferenceDataset, PreferencePair, RankedSamples
 from .reward_model import RewardModel
+
+
+def _pairs_from_scores(
+    samples: Sequence[Tensor],
+    scores: list[float],
+    prompt: Any,
+    strategy: Literal["best_worst", "adjacent", "all"],
+) -> list[PreferencePair]:
+    """Rank ``samples`` best-first by ``scores`` and pair them with ``strategy``."""
+    order = sorted(range(len(samples)), key=lambda i: scores[i], reverse=True)
+    ranked = RankedSamples(
+        samples=[samples[i].cpu() for i in order],
+        prompt=prompt,
+        scores=[scores[i] for i in order],
+    )
+    return ranked.to_pairs(strategy)
 
 
 class DiscriminatorScorer(nn.Module):
     """Score samples using a discriminator trained to distinguish real from generated.
 
-    This is compatible with your existing TokenCritic and can also wrap
-    any binary classifier.
+    Wraps any model returning a logit per sample ([batch] or [batch, 1]) or per
+    token ([batch, seq], averaged), e.g. a TokenCritic.
 
     Example:
         >>> scorer = DiscriminatorScorer(critic_model)
@@ -42,9 +58,8 @@ class DiscriminatorScorer(nn.Module):
         Args:
             discriminator: Model that outputs realness scores
             score_transform: How to transform raw outputs
-                - "sigmoid": Apply sigmoid (if outputs are logits)
-                - "logit": Keep as logits
-                - "raw": No transformation
+                - "sigmoid": apply sigmoid to the (averaged) outputs
+                - "logit" / "raw": return them unchanged (the two are identical)
         """
         super().__init__()
         self.discriminator = discriminator
@@ -61,19 +76,12 @@ class DiscriminatorScorer(nn.Module):
             Scores [batch] where higher = more preferred
         """
         scores = self.discriminator(x, **kwargs)
-
-        # Handle different output shapes
         if scores.dim() > 1:
-            # If per-token scores, average over sequence
+            # [batch, 1] logits or per-token scores -> [batch]
             scores = scores.mean(dim=tuple(range(1, scores.dim())))
-
-        # Apply transformation
         if self.score_transform == "sigmoid":
             scores = torch.sigmoid(scores)
-        elif self.score_transform == "logit":
-            pass  # Keep as is
-
-        return scores.squeeze(-1)
+        return scores
 
     @torch.no_grad()
     def rank_samples(self, samples: list[Tensor]) -> list[int]:
@@ -106,18 +114,7 @@ class DiscriminatorScorer(nn.Module):
         Returns:
             List of PreferencePair objects
         """
-        stacked = torch.stack(samples)
-        scores = self(stacked).tolist()
-
-        # Rank best-first so the position-based pairing in RankedSamples.to_pairs
-        # reflects the discriminator scores rather than input order.
-        order = sorted(range(len(samples)), key=lambda i: scores[i], reverse=True)
-        ranked = RankedSamples(
-            samples=[samples[i].cpu() for i in order],
-            prompt=prompt,
-            scores=[scores[i] for i in order],
-        )
-        return ranked.to_pairs(strategy)
+        return _pairs_from_scores(samples, self(torch.stack(samples)).tolist(), prompt, strategy)
 
 
 class AIPreferenceScorer:
@@ -208,24 +205,9 @@ class AIPreferenceScorer:
         Returns:
             List of PreferencePair objects
         """
-        sample_list = list(samples)
-        stacked = torch.stack(sample_list)
-        scores = self.score(stacked).tolist()
-
-        # Rank best-first so the position-based pairing in RankedSamples.to_pairs
-        # reflects the scores rather than input order.
-        order = sorted(range(len(sample_list)), key=lambda i: scores[i], reverse=True)
-        ranked = RankedSamples(
-            samples=[
-                sample_list[i].cpu()
-                if isinstance(sample_list[i], Tensor)
-                else torch.as_tensor(sample_list[i])
-                for i in order
-            ],
-            prompt=prompt,
-            scores=[scores[i] for i in order],
-        )
-        return ranked.to_pairs(strategy)
+        sample_list = [torch.as_tensor(s) for s in samples]
+        scores = self.score(torch.stack(sample_list)).tolist()
+        return _pairs_from_scores(sample_list, scores, prompt, strategy)
 
     @torch.no_grad()
     def generate_pairs_from_generator(
@@ -235,41 +217,19 @@ class AIPreferenceScorer:
         num_samples_per_prompt: int = 4,
         strategy: Literal["best_worst", "adjacent", "all"] = "best_worst",
         generation_kwargs: dict[str, Any] | None = None,
-        device: torch.device | str = "cuda",
+        device: torch.device | str | None = None,
     ) -> list[PreferencePair]:
-        """Generate preference pairs by sampling from a generator.
-
-        Args:
-            generator: Model with generate() method
-            prompts: Conditioning prompts
-            num_samples_per_prompt: Samples per prompt
-            strategy: Pairing strategy
-            generation_kwargs: Extra args for generation
-            device: Device for generation
-
-        Returns:
-            List of PreferencePair objects
-        """
-        from tqdm import tqdm
-
-        generation_kwargs = generation_kwargs or {}
-        all_pairs = []
-
-        generator.eval()
-        for prompt in tqdm(prompts, desc="Generating pairs"):
-            samples = []
-            for _ in range(num_samples_per_prompt):
-                with torch.no_grad():
-                    if hasattr(generator, "generate"):
-                        sample = generator.generate(prompt, **generation_kwargs)
-                    else:
-                        sample = generator(prompt).argmax(dim=-1)
-                    samples.append(sample)
-
-            pairs = self.create_pairs(samples, prompt=prompt, strategy=strategy)
-            all_pairs.extend(pairs)
-
-        return all_pairs
+        """Sample ``num_samples_per_prompt`` per prompt, rank them by this scorer and
+        pair them; see :meth:`PreferenceDataset.from_generations`."""
+        return PreferenceDataset.from_generations(
+            generator=generator,
+            prompts=prompts,
+            reward_fn=self.score,
+            num_samples_per_prompt=num_samples_per_prompt,
+            pair_strategy=strategy,
+            generation_kwargs=generation_kwargs,
+            device=device,
+        ).pairs
 
 
 class StepAwarePreferenceModel(nn.Module):

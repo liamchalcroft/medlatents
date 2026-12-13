@@ -1,17 +1,11 @@
-"""MaskGIT sampling subpackage.
+"""MaskGIT iterative-decoding samplers.
 
-This module provides advanced sampling techniques for MaskGIT-style
-iterative parallel decoding.
-
-Submodules:
-- compile: Compile-friendly pure kernels for torch.compile(fullgraph=True)
-- schedules: Halton sequences and confidence-based masking schedules
-- sampling: Gumbel sampling and MaskGITScheduler
-- klass: KLASS early stopping generator
-- remasking: Running confidence remasking strategies
-- critic: Token critic for quality-guided generation
-
-Main exports (for backwards compatibility):
+- compile: pure step kernels (the single implementation of a decoding step)
+- schedules: masking curves, Halton orderings, confidence-based masking
+- sampling: Gumbel sampling and ``MaskGITScheduler``
+- klass: KL-based early stopping
+- remasking: running-confidence remasking
+- critic: token critic
 """
 
 from .compile import (
@@ -47,6 +41,7 @@ from .schedules import (
     halton_schedule_1d,
     halton_schedule_2d,
     halton_sequence,
+    mask_schedule_value,
 )
 
 __all__ = [
@@ -62,6 +57,7 @@ __all__ = [
     "halton_schedule_2d",
     "confidence_based_schedule",
     "adaptive_masking",
+    "mask_schedule_value",
     # Sampling
     "gumbel_max_sampling",
     "sample_with_reranking",

@@ -1,11 +1,5 @@
-"""High-performance data loading utilities for training.
-
-Provides optimized data loading with:
-- Async prefetching to GPU
-- Multi-worker data loading
-- Memory-mapped dataset support
-- Automatic batching optimizations
-"""
+"""Data-loading helpers: device prefetchers, memory-mapped and sharded
+datasets, and a DataLoader factory."""
 
 from __future__ import annotations
 
@@ -55,17 +49,42 @@ class DataLoaderConfig:
             self.pin_memory = torch.cuda.is_available()
 
 
-class AsyncPrefetcher:
-    """Async prefetcher that moves batches to GPU in background thread.
+def _to_device(batch: Any, device: torch.device) -> Any:
+    """Recursively move tensors in ``batch`` to ``device`` (non-blocking)."""
+    if isinstance(batch, torch.Tensor):
+        return batch.to(device, non_blocking=True)
+    if isinstance(batch, dict):
+        return {k: _to_device(v, device) for k, v in batch.items()}
+    if isinstance(batch, (list, tuple)):
+        return type(batch)(_to_device(x, device) for x in batch)
+    return batch
 
-    Overlaps data transfer with computation for better GPU utilization.
+
+def _record_stream(batch: Any, stream: torch.cuda.Stream) -> None:
+    """Mark tensors as used on ``stream`` so the allocator does not recycle them early."""
+    if isinstance(batch, torch.Tensor):
+        if batch.is_cuda:
+            batch.record_stream(stream)
+    elif isinstance(batch, dict):
+        for v in batch.values():
+            _record_stream(v, stream)
+    elif isinstance(batch, (list, tuple)):
+        for v in batch:
+            _record_stream(v, stream)
+
+
+_END = object()
+
+
+class AsyncPrefetcher:
+    """Moves batches to ``device`` in a background thread.
+
+    Each ``iter()`` starts a fresh producer thread and queue, so stopping
+    early and re-iterating does not replay stale batches. Exceptions raised
+    while loading are re-raised in the consuming thread.
 
     Usage:
-        loader = DataLoader(dataset, ...)
-        prefetcher = AsyncPrefetcher(loader, device='cuda')
-
-        for batch in prefetcher:
-            # batch is already on GPU
+        for batch in AsyncPrefetcher(loader, device="cuda"):
             loss = model(batch)
     """
 
@@ -75,8 +94,7 @@ class AsyncPrefetcher:
         device: torch.device | str = "cuda",
         queue_size: int = 2,
     ):
-        """Initialize async prefetcher.
-
+        """
         Args:
             loader: Base DataLoader
             device: Target device for batches
@@ -86,75 +104,57 @@ class AsyncPrefetcher:
         self.device = torch.device(device)
         self.queue_size = queue_size
 
-        self._queue: queue.Queue[Any] = queue.Queue(maxsize=queue_size)
-        self._stop_event = threading.Event()
-        self._thread: threading.Thread | None = None
+    def _produce(self, out: queue.Queue[Any], stop: threading.Event) -> None:
+        def put(item: Any) -> bool:
+            while not stop.is_set():
+                try:
+                    out.put(item, timeout=0.1)
+                    return True
+                except queue.Full:
+                    continue
+            return False
 
-    def _prefetch_worker(self) -> None:
-        """Background thread that prefetches batches to GPU."""
-        stream = torch.cuda.Stream() if self.device.type == "cuda" else None
-
-        for batch in self.loader:
-            if self._stop_event.is_set():
-                break
-
-            # Move to device in background stream
-            if stream is not None:
-                with torch.cuda.stream(stream):
-                    batch = self._to_device(batch)
-                stream.synchronize()
-            else:
-                batch = self._to_device(batch)
-
-            # Put in queue (blocks if full)
-            try:
-                self._queue.put(batch, timeout=60)
-            except queue.Full:
-                if not self._stop_event.is_set():
-                    raise
-                break
-
-        # Signal end
-        self._queue.put(None)
-
-    def _to_device(self, batch: Any) -> Any:
-        """Recursively move batch to device."""
-        if isinstance(batch, torch.Tensor):
-            return batch.to(self.device, non_blocking=True)
-        elif isinstance(batch, dict):
-            return {k: self._to_device(v) for k, v in batch.items()}
-        elif isinstance(batch, (list, tuple)):
-            moved = [self._to_device(x) for x in batch]
-            return type(batch)(moved)
-        else:
-            return batch
+        stream = torch.cuda.Stream(self.device) if self.device.type == "cuda" else None
+        try:
+            for batch in self.loader:
+                if stream is not None:
+                    with torch.cuda.stream(stream):
+                        batch = _to_device(batch, self.device)
+                    stream.synchronize()
+                else:
+                    batch = _to_device(batch, self.device)
+                if not put(batch):
+                    return
+        except BaseException as exc:  # surfaced to the consumer
+            put(exc)
+            return
+        put(_END)
 
     def __iter__(self) -> Iterator[Any]:
-        """Iterate over prefetched batches."""
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._prefetch_worker, daemon=True)
-        self._thread.start()
-
+        out: queue.Queue[Any] = queue.Queue(maxsize=self.queue_size)
+        stop = threading.Event()
+        thread = threading.Thread(target=self._produce, args=(out, stop), daemon=True)
+        thread.start()
         try:
             while True:
-                batch = self._queue.get(timeout=120)
-                if batch is None:
-                    break
-                yield batch
+                item = out.get()
+                if item is _END:
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
         finally:
-            self._stop_event.set()
-            if self._thread is not None:
-                self._thread.join(timeout=5)
+            stop.set()
+            thread.join(timeout=5)
 
     def __len__(self) -> int:
         return len(self.loader)
 
 
 class CUDAPrefetcher:
-    """Simple CUDA prefetcher using CUDA streams.
+    """Overlaps host-to-device copies with compute using a side CUDA stream.
 
-    Lighter weight than AsyncPrefetcher, uses CUDA streams instead of threads.
-    Best for GPU-bound workloads where data loading is not the bottleneck.
+    On non-CUDA devices batches are moved synchronously.
     """
 
     def __init__(
@@ -162,64 +162,35 @@ class CUDAPrefetcher:
         loader: DataLoader,
         device: torch.device | str = "cuda",
     ):
-        """Initialize CUDA prefetcher.
-
-        Args:
-            loader: Base DataLoader
-            device: Target CUDA device
-        """
         self.loader = loader
         self.device = torch.device(device)
-        self._stream = torch.cuda.Stream() if self.device.type == "cuda" else None
+        self._stream = torch.cuda.Stream(self.device) if self.device.type == "cuda" else None
+
+    def _load(self, batch: Any) -> Any:
+        if self._stream is None:
+            return _to_device(batch, self.device)
+        with torch.cuda.stream(self._stream):
+            return _to_device(batch, self.device)
 
     def __iter__(self) -> Iterator[Any]:
-        """Iterate with CUDA stream prefetching."""
         loader_iter = iter(self.loader)
-
-        # Load first batch
         try:
-            batch = next(loader_iter)
+            next_batch = self._load(next(loader_iter))
         except StopIteration:
             return
 
-        if self._stream is not None:
-            with torch.cuda.stream(self._stream):
-                batch = self._to_device(batch)
-        else:
-            batch = self._to_device(batch)
-
         while True:
-            # Wait for current batch to be ready
+            batch = next_batch
             if self._stream is not None:
-                torch.cuda.current_stream().wait_stream(self._stream)
-
-            current_batch = batch
-
-            # Start loading next batch
+                current = torch.cuda.current_stream(self.device)
+                current.wait_stream(self._stream)
+                _record_stream(batch, current)
             try:
-                next_batch = next(loader_iter)
-                if self._stream is not None:
-                    with torch.cuda.stream(self._stream):
-                        batch = self._to_device(next_batch)
-                else:
-                    batch = self._to_device(next_batch)
+                next_batch = self._load(next(loader_iter))
             except StopIteration:
-                yield current_batch
-                break
-
-            yield current_batch
-
-    def _to_device(self, batch: Any) -> Any:
-        """Move batch to device."""
-        if isinstance(batch, torch.Tensor):
-            return batch.to(self.device, non_blocking=True)
-        elif isinstance(batch, dict):
-            return {k: self._to_device(v) for k, v in batch.items()}
-        elif isinstance(batch, (list, tuple)):
-            moved = [self._to_device(x) for x in batch]
-            return type(batch)(moved)
-        else:
-            return batch
+                yield batch
+                return
+            yield batch
 
     def __len__(self) -> int:
         return len(self.loader)
@@ -266,10 +237,11 @@ class MemoryMappedDataset(Dataset):
 
 
 class ShardedIterableDataset(IterableDataset):
-    """Iterable dataset that shards across distributed workers.
+    """Streams samples from files, sharding *files* across ranks and DataLoader workers.
 
-    Useful for very large datasets that don't fit in memory and
-    need to be streamed. Automatically handles sharding for DDP.
+    Each (rank, worker) reads ``file_paths[i::world_size * num_workers]``, so no
+    file is read twice. Ranks can receive different numbers of samples when
+    files differ in size; DDP users must handle the resulting uneven epochs.
     """
 
     def __init__(
@@ -285,7 +257,7 @@ class ShardedIterableDataset(IterableDataset):
         Args:
             file_paths: List of data file paths
             load_fn: Function to load and yield samples from a file
-            shuffle_files: Whether to shuffle files each epoch
+            shuffle_files: Shuffle the order of this worker's files each epoch
             world_size: Total number of distributed processes (auto-detect if None)
             rank: Rank of current process (auto-detect if None)
         """
@@ -339,7 +311,11 @@ def create_optimized_dataloader(
     prefetch: bool = True,
     device: torch.device | str | None = None,
 ) -> DataLoader | AsyncPrefetcher | CUDAPrefetcher:
-    """Create an optimized DataLoader with optional prefetching.
+    """Create a DataLoader (wrapped in a ``CUDAPrefetcher`` for CUDA devices).
+
+    With ``distributed=True`` the loader uses a ``DistributedSampler``; call
+    ``loader.sampler.set_epoch(epoch)`` (``prefetcher.loader.sampler`` when
+    wrapped) every epoch, otherwise each epoch reuses the same shuffle.
 
     Args:
         dataset: PyTorch Dataset

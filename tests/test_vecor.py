@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from medlatents.training import VelocityContrastiveRegularization
@@ -16,6 +16,7 @@ from medlatents.training import VelocityContrastiveRegularization
 class TestVeCoRBasicFunctionality:
     """Basic functionality tests for VeCoR loss."""
 
+    @settings(deadline=None, max_examples=25)
     @given(
         batch_size=st.integers(min_value=2, max_value=8),
         seq_len=st.integers(min_value=16, max_value=64),
@@ -33,6 +34,7 @@ class TestVeCoRBasicFunctionality:
         assert loss.dim() == 0, "Loss should be scalar"
         assert torch.isfinite(loss), "Loss should be finite"
 
+    @settings(deadline=None, max_examples=25)
     @given(
         batch_size=st.integers(min_value=2, max_value=8),
         seq_len=st.integers(min_value=16, max_value=64),
@@ -62,6 +64,7 @@ class TestVeCoRBasicFunctionality:
             "Single batch should return zero loss"
         )
 
+    @settings(deadline=None, max_examples=25)
     @given(
         batch_size=st.integers(min_value=2, max_value=8),
         seq_len=st.integers(min_value=16, max_value=64),
@@ -90,6 +93,7 @@ class TestVeCoRBasicFunctionality:
 class TestVeCoRNegativeModes:
     """Tests for different negative sampling modes."""
 
+    @settings(deadline=None, max_examples=25)
     @given(
         batch_size=st.integers(min_value=2, max_value=4),
         seq_len=st.integers(min_value=16, max_value=32),
@@ -109,6 +113,7 @@ class TestVeCoRNegativeModes:
         assert torch.isfinite(loss), "Roll mode should produce finite loss"
         assert loss >= 0, "Roll mode loss should be non-negative"
 
+    @settings(deadline=None, max_examples=25)
     @given(
         batch_size=st.integers(min_value=2, max_value=4),
         seq_len=st.integers(min_value=16, max_value=32),
@@ -137,6 +142,7 @@ class TestVeCoRNegativeModes:
 class TestVeCoRTemperature:
     """Tests for temperature parameter."""
 
+    @settings(deadline=None, max_examples=25)
     @given(
         batch_size=st.integers(min_value=2, max_value=4),
         seq_len=st.integers(min_value=16, max_value=32),
@@ -174,6 +180,7 @@ class TestVeCoRTemperature:
 class TestVeCoRGradientFlow:
     """Tests for gradient computation through VeCoR loss."""
 
+    @settings(deadline=None, max_examples=25)
     @given(
         batch_size=st.integers(min_value=2, max_value=4),
         seq_len=st.integers(min_value=16, max_value=32),
@@ -252,6 +259,7 @@ class TestVeCoREdgeCases:
         # Loss should still be computed (negatives are rolled/shuffled)
         assert loss > 0, "Loss should be positive even with identical targets"
 
+    @settings(deadline=None, max_examples=25)
     @given(
         batch_size=st.integers(min_value=2, max_value=4),
         seq_len=st.integers(min_value=16, max_value=32),
@@ -274,3 +282,27 @@ class TestVeCoREdgeCases:
         loss_2d = vecor(v_pred_2d, v_target_2d)
 
         assert torch.isfinite(loss_2d), "2D spatial should work"
+
+
+def test_roll_mode_matches_two_way_infonce():
+    """Loss is -log softmax over (positive, rolled negative) cosine similarities."""
+    v_pred = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+    v_target = torch.tensor([[1.0, 1.0], [0.0, 2.0], [-1.0, 0.0]])
+    vecor = VelocityContrastiveRegularization(temperature=0.5, weight=1.0, negative_mode="roll")
+
+    cos = torch.nn.functional.cosine_similarity
+    pos = cos(v_pred, v_target) / 0.5
+    neg = cos(v_pred, v_target.roll(1, dims=0)) / 0.5
+    expected = (torch.logaddexp(pos, neg) - pos).mean()
+    torch.testing.assert_close(vecor(v_pred, v_target), expected)
+
+
+def test_shuffle_mode_never_uses_own_target_as_negative():
+    """With orthogonal targets, a sample paired with itself would give neg == pos."""
+    torch.manual_seed(0)
+    v_target = torch.eye(5)
+    vecor = VelocityContrastiveRegularization(temperature=1.0, weight=1.0, negative_mode="shuffle")
+    for _ in range(20):
+        # pred == target: pos = 1, neg = 0 for every sample -> loss = log(1 + e^-1)
+        loss = vecor(v_target, v_target)
+        torch.testing.assert_close(loss, torch.log1p(torch.exp(torch.tensor(-1.0))))

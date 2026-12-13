@@ -1,14 +1,10 @@
-"""Shared configuration constants for medlatents models."""
+"""Model-size presets shared by the model families and training scripts."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-
-# ============================================================================
-# Model Size Configurations
-# ============================================================================
 
 
 @dataclass(frozen=True)
@@ -81,28 +77,3 @@ def create_model_variants(
         variants[f"{base_name}-{size_name}"] = factory
 
     return variants
-
-
-DEFAULT_ROPE_THETA = 10000.0
-DEFAULT_MLP_RATIO = 4.0
-
-# Diffusion hyperparameters
-DIFFUSION_CONFIGS = {
-    "num_timesteps": 1000,
-    "schedule_type": "cosine",  # 'linear', 'cosine', 'quadratic', 'sigmoid'
-    "transition_type": "absorbing",  # 'absorbing', 'uniform', 'gaussian'
-    "hybrid_loss_coeff": 0.001,
-    "loss_type": "hybrid",  # 'vb', 'hybrid', 'cross_entropy'
-}
-
-BAYESIAN_FLOW_CONFIGS = {
-    "num_steps": 1000,
-    "sigma_schedule": "cosine",  # 'linear', 'cosine', 'log'
-    "sigma_min": 1e-4,
-    "sigma_max": 1.0,
-}
-
-# Training enhancements
-EMA_DECAY = 0.9999
-GRAD_CLIP_DEFAULT = 1.0
-WEIGHT_DECAY_DEFAULT = 0.01

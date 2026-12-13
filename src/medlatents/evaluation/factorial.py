@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from math import log
 
 import numpy as np
+from scipy.stats import rankdata
 
 
 @dataclass(frozen=True)
@@ -21,20 +22,6 @@ class FactorialCell:
 
 def _unique(values: Iterable[str]) -> list[str]:
     return sorted(set(values))
-
-
-def _rankdata(values: np.ndarray) -> np.ndarray:
-    order = np.argsort(values, kind="mergesort")
-    ranks = np.empty(len(values), dtype=float)
-    sorted_values = values[order]
-    start = 0
-    while start < len(values):
-        end = start + 1
-        while end < len(values) and sorted_values[end] == sorted_values[start]:
-            end += 1
-        ranks[order[start:end]] = (start + end - 1) / 2 + 1
-        start = end
-    return ranks
 
 
 def decompose_balanced_three_factor(
@@ -106,7 +93,7 @@ def mean_ranks_by_factor(cells: Iterable[FactorialCell]) -> dict[str, dict[str, 
 
     rows = list(cells)
     values = np.asarray([row.value for row in rows], dtype=float)
-    ranks = _rankdata(values)
+    ranks = rankdata(values)
     grouped: dict[str, dict[str, list[float]]] = {
         "quantizer": {},
         "vocabulary": {},

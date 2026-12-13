@@ -158,16 +158,15 @@ class DiTAttention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        q = apply_rotary_emb(q, freqs_cis)
-        k = apply_rotary_emb(k, freqs_cis)
-
-        # Apply QK LayerNorm for stability
+        # QK-norm must precede RoPE; normalising rotated vectors breaks relative positions.
         if self.q_norm is not None:
             q = self.q_norm(q)
         if self.k_norm is not None:
             k = self.k_norm(k)
+        q = apply_rotary_emb(q, freqs_cis)
+        k = apply_rotary_emb(k, freqs_cis)
 
-        x = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, scale=None)
+        x = F.scaled_dot_product_attention(q, k, v)
 
         x = x.transpose(1, 2).reshape(B, L, C)
         return self.proj(x)

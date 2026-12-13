@@ -1,19 +1,19 @@
-"""Step-by-step Preference Optimization (SPO) for iterative generative models.
+"""Step-by-step Preference Optimization (SPO) for iterative discrete generators.
 
-SPO applies DPO at each denoising step, allowing fine-grained control over
-the generation trajectory. This is particularly effective for diffusion and
-flow matching models where each step contributes to the final quality.
-
-The key insight is that preference learning at intermediate steps can guide
-the model to stay on high-quality generation paths.
+At each generation step SPO samples K candidate next states from a shared
+current state x_t, ranks them with a frozen step-aware preference model, and
+applies DPO to log p_theta(x_next | x_t) of the best vs the worst candidate.
+Generation then continues from a randomly chosen candidate.
 
 Reference:
-- "Step-by-step Preference Optimization for Text-to-Image Generation" (Liang et al., 2024, CVPR 2025)
+- "Aesthetic Post-Training Diffusion Models from Generic Preferences with
+  Step-by-step Preference Optimization" (Liang et al., CVPR 2025)
 """
 
 from __future__ import annotations
 
 import os
+import warnings
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -26,21 +26,14 @@ from torch import Tensor
 from torch_ema import ExponentialMovingAverage
 from tqdm import tqdm
 
+from .._common import LOG_EPS, build_accelerator, d3pm_reverse_probs, warmup_cosine_lr_scale
 from ..configs import PostTrainingConfig
 from .base import DPOLoss
 
 
 @dataclass
 class SPOStepOutput:
-    """Output from a single SPO step.
-
-    Attributes:
-        step_idx: Index of the denoising step
-        timestep: Continuous timestep value
-        loss: DPO loss at this step
-        chosen_state: Selected state to continue from
-        accuracy: Whether chosen had higher reward
-    """
+    """Output from a single SPO step (not produced by :class:`SPOTrainer` itself)."""
 
     step_idx: int
     timestep: float
@@ -50,14 +43,7 @@ class SPOStepOutput:
 
 
 class StepPreferenceModel(nn.Module):
-    """Timestep-aware preference model for SPO.
-
-    This model scores intermediate states at each denoising step,
-    allowing the model to learn step-specific preferences.
-
-    The architecture adds timestep conditioning to score states
-    appropriately at different noise levels.
-    """
+    """A timestep-aware :class:`RewardModel` scoring intermediate states: (x, t) -> [batch, 1]."""
 
     def __init__(
         self,
@@ -67,18 +53,7 @@ class StepPreferenceModel(nn.Module):
         vocab_size: int | None = None,
         seq_length: int = 256,
     ) -> None:
-        """Initialize step preference model.
-
-        Args:
-            hidden_size: Hidden dimension
-            depth: Number of transformer layers
-            num_heads: Number of attention heads
-            vocab_size: Vocabulary size for discrete tokens
-            seq_length: Maximum sequence length
-        """
         super().__init__()
-
-        # Use reward model architecture with timestep awareness
         from ..preference.reward_model import RewardModel
 
         self.reward_model = RewardModel(
@@ -87,43 +62,41 @@ class StepPreferenceModel(nn.Module):
             hidden_size=hidden_size,
             depth=depth,
             num_heads=num_heads,
-            timestep_aware=True,  # Key for SPO
+            timestep_aware=True,
         )
 
     def forward(self, x: Tensor, t: Tensor) -> Tensor:
-        """Score a state at timestep t.
-
-        Args:
-            x: Token sequence [batch, seq_len]
-            t: Timestep [batch]
-
-        Returns:
-            Scores [batch, 1]
-        """
         return self.reward_model(x, t)
 
 
 class SPOTrainer:
-    """Step-by-step Preference Optimization trainer.
+    """Step-by-step Preference Optimization for D3PM, MaskGIT and discrete flow models.
 
-    SPO operates by:
-    1. At each denoising step, generate K candidate states
-    2. Score candidates with a step-aware preference model
-    3. Apply DPO loss using best vs worst candidates
-    4. Randomly select one candidate to continue generation
+    The generator type is ``"flow"`` if ``flow_path`` is given, ``"diffusion"``
+    if ``diffusion`` (a :class:`D3PM`) is given, and ``"maskgit"`` if the model
+    has a ``mask_token``.
 
-    This provides fine-grained supervision throughout the generation
-    process, leading to better alignment than end-to-end DPO.
+    Transitions x_t -> x_next whose log-probability is optimised:
 
-    Example:
-        >>> # For D3PM diffusion
-        >>> trainer = SPOTrainer(
-        ...     model=backbone_model,
-        ...     config=config,
-        ...     diffusion=d3pm,
-        ...     step_scorer=step_preference_model,
-        ... )
-        >>> trainer.train(prompt_dataset)
+    - diffusion: one D3PM reverse step, x_next ~ p_theta(x_{t-1} | x_t). All T
+      timesteps are sampled; the SPO loss is applied at ``num_steps`` of them,
+      evenly spaced.
+    - maskgit / flow: ``num_steps`` unmasking steps from an all-mask state. At
+      step k, each still-masked position is revealed with probability
+      1 / (num_steps - k) (the linear mixture-path schedule, flow time t = k /
+      num_steps), using the same revealed positions for all K candidates, and
+      revealed tokens are drawn from the model's softmax. The log-probability is
+      the sum of the revealed tokens' log-probs; the reveal choice does not
+      depend on the model and cancels against the reference.
+
+    Models are called as ``model(x=x_t, t=t)`` (diffusion, flow) or
+    ``model(x_t, mask=x_t == mask_token)`` (maskgit), returning logits.
+
+    ``step_scorer`` is frozen. It must accept intermediate states, including
+    the mask token. If omitted, an untrained :class:`StepPreferenceModel` is
+    created and a warning is issued: its preferences are arbitrary.
+    ``ref_model`` (frozen) is the DPO reference; without it the loss is
+    reference-free.
     """
 
     def __init__(
@@ -135,37 +108,28 @@ class SPOTrainer:
         step_scorer: nn.Module | None = None,
         accelerator: Accelerator | None = None,
         vocab_size: int | None = None,
-        num_candidates: int = 4,
+        num_candidates: int | None = None,
         num_steps: int = 50,
+        ref_model: nn.Module | None = None,
     ) -> None:
-        """Initialize SPO trainer.
-
-        Args:
-            model: Generative model to train
-            config: Training configuration
-            diffusion: D3PM diffusion process (for diffusion models)
-            flow_path: Flow matching path (for flow models)
-            step_scorer: Model to score intermediate states
-            accelerator: Optional pre-configured accelerator
-            vocab_size: Vocabulary size
-            num_candidates: Number of candidates per step (K)
-            num_steps: Number of generation steps to optimize
-        """
-        self.model = model
         self.config = config
         self.diffusion = diffusion
         self.flow_path = flow_path
-        self.num_candidates = num_candidates
+        self.num_candidates = (
+            num_candidates if num_candidates is not None else config.num_candidates
+        )
         self.num_steps = num_steps
 
-        # Determine model type
-        self.model_type: Literal["diffusion", "flow", "maskgit"] = "diffusion"
+        self.model_type: Literal["diffusion", "flow", "maskgit"]
         if flow_path is not None:
             self.model_type = "flow"
+        elif diffusion is not None:
+            self.model_type = "diffusion"
         elif hasattr(model, "mask_token"):
             self.model_type = "maskgit"
+        else:
+            raise ValueError("SPOTrainer needs diffusion=, flow_path= or a model with mask_token")
 
-        # Get vocab size
         if vocab_size is None:
             if hasattr(model, "vocab_size"):
                 vocab_size = model.vocab_size
@@ -175,487 +139,265 @@ class SPOTrainer:
                 raise ValueError("vocab_size must be provided")
         self.vocab_size = vocab_size
 
-        # Setup accelerator
-        if accelerator is None:
-            fsdp_plugin = None
-            if config.use_fsdp:
-                from accelerate import FullyShardedDataParallelPlugin
-                from torch.distributed.fsdp.fully_sharded_data_parallel import (
-                    FullOptimStateDictConfig,
-                    FullStateDictConfig,
-                )
-
-                fsdp_plugin = FullyShardedDataParallelPlugin(
-                    state_dict_config=FullStateDictConfig(offload_to_cpu=True, rank0_only=False),
-                    optim_state_dict_config=FullOptimStateDictConfig(
-                        offload_to_cpu=True, rank0_only=False
-                    ),
-                )
-
-            self.accelerator = Accelerator(
-                gradient_accumulation_steps=config.gradient_accumulation_steps,
-                log_with="wandb" if config.wandb_project else None,
-                mixed_precision=config.mixed_precision,
-                fsdp_plugin=fsdp_plugin,
-            )
+        if self.model_type == "diffusion":
+            self.mask_token = getattr(diffusion, "mask_token", None)
+        elif self.model_type == "maskgit":
+            self.mask_token = model.mask_token
         else:
-            self.accelerator = accelerator
+            self.mask_token = vocab_size
 
-        # Set seed
+        self.accelerator = accelerator or build_accelerator(config)
         if config.seed is not None:
             set_seed(config.seed)
+        device = self.accelerator.device
 
-        # Setup step scorer
         if step_scorer is None:
-            step_scorer = StepPreferenceModel(
-                vocab_size=vocab_size,
-                seq_length=getattr(model, "seq_length", 256),
+            warnings.warn(
+                "SPOTrainer: no step_scorer given; using an untrained StepPreferenceModel, "
+                "whose preferences are arbitrary.",
+                stacklevel=2,
             )
-        self.step_scorer = step_scorer
+            state_vocab = vocab_size + 1 if self.mask_token == vocab_size else vocab_size
+            step_scorer = StepPreferenceModel(
+                vocab_size=state_vocab, seq_length=getattr(model, "seq_length", 256)
+            )
+        self.step_scorer = step_scorer.to(device).eval().requires_grad_(False)
+        self.ref_model = None
+        if ref_model is not None:
+            self.ref_model = ref_model.to(device).eval().requires_grad_(False)
 
-        # Setup optimizer (train both model and scorer)
         self.optimizer = torch.optim.AdamW(
-            list(model.parameters()) + list(step_scorer.parameters()),
-            lr=config.lr,
-            weight_decay=config.weight_decay,
+            model.parameters(), lr=config.lr, weight_decay=config.weight_decay
         )
-
-        # Setup EMA
         self.ema = None
         if config.use_ema:
             self.ema = ExponentialMovingAverage(model.parameters(), decay=config.ema_decay)
-
-        # DPO loss
         self.dpo_loss = DPOLoss(
             beta=config.beta,
             loss_type=config.loss_type,
+            label_smoothing=config.label_smoothing,
+            reference_free=self.ref_model is None,
         )
 
-        # Prepare with accelerator
-        self.model, self.step_scorer, self.optimizer = self.accelerator.prepare(
-            self.model, self.step_scorer, self.optimizer
-        )
-
+        self.model, self.optimizer = self.accelerator.prepare(model, self.optimizer)
         if self.ema is not None:
-            self.ema.to(self.accelerator.device)
+            self.ema.to(device)
 
-        # Training state
         self.global_step = 0
         self.best_accuracy = 0.0
 
+    # ------------------------------------------------------------------ #
+    # Transition kernel
+    # ------------------------------------------------------------------ #
     def _get_initial_state(self, batch_size: int, seq_length: int) -> Tensor:
-        """Get initial noisy state for generation."""
         device = self.accelerator.device
-
-        if self.model_type == "diffusion" and self.diffusion is not None:
-            if self.diffusion.transition_type == "absorbing":
-                return torch.full(
-                    (batch_size, seq_length),
-                    self.diffusion.mask_token,
-                    dtype=torch.long,
-                    device=device,
-                )
-            else:
-                return torch.randint(
-                    0,
-                    self.diffusion.num_classes,
-                    (batch_size, seq_length),
-                    device=device,
-                )
-        elif self.model_type == "maskgit":
-            mask_token = getattr(self.model, "mask_token", self.vocab_size)
+        if self.mask_token is not None:
             return torch.full(
-                (batch_size, seq_length),
-                mask_token,
-                dtype=torch.long,
-                device=device,
+                (batch_size, seq_length), self.mask_token, dtype=torch.long, device=device
             )
-        else:
-            # Flow: start from mask tokens
-            return torch.full(
-                (batch_size, seq_length),
-                self.vocab_size,
-                dtype=torch.long,
-                device=device,
-            )
+        # Uniform-transition D3PM starts from uniform noise.
+        return torch.randint(0, self.diffusion.num_classes, (batch_size, seq_length), device=device)
 
-    def _generate_candidates(
-        self,
-        x_t: Tensor,
-        t: Tensor,
-        num_candidates: int,
+    def _log_probs(self, model: nn.Module, x_t: Tensor, t: Tensor) -> Tensor:
+        """Per-position log-probabilities [batch, seq, classes] of the next state's tokens."""
+        if self.model_type == "diffusion":
+            probs = d3pm_reverse_probs(self.diffusion, model(x=x_t, t=t), x_t, t)
+            return probs.clamp_min(LOG_EPS).log()
+        if self.model_type == "maskgit":
+            logits = model(x_t, mask=x_t == self.mask_token)
+        else:
+            logits = model(x=x_t, t=t)
+        if 0 <= self.mask_token < logits.shape[-1]:
+            # Never "reveal" a position as the mask token.
+            logits = logits.masked_fill(
+                F.one_hot(torch.tensor(self.mask_token), logits.shape[-1]).bool().to(logits.device),
+                float("-inf"),
+            )
+        return F.log_softmax(logits, dim=-1)
+
+    def _sequence_logprob(self, log_probs: Tensor, x_t: Tensor, x_next: Tensor) -> Tensor:
+        """log p(x_next | x_t) [batch] from per-position log-probs."""
+        if self.model_type == "diffusion":
+            return log_probs.gather(-1, x_next.unsqueeze(-1)).squeeze(-1).sum(dim=-1)
+        # Only newly revealed positions were sampled from the model. Unrevealed
+        # positions hold the mask token, which may lie outside the logits.
+        revealed = (x_t == self.mask_token) & (x_next != x_t)
+        index = torch.where(revealed, x_next, torch.zeros_like(x_next))
+        token_lp = log_probs.gather(-1, index.unsqueeze(-1)).squeeze(-1)
+        return token_lp.masked_fill(~revealed, 0.0).sum(dim=-1)
+
+    def _transition_logprobs(
+        self, model: nn.Module, x_t: Tensor, t: Tensor, x_next: Tensor
     ) -> Tensor:
-        """Generate K candidate next states from current state.
+        """log p_model(x_next | x_t) [batch]."""
+        return self._sequence_logprob(self._log_probs(model, x_t, t), x_t, x_next)
 
-        Args:
-            x_t: Current state [batch, seq_len]
-            t: Current timestep [batch]
-            num_candidates: Number of candidates to generate
-
-        Returns:
-            Candidates [batch * num_candidates, seq_len]
-        """
-        batch_size, seq_len = x_t.shape
-
-        # Expand x_t for all candidates
-        x_t_expanded = x_t.unsqueeze(1).expand(-1, num_candidates, -1)
-        x_t_expanded = x_t_expanded.reshape(batch_size * num_candidates, seq_len)
-
-        t_expanded = t.unsqueeze(1).expand(-1, num_candidates)
-        t_expanded = t_expanded.reshape(batch_size * num_candidates)
-
-        # Generate candidates based on model type
-        if self.model_type == "diffusion" and self.diffusion is not None:
-            # D3PM: sample from reverse process
-            candidates = self.diffusion.p_sample(
-                self.model, x_t_expanded, t_expanded, temperature=1.0
-            )
-        elif self.model_type == "maskgit":
-            # MaskGIT: sample from logits
-            logits = self.model(x_t_expanded)
-            probs = F.softmax(logits, dim=-1)
-            candidates = torch.multinomial(probs.view(-1, self.vocab_size), num_samples=1).view(
-                batch_size * num_candidates, seq_len
-            )
-        else:
-            # Flow: sample from model prediction
-            logits = self.model(x=x_t_expanded, t=t_expanded)
-            probs = F.softmax(logits, dim=-1)
-            candidates = torch.multinomial(probs.view(-1, self.vocab_size), num_samples=1).view(
-                batch_size * num_candidates, seq_len
-            )
-
-        return candidates
-
-    def _score_candidates(
-        self,
-        candidates: Tensor,
-        t: Tensor,
-        num_candidates: int,
+    def _sample_candidates(
+        self, log_probs: Tensor, x_t: Tensor, num_candidates: int, reveal_prob: float
     ) -> Tensor:
-        """Score candidates with step-aware preference model.
-
-        Args:
-            candidates: Candidate states [batch * num_candidates, seq_len]
-            t: Timestep [batch]
-            num_candidates: Number of candidates per batch
-
-        Returns:
-            Scores [batch, num_candidates]
-        """
-        batch_size = t.shape[0]
-
-        # Expand t for all candidates
-        t_expanded = t.unsqueeze(1).expand(-1, num_candidates)
-        t_expanded = t_expanded.reshape(batch_size * num_candidates)
-
-        # Score all candidates
-        with torch.no_grad():
-            scores = self.step_scorer(candidates, t_expanded)  # [B*K, 1]
-
-        # Reshape to [batch, num_candidates]
-        scores = scores.view(batch_size, num_candidates)
-
-        return scores
-
-    def _compute_step_dpo_loss(
-        self,
-        candidates: Tensor,
-        scores: Tensor,
-        t: Tensor,
-        num_candidates: int,
-    ) -> tuple[Tensor, Tensor, float]:
-        """Compute DPO loss for a single generation step.
-
-        Args:
-            candidates: Candidate states [batch * num_candidates, seq_len]
-            scores: Candidate scores [batch, num_candidates]
-            t: Timestep [batch]
-            num_candidates: Number of candidates
-
-        Returns:
-            Tuple of (loss, chosen_state, accuracy)
-        """
-        batch_size = t.shape[0]
-        seq_len = candidates.shape[1]
-
-        # Reshape candidates
-        candidates = candidates.view(batch_size, num_candidates, seq_len)
-
-        # Get best and worst candidates
-        best_idx = scores.argmax(dim=1)  # [batch]
-        worst_idx = scores.argmin(dim=1)  # [batch]
-
-        # Gather chosen and rejected
-        batch_indices = torch.arange(batch_size, device=candidates.device)
-        chosen = candidates[batch_indices, best_idx]  # [batch, seq_len]
-        rejected = candidates[batch_indices, worst_idx]  # [batch, seq_len]
-
-        # Compute log-probs for DPO
-        # For SPO, we use the model's prediction probability at this timestep
-        if self.model_type == "diffusion" and self.diffusion is not None:
-            # For diffusion, use the model's denoising prediction
-            # This is approximate - use logits at current state
-            with torch.no_grad():
-                x_t_chosen = self.diffusion.q_sample(chosen, t)
-                x_t_rejected = self.diffusion.q_sample(rejected, t)
-
-            logits_chosen = self.model(x=x_t_chosen, t=t)
-            logits_rejected = self.model(x=x_t_rejected, t=t)
-
-            # Log-prob of predicting the chosen/rejected from noisy state
-            chosen_logprobs = (
-                -F.cross_entropy(
-                    logits_chosen.view(-1, self.vocab_size),
-                    chosen.view(-1),
-                    reduction="none",
-                )
-                .view(batch_size, -1)
-                .sum(dim=1)
-            )
-
-            rejected_logprobs = (
-                -F.cross_entropy(
-                    logits_rejected.view(-1, self.vocab_size),
-                    rejected.view(-1),
-                    reduction="none",
-                )
-                .view(batch_size, -1)
-                .sum(dim=1)
-            )
-        else:
-            # For MaskGIT/Flow, use direct prediction
-            logits_chosen = (
-                self.model(x=chosen, t=t) if self.model_type == "flow" else self.model(chosen)
-            )
-            logits_rejected = (
-                self.model(x=rejected, t=t) if self.model_type == "flow" else self.model(rejected)
-            )
-
-            chosen_logprobs = (
-                -F.cross_entropy(
-                    logits_chosen.view(-1, self.vocab_size),
-                    chosen.view(-1),
-                    reduction="none",
-                )
-                .view(batch_size, -1)
-                .sum(dim=1)
-            )
-
-            rejected_logprobs = (
-                -F.cross_entropy(
-                    logits_rejected.view(-1, self.vocab_size),
-                    rejected.view(-1),
-                    reduction="none",
-                )
-                .view(batch_size, -1)
-                .sum(dim=1)
-            )
-
-        # Compute DPO loss (reference-free for simplicity in SPO)
-        dpo_output = self.dpo_loss(
-            chosen_logprobs=chosen_logprobs,
-            rejected_logprobs=rejected_logprobs,
-            ref_chosen_logprobs=torch.zeros_like(chosen_logprobs),
-            ref_rejected_logprobs=torch.zeros_like(rejected_logprobs),
+        """Draw ``num_candidates`` next states [batch, K, seq] from shared x_t."""
+        batch_size, seq_len, num_classes = log_probs.shape
+        tokens = torch.multinomial(
+            log_probs.detach().exp().reshape(-1, num_classes), num_candidates, replacement=True
         )
+        tokens = tokens.view(batch_size, seq_len, num_candidates).permute(0, 2, 1)
+        if self.model_type == "diffusion":
+            return tokens
+        reveal = (x_t == self.mask_token) & (torch.rand_like(x_t, dtype=torch.float) < reveal_prob)
+        return torch.where(reveal.unsqueeze(1), tokens, x_t.unsqueeze(1))
 
-        # Randomly select one candidate to continue from (not necessarily best)
-        random_idx = torch.randint(0, num_candidates, (batch_size,), device=candidates.device)
-        continue_state = candidates[batch_indices, random_idx]
+    # ------------------------------------------------------------------ #
+    # Training
+    # ------------------------------------------------------------------ #
+    def _spo_step(
+        self, x_t: Tensor, t: Tensor, reveal_prob: float = 1.0
+    ) -> tuple[Tensor, Tensor, float]:
+        """SPO loss at one step from shared state ``x_t``; returns (loss, next state, accuracy)."""
+        batch_size = x_t.shape[0]
+        k = self.num_candidates
+        log_probs = self._log_probs(self.model, x_t, t)
+        candidates = self._sample_candidates(log_probs, x_t, k, reveal_prob)  # [B, K, L]
 
-        return dpo_output.loss, continue_state, dpo_output.accuracy.item()
+        with torch.no_grad():
+            scores = self.step_scorer(candidates.flatten(0, 1), t.repeat_interleave(k))
+        scores = scores.view(batch_size, k)
+        rows = torch.arange(batch_size, device=x_t.device)
+        chosen = candidates[rows, scores.argmax(dim=1)]
+        rejected = candidates[rows, scores.argmin(dim=1)]
+
+        ref_chosen = ref_rejected = None
+        if self.ref_model is not None:
+            with torch.no_grad():
+                ref_log_probs = self._log_probs(self.ref_model, x_t, t)
+                ref_chosen = self._sequence_logprob(ref_log_probs, x_t, chosen)
+                ref_rejected = self._sequence_logprob(ref_log_probs, x_t, rejected)
+
+        output = self.dpo_loss(
+            chosen_logprobs=self._sequence_logprob(log_probs, x_t, chosen),
+            rejected_logprobs=self._sequence_logprob(log_probs, x_t, rejected),
+            ref_chosen_logprobs=ref_chosen,
+            ref_rejected_logprobs=ref_rejected,
+        )
+        next_state = candidates[rows, torch.randint(0, k, (batch_size,), device=x_t.device)]
+        return output.loss, next_state, output.accuracy.item()
+
+    def _schedule(self, batch_size: int) -> list[tuple[Tensor, float, bool]]:
+        """(t, reveal_prob, apply_spo_loss) for each generation step."""
+        device = self.accelerator.device
+        if self.model_type == "diffusion":
+            num_timesteps = self.diffusion.num_timesteps
+            spo_steps = set(
+                torch.linspace(num_timesteps - 1, 0, min(self.num_steps, num_timesteps))
+                .round()
+                .long()
+                .tolist()
+            )
+            return [
+                (torch.full((batch_size,), t, dtype=torch.long, device=device), 1.0, t in spo_steps)
+                for t in range(num_timesteps - 1, -1, -1)
+            ]
+        return [
+            (
+                torch.full((batch_size,), k / self.num_steps, device=device),
+                1.0 / (self.num_steps - k),
+                True,
+            )
+            for k in range(self.num_steps)
+        ]
 
     def train_step(self, seq_length: int) -> dict[str, float]:
-        """Execute one SPO training step.
-
-        Generates a full trajectory with step-wise DPO optimization.
-
-        Args:
-            seq_length: Sequence length for generation
-
-        Returns:
-            Dictionary of metrics
-        """
+        """Generate one batch with SPO losses along the trajectory and take an optimiser step."""
         batch_size = self.config.batch_size
-        device = self.accelerator.device
-
-        # Initialize state
         x_t = self._get_initial_state(batch_size, seq_length)
+        losses, accuracies = [], []
 
-        total_loss = 0.0
-        total_accuracy = 0.0
-        num_steps_computed = 0
-
-        # Generate timestep schedule
-        if self.model_type == "diffusion" and self.diffusion is not None:
-            timesteps = (
-                torch.linspace(self.diffusion.num_timesteps - 1, 0, self.num_steps)
-                .long()
-                .to(device)
-            )
-        else:
-            timesteps = torch.linspace(1.0, 0.0, self.num_steps).to(device)
-
-        for step_idx, t_val in enumerate(timesteps):
-            # Skip last step (t=0)
-            if self.model_type == "diffusion":
-                if t_val <= 0:
-                    continue
-                t = torch.full((batch_size,), t_val.item(), dtype=torch.long, device=device)
+        for t, reveal_prob, apply_loss in self._schedule(batch_size):
+            if apply_loss:
+                loss, x_t, accuracy = self._spo_step(x_t, t, reveal_prob)
+                losses.append(loss)
+                accuracies.append(accuracy)
             else:
-                if t_val <= 1e-3:
-                    continue
-                t = torch.full((batch_size,), t_val.item(), device=device)
+                with torch.no_grad():
+                    log_probs = self._log_probs(self.model, x_t, t)
+                    x_t = self._sample_candidates(log_probs, x_t, 1, reveal_prob)[:, 0]
 
-            # Generate candidates
-            candidates = self._generate_candidates(x_t, t, self.num_candidates)
-
-            # Score candidates
-            scores = self._score_candidates(candidates, t, self.num_candidates)
-
-            # Compute DPO loss and get next state
-            loss, x_t, accuracy = self._compute_step_dpo_loss(
-                candidates, scores, t, self.num_candidates
-            )
-
-            total_loss += loss
-            total_accuracy += accuracy
-            num_steps_computed += 1
-
-        # Average loss over steps
-        if num_steps_computed > 0:
-            avg_loss = total_loss / num_steps_computed
-        else:
-            avg_loss = torch.tensor(0.0, device=device)
-
-        # Backward pass
+        avg_loss = torch.stack(losses).mean()
         self.accelerator.backward(avg_loss)
-
-        # Gradient clipping
         if self.accelerator.sync_gradients:
             self.accelerator.clip_grad_norm_(self.model.parameters(), self.config.grad_clip)
-
         self.optimizer.step()
         self.optimizer.zero_grad()
-
-        # Update EMA
         if self.ema is not None:
             self.ema.update()
 
         return {
             "loss": avg_loss.item(),
-            "accuracy": total_accuracy / max(num_steps_computed, 1),
-            "steps_computed": num_steps_computed,
+            "accuracy": sum(accuracies) / len(accuracies),
+            "steps_computed": len(losses),
         }
 
     def train(self, seq_length: int = 256) -> dict[str, list[float]]:
-        """Run full SPO training loop.
-
-        Args:
-            seq_length: Sequence length for generation
-
-        Returns:
-            Training history
-        """
-        # Initialize wandb if configured
+        """Run ``config.max_steps`` SPO steps; returns the logged loss/accuracy history."""
         if self.config.wandb_project:
             self.accelerator.init_trackers(
                 project_name=self.config.wandb_project,
                 config=self.config.to_dict(),
                 init_kwargs={
-                    "wandb": {
-                        "entity": self.config.wandb_entity,
-                        "name": self.config.run_name,
-                    }
+                    "wandb": {"entity": self.config.wandb_entity, "name": self.config.run_name}
                 },
             )
-
         os.makedirs(self.config.logdir, exist_ok=True)
+        history: dict[str, list[float]] = {"train_loss": [], "train_accuracy": []}
 
-        history = {
-            "train_loss": [],
-            "train_accuracy": [],
-        }
-
-        # Training loop
         self.model.train()
-        self.step_scorer.train()
         pbar = tqdm(range(self.config.max_steps), desc="SPO Training")
-
         for self.global_step in pbar:
-            # Learning rate warmup
-            if self.global_step < self.config.warmup_steps:
-                lr_scale = (self.global_step + 1) / self.config.warmup_steps
-            else:
-                progress = (self.global_step - self.config.warmup_steps) / (
-                    self.config.max_steps - self.config.warmup_steps
-                )
-                lr_scale = 0.5 * (1 + torch.cos(torch.tensor(progress * 3.14159)))
-                lr_scale = lr_scale.item()
-
-            lr = self.config.lr * lr_scale
+            lr = self.config.lr * warmup_cosine_lr_scale(
+                self.global_step, self.config.warmup_steps, self.config.max_steps
+            )
             for pg in self.optimizer.param_groups:
                 pg["lr"] = lr
 
-            # Training step
             with self.accelerator.accumulate(self.model):
                 metrics = self.train_step(seq_length)
 
-            # Logging
             if self.global_step % self.config.log_every == 0:
                 metrics["lr"] = lr
                 if self.accelerator.is_main_process:
                     self.accelerator.log(metrics, step=self.global_step)
-                pbar.set_postfix(
-                    loss=f"{metrics['loss']:.4f}",
-                    acc=f"{metrics['accuracy']:.4f}",
-                )
+                pbar.set_postfix(loss=f"{metrics['loss']:.4f}", acc=f"{metrics['accuracy']:.4f}")
                 history["train_loss"].append(metrics["loss"])
                 history["train_accuracy"].append(metrics["accuracy"])
 
-            # Checkpointing
             if self.global_step % self.config.save_every == 0:
                 self.save_checkpoint("latest")
 
         pbar.close()
-
         if self.config.wandb_project:
             self.accelerator.end_training()
-
         return history
 
     def save_checkpoint(self, name: str = "latest") -> None:
-        """Save training checkpoint."""
-        checkpoint_path = os.path.join(self.config.logdir, f"spo_checkpoint_{name}.pt")
-
-        unwrapped_model = self.accelerator.unwrap_model(self.model)
-        unwrapped_scorer = self.accelerator.unwrap_model(self.step_scorer)
-
         checkpoint = {
-            "model": unwrapped_model.state_dict(),
-            "step_scorer": unwrapped_scorer.state_dict(),
+            "model": self.accelerator.unwrap_model(self.model).state_dict(),
+            "step_scorer": self.step_scorer.state_dict(),
             "optimizer": self.optimizer.state_dict(),
             "step": self.global_step,
             "config": self.config.to_dict(),
         }
-
         if self.ema is not None:
             checkpoint["ema"] = self.ema.state_dict()
-
-        self.accelerator.save(checkpoint, checkpoint_path)
+        self.accelerator.save(
+            checkpoint, os.path.join(self.config.logdir, f"spo_checkpoint_{name}.pt")
+        )
 
     def load_checkpoint(self, path: str) -> None:
-        """Load training checkpoint."""
-        # save_checkpoint stores only state_dicts/ints and config.to_dict() (a
-        # primitives dict), so the checkpoint contains no arbitrary Python objects.
+        # The checkpoint holds only state_dicts, ints and a primitives dict.
         checkpoint = torch.load(path, map_location=self.accelerator.device, weights_only=True)
-
         self.model.load_state_dict(checkpoint["model"])
         self.step_scorer.load_state_dict(checkpoint["step_scorer"])
         self.optimizer.load_state_dict(checkpoint["optimizer"])
         self.global_step = checkpoint["step"]
-
         if self.ema is not None and "ema" in checkpoint:
             self.ema.load_state_dict(checkpoint["ema"])
 

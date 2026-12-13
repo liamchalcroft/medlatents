@@ -24,19 +24,21 @@ class FeatureExtractor(nn.Module):
 
 
 class InceptionV3Features(FeatureExtractor):
-    """
-    InceptionV3 feature extractor (standard FID).
+    """2048-d pool3 features of torchvision's ImageNet InceptionV3.
 
-    Uses pool3 features (2048-dimensional) from ImageNet-pretrained InceptionV3.
-    Note: Suboptimal for medical images but provided for compatibility.
+    These are torchvision weights, not the TF-ported FID Inception used by
+    pytorch-fid/torchmetrics, so values are not comparable to published FID.
+    For the FID-192 numbers used in this project see
+    :class:`~medlatents.evaluation.InceptionPool3FeatureExtractor`.
     """
 
     def __init__(self, device: str = "cuda"):
         super().__init__()
         self.device = device
 
-        # Load pretrained InceptionV3
-        inception = models.inception_v3(pretrained=True, transform_input=False)
+        inception = models.inception_v3(
+            weights=models.Inception_V3_Weights.IMAGENET1K_V1, transform_input=False
+        )
         inception.eval()
 
         # Extract feature layers (up to pool3)
@@ -128,7 +130,7 @@ class RadImageNetFeatures(FeatureExtractor):
                 raise FileNotFoundError("RadImageNet weights not provided")
 
             # Load RadImageNet-pretrained ResNet50
-            self.model = models.resnet50(pretrained=False)
+            self.model = models.resnet50(weights=None)
             state_dict = torch.load(model_path, map_location=device, weights_only=True)
             self.model.load_state_dict(state_dict)
 

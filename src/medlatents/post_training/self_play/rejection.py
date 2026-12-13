@@ -28,6 +28,7 @@ from torch import Tensor
 from torch_ema import ExponentialMovingAverage
 from tqdm import tqdm
 
+from .._common import build_accelerator
 from ..configs import PostTrainingConfig
 
 
@@ -95,31 +96,7 @@ class RFTTrainer:
                 raise ValueError("vocab_size must be provided")
         self.vocab_size = vocab_size
 
-        # Setup accelerator
-        if accelerator is None:
-            fsdp_plugin = None
-            if config.use_fsdp:
-                from accelerate import FullyShardedDataParallelPlugin
-                from torch.distributed.fsdp.fully_sharded_data_parallel import (
-                    FullOptimStateDictConfig,
-                    FullStateDictConfig,
-                )
-
-                fsdp_plugin = FullyShardedDataParallelPlugin(
-                    state_dict_config=FullStateDictConfig(offload_to_cpu=True, rank0_only=False),
-                    optim_state_dict_config=FullOptimStateDictConfig(
-                        offload_to_cpu=True, rank0_only=False
-                    ),
-                )
-
-            self.accelerator = Accelerator(
-                gradient_accumulation_steps=config.gradient_accumulation_steps,
-                log_with="wandb" if config.wandb_project else None,
-                mixed_precision=config.mixed_precision,
-                fsdp_plugin=fsdp_plugin,
-            )
-        else:
-            self.accelerator = accelerator
+        self.accelerator = accelerator or build_accelerator(config)
 
         if config.seed is not None:
             set_seed(config.seed)
@@ -245,42 +222,29 @@ class RFTTrainer:
         self,
         samples: Tensor,
     ) -> Tensor:
-        """Compute fine-tuning loss on selected samples.
+        """Masked-token cross-entropy on the selected samples.
 
-        Uses negative log-likelihood to encourage generating
-        high-quality samples.
+        maskgit: 15% of positions are masked. Otherwise (mask-source discrete flow,
+        t=0 all masked, t=1 clean): each token is kept with probability t ~ U(0, 1).
+        The loss is taken on masked positions only; on visible positions the target
+        is the input itself.
         """
         batch_size, seq_length = samples.shape
+        mask_token = getattr(self.model, "mask_token", self.vocab_size)
 
         if self.model_type == "maskgit":
-            # Train with random masking
-            mask_token = getattr(self.model, "mask_token", self.vocab_size)
-            mask_ratio = 0.15
-
-            mask = torch.rand(batch_size, seq_length, device=samples.device) < mask_ratio
-            if not mask.any():
-                # Ensure at least one mask
-                mask[:, 0] = True
-
-            masked = samples.clone()
-            masked[mask] = mask_token
-
-            logits = self.model(masked, mask=mask)
-            loss = F.cross_entropy(
-                logits.view(-1, self.vocab_size),
-                samples.view(-1),
-            )
-
+            mask = torch.rand(batch_size, seq_length, device=samples.device) < 0.15
         else:
-            # Flow-style: train at random timestep
             t = torch.rand(batch_size, device=samples.device)
-            logits = self.model(x=samples, t=t)
-            loss = F.cross_entropy(
-                logits.view(-1, self.vocab_size),
-                samples.view(-1),
-            )
+            mask = torch.rand(batch_size, seq_length, device=samples.device) >= t[:, None]
+        mask[:, 0] |= ~mask.any(dim=1)  # at least one masked position per sample
 
-        return loss
+        corrupted = samples.masked_fill(mask, mask_token)
+        if self.model_type == "maskgit":
+            logits = self.model(corrupted, mask=mask)
+        else:
+            logits = self.model(x=corrupted, t=t)
+        return F.cross_entropy(logits[mask], samples[mask])
 
     def train_step(
         self,

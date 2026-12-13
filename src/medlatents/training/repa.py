@@ -1,22 +1,14 @@
-"""REPA: Representation Alignment for faster diffusion training.
+"""Representation-alignment losses for diffusion/flow transformers.
 
-Implements:
-- REPALoss: Alignment loss between DiT hidden states and pretrained encoder features
-- REPAProjection: MLP projection head for feature alignment
-- HASTEScheduler: Stage-wise termination of alignment loss (HASTE)
-- AttentionAlignmentLoss: Attention map distillation for holistic alignment
-
-Reference papers:
-- REPA: "Representation Alignment for Generation" (arXiv:2410.06940, ICLR'25 Oral)
-- HASTE: "REPA Works Until It Doesn't" (arXiv:2505.16792)
-
-Key insight: Aligning DiT hidden states with frozen encoder (DINOv2, SigLIP)
-features at high-noise timesteps dramatically accelerates training (17x speedup).
-However, alignment helps early but can hurt later - HASTE terminates it optimally.
+- ``REPAProjection`` / ``REPALoss``: REPA (Yu et al., arXiv:2410.06940).
+- ``MultiEncoderREPA``: REPA against several frozen encoders at once.
+- ``AttentionAlignmentLoss`` / ``HASTEScheduler``: attention distillation and
+  stage-wise termination of alignment from HASTE (arXiv:2505.16792).
 """
 
 from __future__ import annotations
 
+import math
 from typing import Literal
 
 import torch
@@ -25,29 +17,23 @@ import torch.nn.functional as F
 
 
 class REPAProjection(nn.Module):
-    """MLP projection head for REPA feature alignment.
+    """MLP projector mapping DiT hidden states into the encoder feature space.
 
-    Projects DiT hidden states to the same dimension as the target encoder
-    for similarity computation. Applied after early-to-mid transformer blocks.
+    As in REPA, only the DiT side is projected; encoder features are compared as
+    they are. A learnable map on the encoder side would let both branches
+    collapse to a shared constant and drive the cosine loss to its minimum
+    without aligning anything.
 
     Args:
-        hidden_dim: DiT hidden dimension (input)
-        target_dim: Target encoder dimension (e.g., 768 for DINOv2-B)
-        proj_dim: Projection space dimension (for similarity computation)
-        num_layers: Number of MLP layers
-        activation: Activation function
-        dropout: Dropout probability
-
-    Usage:
-        proj = REPAProjection(hidden_dim=1024, target_dim=768, proj_dim=256)
-
-        # In forward pass, after block k:
-        hidden = dit_block_k(x)
-        proj_hidden = proj(hidden)  # [batch, seq, proj_dim]
+        hidden_dim: DiT hidden size (input).
+        target_dim: Encoder feature size (output), e.g. 768 for DINOv2-B.
+        proj_dim: Width of the MLP's hidden layers (unused when ``num_layers == 1``).
+        num_layers: Number of linear layers.
+        activation: ``"gelu"`` or ``"silu"``.
+        dropout: Dropout after each hidden activation.
     """
 
     projection: nn.Sequential
-    target_proj: nn.Module
 
     def __init__(
         self,
@@ -59,108 +45,81 @@ class REPAProjection(nn.Module):
         dropout: float = 0.0,
     ):
         super().__init__()
+        if num_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {num_layers}")
+        activations = {"gelu": nn.GELU, "silu": nn.SiLU}
+        if activation not in activations:
+            raise ValueError(f"activation must be one of {sorted(activations)}, got {activation}")
 
         self.hidden_dim = hidden_dim
         self.target_dim = target_dim
         self.proj_dim = proj_dim
 
-        # Build MLP
-        act_fn = nn.GELU() if activation == "gelu" else nn.SiLU()
-
         layers: list[nn.Module] = []
         in_dim = hidden_dim
-        for i in range(num_layers - 1):
-            layers.extend(
-                [
-                    nn.Linear(in_dim, proj_dim),
-                    act_fn,
-                ]
-            )
+        for _ in range(num_layers - 1):
+            layers.extend([nn.Linear(in_dim, proj_dim), activations[activation]()])
             if dropout > 0:
                 layers.append(nn.Dropout(dropout))
             in_dim = proj_dim
-        layers.append(nn.Linear(in_dim, proj_dim))
-
+        layers.append(nn.Linear(in_dim, target_dim))
         self.projection = nn.Sequential(*layers)
 
-        # Target projection (if target_dim != proj_dim)
-        if target_dim != proj_dim:
-            self.target_proj = nn.Linear(target_dim, proj_dim)
-        else:
-            self.target_proj = nn.Identity()
-
-        self._init_weights()
-
-    def _init_weights(self) -> None:
-        """Initialize projection weights."""
         for module in self.modules():
             if isinstance(module, nn.Linear):
                 nn.init.xavier_uniform_(module.weight)
-                if module.bias is not None:
-                    nn.init.zeros_(module.bias)
+                nn.init.zeros_(module.bias)
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-    ) -> torch.Tensor:
-        """Project hidden states to alignment space.
-
-        Args:
-            hidden_states: DiT hidden states [batch, seq, hidden_dim]
-
-        Returns:
-            Projected features [batch, seq, proj_dim]
-        """
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Project ``[..., hidden_dim]`` hidden states to ``[..., target_dim]``."""
         return self.projection(hidden_states)
 
-    def project_target(
-        self,
-        target_features: torch.Tensor,
-    ) -> torch.Tensor:
-        """Project target encoder features to alignment space.
+    def project_target(self, target_features: torch.Tensor) -> torch.Tensor:
+        """Return encoder features unchanged (targets are not projected; see class docs)."""
+        return target_features
 
-        Args:
-            target_features: Encoder features [batch, seq, target_dim]
 
-        Returns:
-            Projected features [batch, seq, proj_dim]
-        """
-        return self.target_proj(target_features)
+def _alignment_loss(
+    proj_hidden: torch.Tensor,
+    target: torch.Tensor,
+    normalize: bool = True,
+    loss_type: str = "cosine",
+) -> torch.Tensor:
+    """Per-token alignment loss between projected hidden states and encoder features."""
+    if normalize:
+        proj_hidden = F.normalize(proj_hidden, dim=-1)
+        target = F.normalize(target, dim=-1)
+    if loss_type == "cosine":
+        return -(proj_hidden * target).sum(dim=-1).mean()
+    if loss_type == "mse":
+        return F.mse_loss(proj_hidden, target)
+    raise ValueError(f"loss_type must be 'cosine' or 'mse', got {loss_type}")
 
 
 class REPALoss(nn.Module):
-    """REPA: Representation Alignment Loss for accelerated diffusion training.
+    """REPA alignment loss: negative cosine similarity between projected DiT
+    hidden states and frozen encoder features (Yu et al., ICLR 2025,
+    arXiv:2410.06940).
 
-    Aligns DiT hidden states with frozen pretrained encoder features using
-    cosine similarity. Applied only at high-noise timesteps where semantic
-    alignment provides the most benefit.
+    Encoder features are detached, so the encoder never receives gradients.
 
-    The key insight from REPA is that early in denoising (high t), the model
-    benefits from semantic guidance from a pretrained encoder. As denoising
-    progresses (low t), the model needs to focus on fine details.
-
-    Reference:
-        Yu et al., "Representation Alignment for Generation" (ICLR'25 Oral)
-        https://arxiv.org/abs/2410.06940
+    ``timestep_threshold`` restricts the loss to samples with
+    ``timesteps > timestep_threshold``. This is a medlatents extension (REPA itself
+    aligns at every timestep; use ``0.0`` to reproduce it), and it assumes that
+    larger ``timesteps`` mean *more* noise. Medlatents' rectified flow uses the
+    opposite convention (t=0 is noise), so pass ``1 - t`` there.
 
     Args:
-        hidden_dim: DiT hidden dimension
-        target_dim: Target encoder dimension
-        proj_dim: Projection dimension for alignment
-        timestep_threshold: Only apply at t > threshold (default 0.5)
-        weight: Loss weight relative to denoising loss
-        normalize: Whether to L2-normalize before similarity
-        loss_type: 'cosine' or 'mse'
-
-    Usage:
-        repa = REPALoss(hidden_dim=1024, target_dim=768)
-
-        # In training loop:
-        hidden_states = extract_hidden_from_dit(model, x_t, t)
-        target_features = frozen_encoder(clean_images)
-
-        repa_loss = repa(hidden_states, target_features, t)
-        total_loss = denoising_loss + repa_loss
+        hidden_dim: DiT hidden size.
+        target_dim: Encoder feature size.
+        proj_dim: Hidden width of the projector MLP.
+        timestep_threshold: Only samples with ``t > threshold`` contribute.
+        weight: Multiplier applied to the returned loss.
+        normalize: L2-normalise both sides before comparing.
+        loss_type: ``"cosine"`` (REPA) or ``"mse"``.
+        num_proj_layers: Number of linear layers in the projector.
+        projection: Use this projector instead of building one (e.g. to share it
+            with an optimizer group created elsewhere).
     """
 
     def __init__(
@@ -173,6 +132,7 @@ class REPALoss(nn.Module):
         normalize: bool = True,
         loss_type: Literal["cosine", "mse"] = "cosine",
         num_proj_layers: int = 2,
+        projection: REPAProjection | None = None,
     ):
         super().__init__()
 
@@ -180,14 +140,14 @@ class REPALoss(nn.Module):
             raise ValueError(f"timestep_threshold must be in [0, 1], got {timestep_threshold}")
         if weight < 0:
             raise ValueError(f"weight must be non-negative, got {weight}")
+        if loss_type not in ("cosine", "mse"):
+            raise ValueError(f"loss_type must be 'cosine' or 'mse', got {loss_type}")
 
         self.timestep_threshold = timestep_threshold
         self.weight = weight
         self.normalize = normalize
         self.loss_type = loss_type
-
-        # Projection head
-        self.projection = REPAProjection(
+        self.projection = projection or REPAProjection(
             hidden_dim=hidden_dim,
             target_dim=target_dim,
             proj_dim=proj_dim,
@@ -200,44 +160,24 @@ class REPALoss(nn.Module):
         target_features: torch.Tensor,
         timesteps: torch.Tensor,
     ) -> torch.Tensor:
-        """Compute REPA alignment loss.
+        """Compute the weighted alignment loss.
 
         Args:
-            hidden_states: DiT hidden states [batch, seq, hidden_dim]
-            target_features: Encoder features [batch, seq, target_dim]
-            timesteps: Current timesteps [batch], in [0, 1]
+            hidden_states: DiT hidden states ``[batch, seq, hidden_dim]``.
+            target_features: Encoder features ``[batch, seq, target_dim]``.
+            timesteps: ``[batch]`` in ``[0, 1]``, larger = noisier.
 
         Returns:
-            Weighted alignment loss (scalar)
+            Scalar loss (zero if no sample passes the timestep threshold).
         """
-        # Only apply at high-noise timesteps
         mask = timesteps > self.timestep_threshold
-
         if not mask.any():
-            return torch.tensor(0.0, device=hidden_states.device, dtype=hidden_states.dtype)
+            return hidden_states.new_zeros(())
 
-        # Select samples above threshold
-        hidden_masked = hidden_states[mask]
-        target_masked = target_features[mask]
-
-        # Project to alignment space
-        proj_hidden = self.projection(hidden_masked)
-        proj_target = self.projection.project_target(target_masked)
-
-        # Normalize if requested
-        if self.normalize:
-            proj_hidden = F.normalize(proj_hidden, dim=-1, p=2)
-            proj_target = F.normalize(proj_target, dim=-1, p=2)
-
-        # Compute loss
-        if self.loss_type == "cosine":
-            # Negative cosine similarity (minimize to maximize similarity)
-            # Per-token similarity, averaged
-            similarity = (proj_hidden * proj_target).sum(dim=-1)  # [masked_batch, seq]
-            loss = -similarity.mean()
-        else:  # mse
-            loss = F.mse_loss(proj_hidden, proj_target)
-
+        proj_hidden = self.projection(hidden_states[mask])
+        loss = _alignment_loss(
+            proj_hidden, target_features[mask].detach(), self.normalize, self.loss_type
+        )
         return self.weight * loss
 
 
@@ -294,7 +234,7 @@ class AttentionAlignmentLoss(nn.Module):
         mask = timesteps > self.timestep_threshold
 
         if not mask.any():
-            return torch.tensor(0.0, device=student_attn.device, dtype=student_attn.dtype)
+            return student_attn.new_zeros(())
 
         student_masked = student_attn[mask]
         teacher_masked = teacher_attn[mask]
@@ -376,6 +316,10 @@ class HASTEScheduler:
     ):
         if termination_step <= 0:
             raise ValueError(f"termination_step must be positive, got {termination_step}")
+        if termination_mode not in ("hard", "linear", "cosine"):
+            raise ValueError(
+                f"termination_mode must be 'hard', 'linear' or 'cosine', got {termination_mode}"
+            )
 
         self.termination_step = termination_step
         self.termination_mode = termination_mode
@@ -419,11 +363,7 @@ class HASTEScheduler:
             return self.initial_repa_weight * (1 - progress)
 
         elif self.termination_mode == "cosine":
-            return (
-                self.initial_repa_weight
-                * 0.5
-                * (1 + torch.cos(torch.tensor(progress * 3.14159)).item())
-            )
+            return self.initial_repa_weight * 0.5 * (1 + math.cos(math.pi * progress))
 
         return 0.0
 
@@ -539,28 +479,13 @@ class MultiEncoderREPA(nn.Module):
         mask = timesteps > self.timestep_threshold
 
         if not mask.any():
-            return torch.tensor(0.0, device=hidden_states.device, dtype=hidden_states.dtype)
+            return hidden_states.new_zeros(())
 
         hidden_masked = hidden_states[mask]
-
-        total_loss = torch.tensor(0.0, device=hidden_states.device, dtype=hidden_states.dtype)
-
-        for projection, target_features in zip(self.projections, target_features_list):
-            target_masked = target_features[mask]
-
-            # Project both to alignment space
-            proj_hidden = projection(hidden_masked)
-            proj_target = projection.project_target(target_masked)  # type: ignore[operator]
-
-            # Normalize
-            proj_hidden = F.normalize(proj_hidden, dim=-1, p=2)
-            proj_target = F.normalize(proj_target, dim=-1, p=2)
-
-            # Cosine similarity loss
-            similarity = (proj_hidden * proj_target).sum(dim=-1)
-            loss = -similarity.mean()
-
-            total_loss = total_loss + loss
+        total_loss = sum(
+            _alignment_loss(projection(hidden_masked), target_features[mask].detach())
+            for projection, target_features in zip(self.projections, target_features_list)
+        )
 
         # Average over encoders
         total_loss = total_loss / self.num_encoders

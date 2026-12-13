@@ -1,11 +1,12 @@
-"""Inpainting utilities for all discrete latent model families.
+"""Token-space inpainting for each discrete model family.
 
-Supports:
-- Autoregressive: Iterative inpainting with confidence masking
-- MaskGIT: Natural inpainting with bidirectional context
-- Flow Matching: Conditional flow from masked state
-- D3PM/Diffusion: Repaint algorithm
-- Bayesian Flow: Conditional refinement
+``mask`` is True for known tokens and False for tokens to generate.
+
+- Autoregressive: left-to-right sampling of masked tokens
+- MaskGIT: iterative confidence-based unmasking
+- Flow matching: mixture-path Euler sampling with known tokens clamped
+- D3PM: RePaint
+- Bayesian flow: Bayesian updates on unknown tokens only
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from jaxtyping import Int
 
-from .base import apply_token_mask, confidence_mask
+from .base import apply_token_mask
 
 
 @torch.no_grad()
@@ -26,54 +27,29 @@ def inpaint_autoregressive(
     tokens: Int[torch.Tensor, "batch seq"],
     mask: torch.Tensor,
     mask_token: int,
-    num_iterations: int = 5,
     temperature: float = 1.0,
     top_p: float | None = 0.95,
-    confidence_threshold: float = 0.1,
 ) -> Int[torch.Tensor, "batch seq"]:
-    """Inpaint using autoregressive model with iterative refinement."""
+    """Inpaint with a causal model by sampling masked tokens left to right.
+
+    Each masked token i is drawn from p(x_i | x_<i) (the logits at position
+    i - 1), conditioned on the already-inpainted prefix. Context to the right of
+    a masked token is not used. ``mask`` is True for known tokens, as a (seq,)
+    or (batch, seq) tensor; the first token must be known.
+    """
     from ..sampling import sample_nucleus
 
-    result = tokens.clone()
+    keep = mask.expand_as(tokens) if mask.dim() == 1 else mask
+    if not keep[:, 0].all():
+        raise ValueError("The first token has no left context and must be known")
 
-    # Apply initial mask
-    result = apply_token_mask(result, mask, mask_token)
-
-    for _iteration in range(num_iterations):
-        # Forward pass
-        logits = model(result)
-
-        # Apply temperature and get logits for masked positions
-        scaled_logits = logits / temperature
-
-        # Apply nucleus filtering if top_p is set
+    result = apply_token_mask(tokens, mask, mask_token)
+    for i in (~keep).any(dim=0).nonzero().flatten().tolist():
+        logits = model(result[:, :i])[:, -1] / temperature
         if top_p is not None and top_p < 1.0:
-            # Reshape for batch filtering: [batch * seq_len, vocab_size]
-            batch_size, seq_len, vocab_size = scaled_logits.shape
-            flat_logits = scaled_logits.view(-1, vocab_size)
-            filtered_flat = sample_nucleus(flat_logits, p=top_p)
-            scaled_logits = filtered_flat.view(batch_size, seq_len, vocab_size)
-
-        # Sample all positions at once
-        probs = F.softmax(scaled_logits, dim=-1)
-        sampled = torch.multinomial(probs.view(-1, probs.size(-1)), num_samples=1)
-        sampled = sampled.view(result.shape)
-
-        # Only update masked positions (where mask is False)
-        result = torch.where(mask.unsqueeze(0).expand_as(result), result, sampled)
-
-        # Check confidence
-        final_logits = model(result)
-        conf_mask = confidence_mask(final_logits, confidence_threshold)
-
-        # Update mask to include high-confidence predictions
-        # Only re-generate positions that are still low confidence
-        mask = mask | conf_mask.all(dim=0)  # Keep if all samples are confident
-
-        # Early stopping if all positions are confident
-        if mask.all():
-            break
-
+            logits = sample_nucleus(logits, p=top_p)
+        sampled = torch.multinomial(F.softmax(logits, dim=-1), num_samples=1).squeeze(-1)
+        result[:, i] = torch.where(keep[:, i], result[:, i], sampled)
     return result
 
 
@@ -112,15 +88,14 @@ def inpaint_maskgit(
     # Create scheduler
     scheduler = MaskGITScheduler(num_iterations=num_steps, schedule=schedule)
 
-    # Iterative refinement — scheduler.step takes the (batch, seq) "is-masked"
-    # mask, which is the negation of our visible mask.
+    # scheduler.step takes the "still masked" mask and returns it shrunk; tokens
+    # committed at earlier steps must not be resampled.
+    still_masked = ~mask_b
     for step in range(num_steps):
         logits = model(result)
-        result, _current_mask = scheduler.step(
-            logits, result, ~mask_b, step, temperature=temperature
+        result, still_masked = scheduler.step(
+            logits, result, still_masked, step, temperature=temperature
         )
-        # Preserve known (visible) tokens after each step.
-        result = torch.where(mask_b, tokens, result)
 
     return result
 
@@ -133,58 +108,50 @@ def inpaint_flow_matching(
     mask_token: int,
     num_steps: int = 100,
     temperature: float = 1.0,
-    path_type: str = "polynomial",
+    path_exponent: float = 2.0,
     source_dist_type: str = "uniform",
     vocab_size: int = 1024,
 ) -> Int[torch.Tensor, "batch seq"]:
-    """Inpaint using flow matching with conditional generation."""
+    """Inpaint with a discrete flow-matching model (mixture path, kappa(t) = t**exponent).
+
+    Unknown tokens start from the source distribution (``mask_token`` for the
+    "mask" source, uniform over ``vocab_size`` otherwise) and follow the Euler
+    update of the mixture path: at each step a token jumps to a sample of
+    p(x_1 | x_t) with probability (kappa(t+h) - kappa(t)) / (1 - kappa(t)).
+    Known tokens (``mask`` True) stay clean throughout. ``model(x_t=..., time=...)``
+    must return logits over x_1.
+    """
     from ..flow_matching import get_path, get_source_distribution
 
-    device = tokens.device
-    batch_size, seq_len = tokens.shape
+    unknown = ~(mask.expand_as(tokens) if mask.dim() == 1 else mask)
+    source = get_source_distribution(source_dist_type, vocab_size, mask_token=mask_token)
+    kappa = get_path("polynomial", exponent=path_exponent).scheduler.kappa
 
-    # Initialize result with known and unknown regions
-    result = tokens.clone()
+    x = torch.where(unknown, source.sample_like(tokens), tokens)
+    times = torch.linspace(0.0, 1.0, num_steps + 1, device=tokens.device)
+    for t, t_next in zip(times[:-1], times[1:]):
+        logits = model(x_t=x, time=t.expand(tokens.shape[0])) / temperature
+        x1 = torch.multinomial(F.softmax(logits.float(), dim=-1).flatten(0, -2), 1).view_as(x)
+        k_t, k_next = kappa(t), kappa(t_next)
+        jump_prob = ((k_next - k_t) / (1 - k_t).clamp_min(1e-8)).clamp(max=1.0)
+        jump = unknown & (torch.rand(x.shape, device=x.device) < jump_prob)
+        x = torch.where(jump, x1, x)
+    return x
 
-    # Initialize masked regions from source distribution
-    mask_token = getattr(model, "special_tokens", None)
-    mask_id = mask_token.mask if mask_token is not None else None
-    source_dist = get_source_distribution(source_dist_type, vocab_size, mask_token=mask_id)
-    masked_init = source_dist.sample((batch_size, (~mask).sum().item())).to(device)
 
-    # Place initialized masked tokens
-    result[:, ~mask] = masked_init
-
-    # Setup path
-    get_path(path_type, power=2.0)
-
-    # Flow from t=0 to t=1
-    time_steps = torch.linspace(0.0, 1.0, num_steps, device=device)
-    dt = time_steps[1] - time_steps[0]
-
-    for t in time_steps[:-1]:
-        t_batch = t.expand(batch_size)
-
-        # Get velocity
-        v = model(x_t=result, time=t_batch)
-
-        # Apply temperature
-        if temperature != 1.0:
-            v = v / temperature
-
-        # Update only masked positions
-        result_next = result + v * dt
-
-        # Convert to tokens
-        if source_dist_type == "mask":
-            result_next = torch.argmax(result_next, dim=-1)
-
-        # Preserve known tokens
-        result_next[:, mask] = tokens[:, mask]
-
-        result = result_next
-
-    return result
+def _repaint_schedule(num_levels: int, jump_length: int, jump_n_sample: int) -> list[int]:
+    """Noise levels visited by RePaint (Lugmayr et al., 2022, Algorithm 1 + appendix)."""
+    jumps = dict.fromkeys(range(0, num_levels - jump_length, jump_length), jump_n_sample - 1)
+    level, levels = num_levels, [num_levels]
+    while level >= 1:
+        level -= 1
+        levels.append(level)
+        if jumps.get(level, 0) > 0:
+            jumps[level] -= 1
+            for _ in range(jump_length):
+                level += 1
+                levels.append(level)
+    return levels
 
 
 @torch.no_grad()
@@ -193,48 +160,43 @@ def inpaint_diffusion_repaint(
     diffusion,  # D3PM instance
     tokens: Int[torch.Tensor, "batch seq"],
     mask: torch.Tensor,
-    num_steps: int = 50,
     jump_length: int = 10,
     jump_n_sample: int = 10,
 ) -> Int[torch.Tensor, "batch seq"]:
-    """Inpaint using RePaint algorithm for discrete diffusion (D3PM)."""
-    device = tokens.device
-    batch_size, seq_len = tokens.shape
+    """RePaint inpainting for a D3PM.
 
-    # Start from noise
-    x_t = torch.randint(0, diffusion.num_classes, (batch_size, seq_len), device=device)
+    At every reverse step the unknown tokens come from ``diffusion.p_sample``
+    and the known tokens (``mask`` True) from ``q(x_{t-1} | x_0)``. Every
+    ``jump_length`` steps the sample is re-noised ``jump_length`` steps with the
+    forward process and denoised again, ``jump_n_sample - 1`` times
+    (``jump_n_sample=1`` disables resampling). Uses all diffusion timesteps.
+    """
+    batch_size = tokens.shape[0]
+    known = mask.expand_as(tokens) if mask.dim() == 1 else mask
 
-    # Timesteps for reverse process
-    timesteps = torch.linspace(diffusion.num_timesteps - 1, 0, num_steps, device=device).long()
+    def at(t: int) -> torch.Tensor:
+        return torch.full((batch_size,), t, device=tokens.device, dtype=torch.long)
 
-    for i, t in enumerate(timesteps):
-        t_batch = t.expand(batch_size)
+    def forward_one_step(x: torch.Tensor, t: int) -> torch.Tensor:
+        """Sample x_t ~ q(x_t | x_{t-1})."""
+        if diffusion._matrix_free:  # absorbing: stay with prob alpha_t, else mask
+            keep = torch.rand(x.shape, device=x.device) < diffusion.alphas[t]
+            return torch.where(keep | (x == diffusion.mask_token), x, diffusion.mask_token)
+        probs = diffusion.Q_t[t][x]  # rows of Q_t: P(x_t = . | x_{t-1})
+        return torch.multinomial(probs.flatten(0, -2), 1).view_as(x)
 
-        # Reverse diffusion step (denoise)
-        logits = model(x=x_t, t=t_batch)
-        probs = F.softmax(logits, dim=-1)
-
-        # Sample from predicted distribution
-        x_0_pred = torch.multinomial(probs.view(-1, diffusion.num_classes), num_samples=1).view(
-            batch_size, seq_len
-        )
-
-        # Apply mask: keep known regions
-        x_0_pred[:, mask] = tokens[:, mask]
-
-        # Forward diffusion on known regions (if not last step and doing jumps)
-        if i < len(timesteps) - 1 and (i + 1) % jump_length == 0 and jump_n_sample > 0:
-            # Jump back: add noise to known regions
-            jump_t = min(t + jump_length, diffusion.num_timesteps - 1)
-            jump_t_batch = torch.full((batch_size,), jump_t, device=device)
-
-            # Forward diffuse known regions
-            x_t_known = diffusion.q_sample(tokens[:, mask].unsqueeze(0), jump_t_batch)
-            x_0_pred[:, mask] = x_t_known.squeeze(0)
-
-        x_t = x_0_pred
-
-    return x_t
+    # level l holds x_{l-1} (l noise steps applied); level 0 is clean data
+    num_levels = diffusion.num_timesteps
+    levels = _repaint_schedule(num_levels, jump_length, jump_n_sample)
+    x = diffusion.q_sample(tokens, at(num_levels - 1))
+    for cur, nxt in zip(levels[:-1], levels[1:]):
+        if nxt < cur:
+            x_unknown = diffusion.p_sample(model, x, at(cur - 1))
+            x_known = tokens if nxt == 0 else diffusion.q_sample(tokens, at(nxt - 1))
+            x = torch.where(known, x_known, x_unknown)
+        else:
+            x = forward_one_step(x, cur)
+    return x
 
 
 @torch.no_grad()
@@ -264,11 +226,12 @@ def inpaint_bayesian_flow(
             torch.full((batch_size,), float(i), device=device), continuous_time=False
         )
 
-        # Sample from current distribution
+        # Sample from current distribution; known tokens are fed in exactly
         probs = F.softmax(params / temperature, dim=-1)
         x_current = torch.multinomial(probs.view(-1, num_classes), num_samples=1).view(
             batch_size, seq_len
         )
+        x_current = torch.where(mask, tokens, x_current)
 
         # Get network prediction
         t = torch.full((batch_size,), i / num_steps, device=device)
@@ -308,17 +271,22 @@ def inpaint_volume(
     rasterization_method: str = "hilbert",
     **inpaint_kwargs,
 ) -> torch.Tensor:
-    """End-to-end volume inpainting: volume → tokens → inpaint → volume."""
+    """End-to-end inpainting: volume -> tokens -> inpaint -> volume.
+
+    ``tokenizer.encode(volume)`` must return a [batch, seq] token sequence
+    rasterized with ``rasterization_method``, and ``mask`` (True = keep) must
+    be given on the token grid, not at voxel resolution. ``model_type="diffusion"``
+    also needs ``diffusion=<D3PM>`` in ``inpaint_kwargs``.
+    """
     from .base import spatial_to_sequence_mask
 
-    device = volume.device
-
-    # Tokenize volume
     tokens = tokenizer.encode(volume)
-
-    # Convert spatial mask to sequence mask
-    seq_mask = spatial_to_sequence_mask(mask, rasterization_method)
-    seq_mask = seq_mask.to(device)
+    seq_mask = spatial_to_sequence_mask(mask, rasterization_method).to(volume.device)
+    if seq_mask.shape[-1] != tokens.shape[-1]:
+        raise ValueError(
+            f"mask covers {seq_mask.shape[-1]} positions but the tokenizer produced "
+            f"{tokens.shape[-1]} tokens; give the mask on the token grid"
+        )
 
     # Inpaint in token space
     if model_type == "autoreg":
@@ -328,7 +296,9 @@ def inpaint_volume(
     elif model_type == "flow":
         inpainted_tokens = inpaint_flow_matching(model, tokens, seq_mask, **inpaint_kwargs)
     elif model_type == "diffusion":
-        inpainted_tokens = inpaint_diffusion_repaint(model, tokens, seq_mask, **inpaint_kwargs)
+        inpainted_tokens = inpaint_diffusion_repaint(
+            model, tokens=tokens, mask=seq_mask, **inpaint_kwargs
+        )
     elif model_type == "bayesian_flow":
         inpainted_tokens = inpaint_bayesian_flow(model, tokens, seq_mask, **inpaint_kwargs)
     else:

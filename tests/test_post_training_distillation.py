@@ -1,8 +1,7 @@
 """Tests for the post-training distillation subsystem.
 
 Covers:
-- reflow.py: ReflowPairGenerator pair construction + the straightened-trajectory
-  cross-entropy loss (shape + differentiability) used by ReflowTrainer.train_on_pairs.
+- reflow.py: ReflowPairGenerator pair construction and ReflowTrainer.train_on_pairs.
 - consistency.py: pure helpers (pseudo_huber_loss, discretization / EMA schedules),
   preconditioning coefficients (boundary condition f(x, 0) = x), the consistency
   function, and the self-consistency / EMA-teacher behaviour of the train step.
@@ -21,7 +20,6 @@ import math
 import pytest
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from medlatents.flow_matching.core import MixtureDiscreteProbPath, PolynomialConvexScheduler
 from medlatents.post_training.configs import PostTrainingConfig
@@ -107,7 +105,7 @@ def test_reflow_pair_generator_builds_noise_data_pairs():
     assert torch.all(noise == vocab_size)
     assert noise.dtype == torch.long
 
-    # The REAL data is preserved as the target x_1 (not the model's generation).
+    # The real data is the target x_1 (no generation happens).
     assert torch.equal(returned_data, data)
 
 
@@ -142,103 +140,6 @@ def test_reflow_pair_generator_returns_cpu_tensors():
     noise, returned_data = gen.generate_pairs(data, batch_size=4)
     assert noise.device.type == "cpu"
     assert returned_data.device.type == "cpu"
-
-
-# ---------------------------------------------------------------------------
-# reflow: straightened-trajectory loss (mirrors ReflowTrainer.train_on_pairs)
-# ---------------------------------------------------------------------------
-
-
-def _reflow_loss(model, path, vocab_size, x_0, x_1, t):
-    """Replicate the exact loss computed inside ReflowTrainer.train_on_pairs.
-
-    The trainer wraps this in an accelerate loop; here we exercise the same
-    math directly so we can assert on shape + differentiability without
-    constructing an Accelerator.
-    """
-    path_sample = path.sample(t, x_0, x_1)
-    x_t = path_sample.x_t
-    logits = model(x=x_t, t=t)
-    loss = F.cross_entropy(logits.reshape(-1, vocab_size), x_1.reshape(-1))
-    return loss, logits
-
-
-def test_reflow_loss_shape_and_scalar():
-    torch.manual_seed(2)
-    vocab_size = 12
-    seq_len = 7
-    bs = 4
-    model = TinyDiscreteModel(vocab_size)
-    path = MixtureDiscreteProbPath(PolynomialConvexScheduler(n=1.0))
-
-    x_0 = torch.randint(0, vocab_size, (bs, seq_len))
-    x_1 = torch.randint(0, vocab_size, (bs, seq_len))
-    t = torch.rand(bs)
-
-    loss, logits = _reflow_loss(model, path, vocab_size, x_0, x_1, t)
-
-    # Logits have the [B, L, vocab] shape the CE reshape relies on.
-    assert logits.shape == (bs, seq_len, vocab_size)
-    # Loss is a finite scalar.
-    assert loss.shape == ()
-    assert torch.isfinite(loss)
-    # Cross-entropy lower bound.
-    assert loss.item() >= 0.0
-
-
-def test_reflow_loss_is_differentiable():
-    """The straightened-trajectory loss must produce gradients on model params."""
-    torch.manual_seed(3)
-    vocab_size = 10
-    seq_len = 5
-    bs = 3
-    model = TinyDiscreteModel(vocab_size)
-    path = MixtureDiscreteProbPath(PolynomialConvexScheduler(n=1.0))
-
-    x_0 = torch.randint(0, vocab_size, (bs, seq_len))
-    x_1 = torch.randint(0, vocab_size, (bs, seq_len))
-    t = torch.rand(bs)
-
-    loss, _ = _reflow_loss(model, path, vocab_size, x_0, x_1, t)
-    loss.backward()
-
-    grads = [p.grad for p in model.parameters() if p.grad is not None]
-    assert len(grads) > 0
-    assert any(torch.any(g != 0) for g in grads)
-    for g in grads:
-        assert torch.isfinite(g).all()
-
-
-def test_reflow_loss_at_t0_pushes_toward_predicting_x1():
-    """At t=0 the path is pure source noise; CE on real targets is still well-defined.
-
-    Sanity check that a couple of gradient steps reduce the reflow loss, i.e. the
-    objective genuinely trains the model to predict x_1 from the interpolated state.
-    """
-    torch.manual_seed(4)
-    vocab_size = 6
-    seq_len = 4
-    bs = 8
-    model = TinyDiscreteModel(vocab_size, hidden=24)
-    path = MixtureDiscreteProbPath(PolynomialConvexScheduler(n=1.0))
-    opt = torch.optim.SGD(model.parameters(), lr=0.5)
-
-    x_0 = torch.full((bs, seq_len), vocab_size, dtype=torch.long)  # mask source
-    x_1 = torch.randint(0, vocab_size, (bs, seq_len))
-
-    # Fixed t to make the optimisation deterministic.
-    t = torch.full((bs,), 0.3)
-
-    losses = []
-    for _ in range(25):
-        opt.zero_grad()
-        # Re-sample the (stochastic) path each step, as the trainer does.
-        loss, _ = _reflow_loss(model, path, vocab_size, x_0, x_1, t)
-        loss.backward()
-        opt.step()
-        losses.append(loss.item())
-
-    assert losses[-1] < losses[0], f"reflow loss did not decrease: {losses[0]} -> {losses[-1]}"
 
 
 # ---------------------------------------------------------------------------
@@ -284,44 +185,29 @@ def test_pseudo_huber_loss_differentiable():
     assert torch.isfinite(x.grad).all()
 
 
-def test_discretization_schedule_monotone_endpoints():
-    total = 1000
-    s0, s1 = 10, 1280
-    sched = get_discretization_schedule(total, s0=s0, s1=s1, rho=7.0)
-
-    n_start = sched(0)
-    n_end = sched(total)
-
-    # Start near s0, end at s1.
-    assert n_start == s0
-    assert n_end == s1
-    # Non-decreasing over training (rho > 0, progress**rho monotone increasing).
-    prev = sched(0)
-    for step in range(0, total + 1, 50):
-        cur = sched(step)
-        assert cur >= prev
-        assert isinstance(cur, int)
-        prev = cur
-    # Always within [s0, s1].
-    assert s0 <= sched(total // 2) <= s1
+def test_discretization_schedule_is_ict_doubling():
+    # iCT: N(k) = min(s0 * 2^floor(k/K'), s1) + 1, K' = floor(K / (log2(s1/s0) + 1)).
+    total, s0, s1 = 800, 10, 80  # log2(8) + 1 = 4 stages of K' = 200 steps
+    sched = get_discretization_schedule(total, s0=s0, s1=s1)
+    assert [sched(k) for k in (0, 199, 200, 400, 600, 799, 10_000)] == [
+        11,
+        11,
+        21,
+        41,
+        81,
+        81,
+        81,
+    ]
 
 
-def test_ema_decay_schedule_in_range_and_increasing():
-    total = 1000
-    s0, s1, mu0 = 10, 1280, 0.95
+def test_ema_decay_schedule_follows_discretization():
+    total, s0, s1, mu0 = 1000, 10, 1280, 0.95
     sched = get_ema_decay_schedule(total, s0=s0, s1=s1, mu0=mu0)
-
-    decay_start = sched(0)
-    decay_end = sched(total)
-
-    # At step 0: n == s0 so mu == exp(s0*log(mu0)/s0) == mu0.
-    assert math.isclose(decay_start, mu0, rel_tol=1e-6)
-    # Decay increases toward 1 as N grows (more averaging at higher discretization).
-    assert decay_end > decay_start
-    # Valid EMA decay range.
+    n = get_discretization_schedule(total, s0=s0, s1=s1)
     for step in range(0, total + 1, 100):
-        d = sched(step)
-        assert 0.0 < d < 1.0
+        assert math.isclose(sched(step), math.exp(s0 * math.log(mu0) / n(step)))
+        assert 0.0 < sched(step) < 1.0
+    assert sched(total) > sched(0)
 
 
 # ---------------------------------------------------------------------------
@@ -405,52 +291,112 @@ def test_consistency_requires_teacher_for_distillation(shared_accelerator):
 
 
 def test_consistency_preconditioning_boundary_condition(cont_trainer):
-    """Boundary condition f(x, sigma_min->0) = x via c_skip(0)=1, c_out(0)=0.
+    """f(x, sigma_min) = x exactly: c_skip(sigma_min) = 1, c_out(sigma_min) = 0.
 
-    This is the defining property of consistency models (Song et al., 2023).
+    Regression: c_skip/c_out were the EDM ones, which only satisfy this at sigma = 0,
+    a level that is never used (Song et al., 2023, Appendix C).
     """
     trainer = cont_trainer
     dev = trainer.accelerator.device
-    # At sigma == 0: c_skip = sigma_data^2 / sigma_data^2 = 1, c_out = 0, so the
-    # preconditioned output equals the input x exactly.
-    sigma0 = torch.zeros(3, device=dev)
-    assert torch.allclose(trainer._c_skip(sigma0), torch.ones(3, device=dev))
-    assert torch.allclose(trainer._c_out(sigma0), torch.zeros(3, device=dev))
+    sigma_min = torch.full((3,), trainer.sigma_min, device=dev)
+    assert torch.allclose(trainer._c_skip(sigma_min), torch.ones(3, device=dev))
+    assert torch.equal(trainer._c_out(sigma_min), torch.zeros(3, device=dev))
 
     x = torch.randn(3, 4, 4, device=dev)
-    out = trainer._consistency_function(trainer.student, x, sigma0, t=sigma0)
-    assert out.shape == x.shape
-    assert torch.allclose(out, x, atol=1e-5)
+    out = trainer._consistency_function(trainer.student, x, sigma_min, t=sigma_min)
+    assert torch.allclose(out, x, atol=1e-6)
 
 
-def test_consistency_preconditioning_coeffs_consistent(cont_trainer):
-    """c_skip, c_out, c_in must satisfy their Karras/EDM definitions."""
+def test_consistency_preconditioning_coeffs(cont_trainer):
     trainer = cont_trainer
     sigma = torch.tensor([0.1, 1.0, 5.0, 50.0], device=trainer.accelerator.device)
-    sd = trainer.sigma_data
+    sd, smin = trainer.sigma_data, trainer.sigma_min
 
-    c_skip = trainer._c_skip(sigma)
-    c_out = trainer._c_out(sigma)
-    c_in = trainer._c_in(sigma)
-
-    assert torch.allclose(c_skip, sd**2 / (sigma**2 + sd**2))
-    assert torch.allclose(c_out, sigma * sd / (sigma**2 + sd**2).sqrt())
-    assert torch.allclose(c_in, 1.0 / (sigma**2 + sd**2).sqrt())
-    # As sigma grows, c_skip -> 0 (model output dominates).
-    assert c_skip[0] > c_skip[-1]
+    assert torch.allclose(trainer._c_skip(sigma), sd**2 / ((sigma - smin) ** 2 + sd**2))
+    assert torch.allclose(trainer._c_out(sigma), (sigma - smin) * sd / (sigma**2 + sd**2).sqrt())
+    assert torch.allclose(trainer._c_in(sigma), 1.0 / (sigma**2 + sd**2).sqrt())
 
 
-def test_consistency_sigma_schedule_is_karras_decreasing(cont_trainer):
-    """sigma schedule spans [sigma_min, sigma_max] and is monotone decreasing in index."""
+def test_consistency_sigma_schedule_is_karras_increasing(cont_trainer):
     trainer = cont_trainer
-    n = 8
-    sigmas = trainer._get_sigma_schedule(n)
-    assert sigmas.shape == (n,)
-    # index 0 -> sigma_max, index n-1 -> sigma_min (Karras ordering).
-    assert torch.isclose(sigmas[0], torch.tensor(trainer.sigma_max), rtol=1e-4)
-    assert torch.isclose(sigmas[-1], torch.tensor(trainer.sigma_min), rtol=1e-4)
-    # Strictly decreasing.
-    assert torch.all(sigmas[1:] < sigmas[:-1])
+    sigmas = trainer._get_sigma_schedule(8)
+    assert sigmas.shape == (8,)
+    assert torch.isclose(sigmas[0], torch.tensor(trainer.sigma_min), rtol=1e-4)
+    assert torch.isclose(sigmas[-1], torch.tensor(trainer.sigma_max), rtol=1e-4)
+    assert torch.all(sigmas[1:] > sigmas[:-1])
+
+
+def _record_consistency_calls(trainer):
+    """Wrap _consistency_function to record (x, sigma, grad_enabled) per call."""
+    calls = []
+    original = trainer._consistency_function
+
+    def wrapped(model, x, sigma, t=None):
+        calls.append((x.detach().clone(), sigma.detach().clone(), torch.is_grad_enabled()))
+        return original(model, x, sigma, t)
+
+    trainer._consistency_function = wrapped
+    return calls
+
+
+@pytest.mark.parametrize("mode", ["training", "distillation"])
+def test_consistency_target_is_at_the_lower_noise_level(shared_accelerator, mode):
+    # Regression: the Karras schedule was indexed from sigma_max downwards, so the
+    # "previous" level was the *higher* one and the student was trained to match
+    # a noisier target instead of the adjacent, less noisy one.
+    teacher = TinyContinuousModel(4) if mode == "distillation" else None
+    trainer = _make_consistency_trainer(shared_accelerator, mode=mode, teacher=teacher)
+    calls = _record_consistency_calls(trainer)
+    batch = torch.randn(16, 4, 4, device=trainer.accelerator.device)
+    getattr(trainer, f"train_step_{mode}")(batch)
+
+    (_, target_sigma, target_grad), (_, student_sigma, student_grad) = calls
+    assert not target_grad and student_grad
+    assert torch.all(student_sigma > target_sigma)
+
+
+def test_consistency_distillation_teacher_takes_euler_step(shared_accelerator):
+    # Regression: the teacher "step" jumped to the x_0 estimate x - sigma * eps
+    # instead of the ODE step x + (sigma_i - sigma_{i+1}) * eps.
+    class ConstantEps(nn.Module):
+        def forward(self, x, t):
+            return torch.ones_like(x)
+
+    trainer = _make_consistency_trainer(
+        shared_accelerator, mode="distillation", teacher=ConstantEps()
+    )
+    calls = _record_consistency_calls(trainer)
+    torch.manual_seed(3)
+    batch = torch.randn(8, 4, 4, device=trainer.accelerator.device)
+    trainer.train_step_distillation(batch)
+
+    (x_target, sigma_prev, _), (x_student, sigma, _) = calls
+    expected = x_student + (sigma_prev - sigma).view(-1, 1, 1)
+    torch.testing.assert_close(x_target, expected)
+
+
+def test_consistency_training_on_4d_images(shared_accelerator):
+    # Regression: scalings used .view(-1, 1, 1), which only broadcasts for 3-D input.
+    trainer = _make_consistency_trainer(shared_accelerator, mode="training")
+    batch = torch.randn(3, 2, 4, 4, device=trainer.accelerator.device)
+    metrics = trainer.train_step_training(batch)
+    assert math.isfinite(metrics["loss"])
+
+
+def test_consistency_training_discrete_runs_and_updates(shared_accelerator):
+    # Regression: the discrete path returned argmax tokens as the prediction, so
+    # cross_entropy got integer "logits" and raised.
+    from medlatents.diffusion.d3pm import D3PM
+
+    d3pm = D3PM(num_classes=7, num_timesteps=10)
+    trainer = _make_consistency_trainer(
+        shared_accelerator, mode="training", diffusion=d3pm, channels=d3pm.effective_num_classes
+    )
+    before = [p.detach().clone() for p in trainer.student.parameters()]
+    batch = torch.randint(0, 7, (4, 6), device=trainer.accelerator.device)
+    metrics = trainer.train_step_training(batch)
+    assert math.isfinite(metrics["loss"])
+    assert any(not torch.equal(b, a) for b, a in zip(before, trainer.student.parameters()))
 
 
 def test_consistency_function_continuous_shape_and_grad(cont_trainer):
@@ -554,12 +500,21 @@ def test_consistency_function_on_cuda(cont_trainer):  # pragma: no cover - needs
     assert out.device.type == dev.type
 
 
-def test_reflow_trainer_class_is_importable():
-    """Smoke check that the trainer class exists with the documented attributes.
-
-    The full ReflowTrainer.__init__ builds an Accelerator + optimizer; the
-    training/loss math it relies on is covered by the _reflow_loss tests above.
-    """
-    assert hasattr(ReflowTrainer, "reflow_iteration")
-    assert hasattr(ReflowTrainer, "train_on_pairs")
-    assert hasattr(ReflowTrainer, "_collect_data_samples")
+def test_reflow_trainer_train_on_pairs_reduces_loss(shared_accelerator):
+    torch.manual_seed(4)
+    vocab_size, seq_len = 6, 4
+    config = PostTrainingConfig(
+        method="reflow", batch_size=8, lr=0.05, log_every=1, use_ema=False, wandb_project=None
+    )
+    trainer = ReflowTrainer(
+        model=TinyDiscreteModel(vocab_size, hidden=24),
+        config=config,
+        path=MixtureDiscreteProbPath(PolynomialConvexScheduler(n=1.0)),
+        vocab_size=vocab_size,
+        accelerator=shared_accelerator,
+    )
+    data = torch.randint(0, vocab_size, (8, seq_len)).repeat(4, 1)
+    noise, data = trainer.pair_generator.generate_pairs(data)
+    history = trainer.train_on_pairs(noise, data, num_steps=40)
+    assert len(history["loss"]) == 40
+    assert sum(history["loss"][-5:]) < sum(history["loss"][:5])

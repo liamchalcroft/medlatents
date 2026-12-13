@@ -380,3 +380,88 @@ class TestD3PMDeterminism:
         x_t2 = d3pm_gaussian.q_sample(x_0, t)
 
         assert torch.equal(x_t1, x_t2), "Gaussian transition should be deterministic"
+
+
+class _OracleX0(torch.nn.Module):
+    """Puts (almost) all mass of p(x0 | x_t) on a fixed clean sequence."""
+
+    def __init__(self, x_0: torch.Tensor, num_classes: int):
+        super().__init__()
+        self.x_0 = x_0
+        self.num_classes = num_classes
+
+    def forward(self, x, t, **kwargs):
+        return F.one_hot(self.x_0, self.num_classes).float() * 40.0
+
+
+@pytest.mark.parametrize("transition_type", ["absorbing", "uniform"])
+def test_d3pm_vb_loss_vanishes_for_exact_x0_predictor(transition_type):
+    """The VB term compares p(x_{t-1}|x_t) (not p(x0|x_t)) with the true posterior."""
+    torch.manual_seed(0)
+    d3pm = D3PM(num_classes=6, num_timesteps=20, transition_type=transition_type)
+    x_0 = torch.randint(0, 6, (8, 16))
+    oracle = _OracleX0(x_0, d3pm.effective_num_classes)
+    for t in (0, 5, 19):
+        loss = d3pm.compute_loss(oracle, x_0, t=torch.full((8,), t), loss_type="vb")
+        assert loss.abs() < 1e-4, (t, loss)
+
+
+def test_d3pm_absorbing_reverse_step_ignores_mask_logit():
+    """Unmasking probability is beta_t * abar_{t-1} / (1 - abar_t), whatever the mask logit."""
+    torch.manual_seed(0)
+    d3pm = D3PM(num_classes=4, num_timesteps=10, transition_type="absorbing")
+
+    def model(x, t):
+        logits = torch.full((*x.shape, 5), -1e4)
+        logits[..., 0] = 0.0
+        logits[..., d3pm.mask_token] = 30.0
+        return logits
+
+    t_idx = 5
+    x_t = torch.full((64, 256), d3pm.mask_token)
+    x_tm1 = d3pm.p_sample(model, x_t, torch.full((64,), t_idx))
+    expected = (
+        d3pm.betas[t_idx] * d3pm.alphas_cumprod_prev[t_idx] / (1 - d3pm.alphas_cumprod[t_idx])
+    )
+    assert abs((x_tm1 == 0).float().mean().item() - expected.item()) < 0.02
+
+
+def test_d3pm_klass_returns_clean_tokens_with_one_call_per_step():
+    from medlatents.diffusion import D3PMKLASS
+
+    torch.manual_seed(0)
+    d3pm = D3PM(num_classes=4, num_timesteps=30, transition_type="absorbing")
+    calls = []
+
+    class Model(torch.nn.Module):
+        def forward(self, x, t):
+            calls.append(int(t[0]))
+            logits = torch.zeros(*x.shape, 5)
+            logits[..., 2] = 5.0
+            return logits
+
+    klass = D3PMKLASS(d3pm, kl_threshold=1e-3, min_steps=5, window_size=3)
+    x, metrics = klass.sample(Model(), (2, 32))
+    assert (x != d3pm.mask_token).all()
+    assert len(calls) == metrics["steps_taken"]
+    assert len(set(calls)) == len(calls)
+
+    never_stop = D3PMKLASS(d3pm, kl_threshold=-1.0, min_steps=1)
+    x, metrics = never_stop.sample(Model(), (2, 32))
+    assert (x != d3pm.mask_token).all()
+    assert not metrics["early_stopped"] and metrics["steps_taken"] == 30
+
+
+def test_enforce_zero_terminal_snr_matches_lin_et_al():
+    """Algorithm 1 of Lin et al.: keep sqrt(abar_0), make sqrt(abar_T) = 0, affine in between."""
+    from medlatents.diffusion import enforce_zero_terminal_snr, get_beta_schedule
+
+    betas = get_beta_schedule("linear", 1000)
+    new = enforce_zero_terminal_snr(betas)
+    old_sqrt = torch.cumprod(1 - betas, 0).sqrt()
+    new_sqrt = torch.cumprod(1 - new, 0).sqrt()
+
+    torch.testing.assert_close(new[0], betas[0])
+    assert new_sqrt[-1] == 0
+    expected = (old_sqrt - old_sqrt[-1]) * old_sqrt[0] / (old_sqrt[0] - old_sqrt[-1])
+    torch.testing.assert_close(new_sqrt, expected, atol=1e-5, rtol=1e-4)

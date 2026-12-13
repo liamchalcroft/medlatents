@@ -32,7 +32,7 @@ if PYDANTIC_AVAILABLE:
     class ModelConfig(BaseModel):
         """Base model configuration."""
 
-        model_type: Literal["autoreg", "maskgit", "flow", "diffusion", "bayesian_flow"]
+        model_type: Literal["autoreg", "maskgit", "flow", "d3pm", "diffusion", "bayesian_flow"]
         seq_length: int = Field(gt=0, description="Sequence length")
         vocab_size: int = Field(gt=0, description="Vocabulary size")
         hidden_size: int = Field(gt=0, description="Hidden size")

@@ -1,6 +1,5 @@
 """Checkpoint saving and loading utilities."""
 
-import glob
 import os
 
 import torch
@@ -35,15 +34,12 @@ def save_checkpoint(
 def load_checkpoint(
     checkpoint_dir: str, name: str, best: bool = False, weights_only: bool = True
 ) -> dict | None:
-    """Load a training checkpoint if it exists."""
+    """Load ``checkpoint_dir/name/checkpoint[_best].pt``, or return None if absent."""
     filename = "checkpoint_best.pt" if best else "checkpoint.pt"
-    pattern = os.path.join(checkpoint_dir, name, filename)
-    ckpts = glob.glob(pattern)
-
-    if len(ckpts) == 0:
+    path = os.path.join(checkpoint_dir, name, filename)
+    if not os.path.exists(path):
         return None
-
-    return torch.load(ckpts[0], map_location="cpu", weights_only=weights_only)
+    return torch.load(path, map_location="cpu", weights_only=weights_only)
 
 
 def resume_from_checkpoint(
@@ -51,12 +47,11 @@ def resume_from_checkpoint(
     model: nn.Module,
     optimizer: torch.optim.Optimizer | None = None,
 ) -> tuple[int, float, str]:
-    """Resume training from a checkpoint.
+    """Load model (and optimizer) state from ``checkpoint``.
 
     Returns:
-        start_epoch: Epoch to resume from
-        metric_best: Best metric value
-        wandb_id: W&B run ID for resuming
+        ``(start_epoch, metric_best, wandb_id)`` where ``start_epoch`` is the epoch after
+        the one saved.
     """
     load_state_dict_compat(model, checkpoint["net"])
     if optimizer is not None and "opt" in checkpoint:

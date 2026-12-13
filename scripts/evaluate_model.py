@@ -1,6 +1,7 @@
-"""Example script for evaluating discrete latent generative models.
+"""Template for evaluating a discrete latent generative model.
 
-Shows how to use reconstruction and generative quality metrics.
+Shows how to wire up the reconstruction, FID/precision-recall and NLL metrics.
+Model, tokenizer and data loading are project-specific: fill in ``main``.
 """
 
 import argparse
@@ -18,43 +19,17 @@ from medlatents.evaluation import (
 )
 
 
-def evaluate_reconstruction(
-    model,
-    tokenizer,
-    dataloader: DataLoader,
-    device: str = "cuda",
-) -> dict:
-    """
-    Evaluate reconstruction quality of tokenizer.
-
-    Args:
-        model: Generative model (not used for reconstruction)
-        tokenizer: Discrete tokenizer with encode/decode
-        dataloader: DataLoader yielding images
-        device: Device to run on
-
-    Returns:
-        Dictionary with reconstruction metrics
-    """
-    all_metrics = {"psnr": [], "ssim": []}
-
-    model.eval()
+def evaluate_reconstruction(tokenizer, dataloader: DataLoader, device: str = "cuda") -> dict:
+    """Batch-averaged PSNR/SSIM of tokenizer round trips on images in [0, 1]."""
     tokenizer.eval()
-
+    psnr, ssim = [], []
     with torch.no_grad():
         for batch in tqdm(dataloader, desc="Computing reconstruction metrics"):
             images = batch.to(device)
-
-            # Encode and decode
-            codes = tokenizer.encode(images)
-            reconstructed = tokenizer.decode(codes)
-
-            # Calculate metrics
-            all_metrics["psnr"].append(calculate_psnr(reconstructed, images))
-            all_metrics["ssim"].append(calculate_ssim(reconstructed, images))
-
-    # Average across batches
-    return {key: sum(values) / len(values) for key, values in all_metrics.items()}
+            reconstructed = tokenizer.decode(tokenizer.encode(images))
+            psnr.append(calculate_psnr(images, reconstructed, data_range=1.0))
+            ssim.append(calculate_ssim(images, reconstructed, data_range=1.0))
+    return {"psnr": sum(psnr) / len(psnr), "ssim": sum(ssim) / len(ssim)}
 
 
 def evaluate_generative_quality(
@@ -157,9 +132,10 @@ def evaluate_nll(
         for batch in tqdm(dataloader, desc="Computing NLL"):
             tokens = batch.to(device)
 
+            # Without a BOS token the first token of each sequence is context only.
             nll = calculate_nll(model, tokens, reduction="sum")
             total_nll += nll
-            total_tokens += tokens.numel()
+            total_tokens += tokens.numel() - tokens.shape[0]
 
     return total_nll / total_tokens
 
@@ -187,24 +163,20 @@ def main():
 
     args = parser.parse_args()
 
-    print(f"Loading model from {args.model_path}...")
-    # Provide a project-specific model loader here.
-    # model = load_model(args.model_path, device=args.device)
-
-    print(f"Loading tokenizer from {args.tokenizer_path}...")
-    # Provide a project-specific tokenizer loader here.
-    # tokenizer = load_tokenizer(args.tokenizer_path, device=args.device)
-
-    print(f"Loading data from {args.data_path}...")
-    # Provide a project-specific dataloader here.
-    # dataloader = create_dataloader(args.data_path, batch_size=args.batch_size)
+    # Project-specific loaders go here, e.g.
+    #   model = load_model(args.model_path, device=args.device)
+    #   tokenizer = load_tokenizer(args.tokenizer_path, device=args.device)
+    #   dataloader = create_dataloader(args.data_path, batch_size=args.batch_size)
+    raise NotImplementedError(
+        "evaluate_model.py is a template: implement model/tokenizer/data loading in main()"
+    )
 
     results = {}
 
     # Reconstruction metrics
     if "reconstruction" in args.metrics:
         print("\n=== Reconstruction Metrics ===")
-        recon_metrics = evaluate_reconstruction(model, tokenizer, dataloader, device=args.device)
+        recon_metrics = evaluate_reconstruction(tokenizer, dataloader, device=args.device)
         results.update(recon_metrics)
         for key, value in recon_metrics.items():
             print(f"{key.upper()}: {value:.4f}")

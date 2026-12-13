@@ -171,6 +171,17 @@ class ConditioningBundle:
             _is_null=self._is_null,
         )
 
+    def _require_null_class(self) -> int:
+        # The null label must be a fixed id (conventionally num_classes); deriving it from
+        # the batch (e.g. max label + 1) would collide with real classes in other batches.
+        if self.null_class is None:
+            raise ValueError(
+                "null_class must be set to drop class labels for CFG "
+                "(conventionally num_classes; ConditioningBundle.from_batch sets it from "
+                "ConditioningConfig.num_classes)."
+            )
+        return self.null_class
+
     def apply_cfg_dropout(
         self,
         class_dropout_prob: float = 0.0,
@@ -203,20 +214,11 @@ class ConditioningBundle:
             else:
                 drop_ids = torch.rand(batch_size, device=device) < class_dropout_prob
 
-            if self.null_class is not None:
-                new_class_labels = torch.where(
-                    drop_ids,
-                    torch.full_like(self.class_labels, self.null_class),
-                    self.class_labels,
-                )
-            else:
-                # Use num_classes as null token (common convention)
-                null_val = int(self.class_labels.max().item()) + 1
-                new_class_labels = torch.where(
-                    drop_ids,
-                    torch.full_like(self.class_labels, null_val),
-                    self.class_labels,
-                )
+            new_class_labels = torch.where(
+                drop_ids,
+                torch.full_like(self.class_labels, self._require_null_class()),
+                self.class_labels,
+            )
 
         # Text dropout
         if self.text_embeddings is not None and text_dropout_prob > 0:
@@ -274,11 +276,7 @@ class ConditioningBundle:
         """
         null_class_labels = None
         if self.class_labels is not None:
-            if self.null_class is not None:
-                null_class_labels = torch.full_like(self.class_labels, self.null_class)
-            else:
-                null_val = int(self.class_labels.max().item()) + 1
-                null_class_labels = torch.full_like(self.class_labels, null_val)
+            null_class_labels = torch.full_like(self.class_labels, self._require_null_class())
 
         null_text_embeddings = None
         null_text_pooled = None

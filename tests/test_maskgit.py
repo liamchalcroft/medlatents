@@ -159,20 +159,24 @@ class TestMaskGIT:
         assert (generated != specials.mask).all()
 
     def test_inpaint_anomalies(self, model, base_model_config):
-        """Test inpainting functionality."""
+        """Only low-likelihood tokens are replaced, and never by special tokens."""
         model.eval()
-        vocab_size = base_model_config["vocab_size"]
-        seq_length = base_model_config["seq_length"]
-
-        # Create input with some tokens
-        tokens = torch.randint(0, vocab_size, (2, seq_length))
-
-        inpainted = model.inpaint_anomalies(
-            tokens, likelihood_threshold=0.1, temperature=1.0, top_k=None
+        tokens = torch.randint(
+            0, base_model_config["vocab_size"], (2, base_model_config["seq_length"])
         )
+        with torch.no_grad():
+            probs = torch.softmax(model(tokens), dim=-1)
+        token_probs = probs.gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
+        threshold = token_probs.median().item()
+        anomalous = token_probs < threshold
 
-        assert inpainted.shape == tokens.shape
-        assert_valid_samples(inpainted, model.vocab_size)
+        inpainted = model.inpaint_anomalies(tokens, likelihood_threshold=threshold)
+
+        assert anomalous.any() and (~anomalous).any()
+        assert torch.equal(inpainted[~anomalous], tokens[~anomalous])
+        specials = model.special_tokens
+        for tok in (specials.pad, specials.mask, specials.bos):
+            assert (inpainted != tok).all()
 
     def test_dynamic_sequence_length(self, base_model_config):
         """Test model handles dynamic sequence lengths."""
@@ -260,34 +264,30 @@ class TestMaskGIT:
 
         assert_valid_logits(logits, (2, seq_length, model.vocab_size), model.vocab_size)
 
-    def test_chunking_matches_full_pass(self, base_model_config):
-        """Test that chunked processing matches full pass."""
+    def test_chunk_size_does_not_change_outputs(self, base_model_config):
+        """chunk_size is stored only; outputs must not depend on it."""
         config = {**base_model_config, "allow_dynamic_seq_length": True, "chunk_size": 4}
-        model = MaskGIT(**config)
+        model = MaskGIT(**config).eval()
         tokens = torch.randint(
             0, base_model_config["vocab_size"], (1, base_model_config["seq_length"] * 2)
         )
+        with torch.no_grad():
+            model.set_chunk_size(4)
+            chunked_logits = model(tokens)
+            model.set_chunk_size(None)
+            full_logits = model(tokens)
+        assert torch.allclose(chunked_logits, full_logits)
 
-        model.set_chunk_size(4)
-        chunked_logits = model(tokens)
-
-        model.set_chunk_size(None)
-        full_logits = model(tokens)
-
-        assert chunked_logits.shape == full_logits.shape
-
-    def test_detect_anomalies_returns_boolean_mask(self, model, base_model_config):
-        """Test that detect_anomalies returns proper boolean mask."""
+    def test_detect_anomalies_thresholds_token_likelihood(self, model, base_model_config):
         tokens = torch.randint(
             0, base_model_config["vocab_size"], (2, base_model_config["seq_length"])
         )
-        tokens[:, 0] = base_model_config["vocab_size"] - 1
-
-        mask = model.detect_anomalies(tokens, likelihood_threshold=0.1)
-
-        assert mask.shape == tokens.shape
+        mask = model.detect_anomalies(tokens, likelihood_threshold=0.0075)
+        with torch.no_grad():
+            probs = torch.softmax(model(tokens), dim=-1)
+        expected = probs.gather(-1, tokens.unsqueeze(-1)).squeeze(-1) < 0.0075
         assert mask.dtype == torch.bool
-        assert mask[:, 0].any()
+        assert torch.equal(mask, expected)
 
     def test_set_chunk_size_rejects_zero(self, model):
         """Test that set_chunk_size rejects invalid values."""
@@ -296,3 +296,22 @@ class TestMaskGIT:
 
         model.set_chunk_size(3)
         assert model.chunk_size == 3
+
+
+def test_large_vocab_special_tokens_do_not_collide_with_codes():
+    """vocab >= 512 used to reuse codes V-4..V-1 as BOS/EOS/PAD/MASK."""
+    model = MaskGIT(
+        seq_length=8,
+        vocab_size=512,
+        hidden_size=32,
+        depth=1,
+        num_heads=2,
+        gradient_checkpointing=False,
+    )
+    assert model.mask_token >= 512
+    assert min(model.special_tokens.as_dict().values()) >= 512
+    bias = model._special_token_bias()
+    assert torch.isfinite(bias[:512]).all()
+    assert torch.isinf(bias[512:]).all()
+    out = model.generate(torch.full((2, 8), model.mask_token), num_steps=2)
+    assert out.max() < 512

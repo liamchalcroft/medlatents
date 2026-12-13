@@ -1,19 +1,12 @@
-"""Shortcut models for discrete flow matching.
+"""Step-count-agnostic wrappers for discrete flow matching.
 
-Shortcut models enable a single network to work with any number of
-sampling steps, unlike traditional flow matching which requires training
-for a specific number of steps.
-
-Key idea: The model learns a vector field that's independent of the
-specific discretization, allowing flexible step counts at inference.
-
-Reference: "Flow Matching for Generative Modeling" (Lipman et al., 2023)
-and "Rectified Flow" (Liu et al., 2022)
-
-This is particularly useful for:
-1. Trading off speed vs quality at inference time
-2. Training once and using with different step counts
-3. Adaptive sampling (use more steps where needed)
+Despite the names, nothing here implements shortcut models (Frans et al., 2024):
+there is no step-size conditioning and no self-consistency target.
+``ShortcutFlowMatchingModel.sample_shortcut`` and ``StepInvariantModel.sample``
+resample every token from the model's prediction at each step, and
+``TimeInvariantVectorField`` calls ``base_model(x)`` without a time argument.
+For a sampler that follows the mixture path use
+``medlatents.flow_matching.MixtureDiscreteEulerSolver``.
 """
 
 from __future__ import annotations
@@ -350,9 +343,8 @@ class StepInvariantModel(nn.Module):
         # Sample random times for each batch element
         t = torch.rand(batch_size, device=device)
 
-        # Discrete mixture-path interpolation: each position takes x_1 with
-        # probability t, otherwise x_0.
-        mask = torch.rand(batch_size, 1, device=device) < t.unsqueeze(1)
+        # Mixture-path interpolation: each token independently takes x_1 with probability t.
+        mask = torch.rand(x_1.shape, device=device) < t.view(-1, *([1] * (x_1.ndim - 1)))
         x_t = torch.where(mask, x_1, x_0)
 
         # Get predictions

@@ -201,14 +201,17 @@ class TestConditioningBundle:
         assert out.class_labels[2].item() == 0
         assert out.class_labels[3].item() == 4
 
-    def test_cfg_dropout_without_null_class_uses_max_plus_one(self):
+    def test_cfg_dropout_without_null_class_raises(self):
+        """Regression: the null label used to be max(batch labels) + 1, which depends on the
+        batch and collides with real classes (here 3 would be a valid class of another batch)."""
         t = torch.rand(3)
         y = torch.tensor([0, 1, 2])
         bundle = ConditioningBundle(timesteps=t, class_labels=y, null_class=None)
         force = torch.tensor([1, 1, 1])
-        out = bundle.apply_cfg_dropout(class_dropout_prob=1.0, force_drop_ids=force)
-        # null token == max+1 == 3
-        assert torch.all(out.class_labels == 3)
+        with pytest.raises(ValueError, match="null_class"):
+            bundle.apply_cfg_dropout(class_dropout_prob=1.0, force_drop_ids=force)
+        with pytest.raises(ValueError, match="null_class"):
+            bundle.get_null_bundle()
 
     def test_cfg_dropout_zero_prob_is_noop(self):
         t = torch.rand(4)
@@ -342,6 +345,16 @@ class TestCollate:
         assert out["tokens"][0].tolist() == [1, 2, 3, 0]
         assert out["tokens"][1].tolist() == [4, 5, 0, 0]
         assert out["tokens"][2].tolist() == [6, 7, 8, 9]
+        # Pad id 0 is also a real token id, so the padding must be reported explicitly.
+        assert out["tokens_mask"].tolist() == [
+            [True, True, True, False],
+            [True, True, False, False],
+            [True, True, True, True],
+        ]
+
+    def test_collate_equal_length_has_no_mask(self):
+        out = collate_conditional_batch([{"tokens": torch.tensor([1, 2])}] * 2)
+        assert "tokens_mask" not in out
 
     def test_collate_all_modalities(self):
         cfg = ConditionalBatchConfig(
@@ -418,3 +431,68 @@ class TestCollate:
         out = fn(batch)
         assert out["tokens"].shape == (2, 4)
         assert out["class_labels"].tolist() == [0, 1]
+
+
+class TestEncoderRegressions:
+    def test_frozen_encoder_stays_eval_inside_training_parent(self):
+        """Regression: parent.train() flipped the frozen encoder back to train mode."""
+        enc = StubEncoder()
+        enc.freeze()
+        parent = torch.nn.Sequential(enc, torch.nn.Dropout(0.5))
+        parent.train()
+        assert parent[1].training
+        assert not enc.training
+
+    def test_siglip_uses_siglip_normalization(self):
+        """Regression: SigLIP wrappers used CLIP mean/std; SigLIP's processor uses 0.5/0.5."""
+        from medlatents.conditioning import FrozenMedSigLIP, FrozenSigLIP
+
+        for cls in (FrozenSigLIP, FrozenMedSigLIP):
+            assert cls.MEAN == (0.5, 0.5, 0.5)
+            assert cls.STD == (0.5, 0.5, 0.5)
+
+    def test_dinov2_huggingface_fallback_keeps_all_patches(self, monkeypatch):
+        """Regression: the HF fallback stripped the CLS token twice (dropping a real patch)
+        and asked for a non-existent checkpoint name ('facebook/dinov2-vitb14')."""
+        import sys
+        import types
+
+        from medlatents.conditioning import FrozenDINOv2
+
+        requested = {}
+        hidden, num_patches = 8, 16
+
+        class FakeDinov2(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = types.SimpleNamespace(hidden_size=hidden)
+                self.lin = torch.nn.Linear(3, hidden)
+
+            @classmethod
+            def from_pretrained(cls, name, **_kwargs):
+                requested["name"] = name
+                return cls()
+
+            def forward(self, pixel_values):
+                b = pixel_values.shape[0]
+                # CLS token followed by one token per 14x14 patch.
+                return types.SimpleNamespace(
+                    last_hidden_state=torch.arange(1 + num_patches, dtype=torch.float32)
+                    .view(1, -1, 1)
+                    .expand(b, -1, hidden)
+                )
+
+        def no_hub(*args, **kwargs):
+            raise RuntimeError("offline")
+
+        monkeypatch.setattr(torch.hub, "load", no_hub)
+        monkeypatch.setitem(
+            sys.modules, "transformers", types.SimpleNamespace(Dinov2Model=FakeDinov2)
+        )
+
+        enc = FrozenDINOv2("dinov2_vitb14")
+        assert requested["name"] == "facebook/dinov2-base"
+        assert enc.embed_dim == hidden
+        out = enc(torch.rand(2, 1, 56, 56))
+        assert out.shape == (2, num_patches, hidden)
+        assert out[0, 0, 0].item() == 1.0  # first patch token, not CLS (0) or patch 2

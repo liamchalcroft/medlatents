@@ -53,6 +53,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -61,7 +62,6 @@ from typing import Literal
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import wandb
 from accelerate import Accelerator
 from accelerate.utils import set_seed
@@ -73,7 +73,7 @@ from medlatents.bayesian_flow import BayesianFlowTransformer
 from medlatents.common.schedules import get_cosine_schedule_with_warmup
 from medlatents.diffusion.continuous import ContinuousGaussianDiffusion
 from medlatents.diffusion.d3pm import D3PM
-from medlatents.diffusion.sedd import SEDDLoss
+from medlatents.diffusion.sedd import SEDD
 from medlatents.flow_matching.continuous import RectifiedFlow
 from medlatents.flow_matching.discrete import (
     get_loss_function,
@@ -82,7 +82,12 @@ from medlatents.flow_matching.discrete import (
 )
 from medlatents.maskgit import MaskGIT
 from medlatents.networks.diffusion_transformer import ContinuousDiT, DiscreteDiT
-from medlatents.training.discrete import _check_loss_finite
+from medlatents.training.discrete import (
+    _check_loss_finite,
+    autoregressive_loss,
+    masked_token_loss,
+    sample_mask_ratio,
+)
 from medlatents.utils import SpecialTokenIds, load_state_dict_compat
 
 # Model types that use discrete tokens
@@ -511,13 +516,8 @@ def parse_args():
     )
     parser.add_argument("--d3pm_hybrid_coeff", type=float, default=0.001)
 
-    # SEDD parameters
-    parser.add_argument(
-        "--sedd_hybrid_coeff",
-        type=float,
-        default=0.001,
-        help="Hybrid cross-entropy coefficient for SEDD loss",
-    )
+    # SEDD: --d3pm_transition picks the graph (absorbing or uniform); sampling uses
+    # --diffusion_steps steps of the Tweedie tau-leaping sampler.
 
     # Continuous flow parameters
     parser.add_argument(
@@ -646,13 +646,9 @@ def create_discrete_model(args, special_tokens: SpecialTokenIds | None = None) -
 
 def create_continuous_model(args) -> nn.Module:
     """Create continuous generation model (diffusion)."""
-    latent_dim = args.latent_channels
-    spatial_h, spatial_w = args.latent_shape[1], args.latent_shape[2]
-    seq_length = spatial_h * spatial_w
-
     model = ContinuousDiT(
-        seq_length=seq_length,
-        in_channels=latent_dim,
+        seq_length=math.prod(args.latent_shape[1:]),
+        in_channels=args.latent_channels,
         hidden_size=args.hidden_size,
         depth=args.depth,
         num_heads=args.num_heads,
@@ -664,7 +660,14 @@ def create_continuous_model(args) -> nn.Module:
 
 
 class BaseTrainer:
-    """Base trainer class with common functionality."""
+    """Shared optimisation loop; subclasses define ``compute_loss`` and ``sample``.
+
+    ``compute_loss(batch, train)`` returns a scalar loss or ``(loss, metrics)``.
+    ``sample(num_samples)`` returns token indices ``[N, H, W]`` (logged as an image)
+    or continuous latents (logged as summary statistics).
+    """
+
+    caption = "samples"
 
     def __init__(self, model, train_loader, val_loader, args, accelerator):
         self.model = model
@@ -686,31 +689,141 @@ class BaseTrainer:
 
             self.ema = ExponentialMovingAverage(model.parameters(), decay=args.ema_decay)
 
-    def _prepare(self):
-        """Prepare model and dataloaders with accelerator."""
-        self.model, self.optimizer, self.train_loader, self.val_loader = self.accelerator.prepare(
+        self.model, self.optimizer, self.train_loader, self.val_loader = accelerator.prepare(
             self.model, self.optimizer, self.train_loader, self.val_loader
         )
         if self.use_ema:
-            self.ema.to(self.accelerator.device)
+            self.ema.to(accelerator.device)
+
+    @property
+    def unwrapped_model(self) -> nn.Module:
+        return self.accelerator.unwrap_model(self.model)
 
     def _get_lr(self) -> float:
-        """Get learning rate with cosine schedule."""
+        """Cosine schedule with 5% linear warmup, in optimizer steps."""
+        accum = self.accelerator.gradient_accumulation_steps
+        total_steps = self.args.epochs * (len(self.train_loader) // accum)
         return get_cosine_schedule_with_warmup(
-            step=self.global_step,
-            warmup_steps=self.args.epochs * len(self.train_loader) // 20,
-            total_steps=self.args.epochs * len(self.train_loader),
+            step=self.global_step // accum,
+            warmup_steps=total_steps // 20,
+            total_steps=total_steps,
             max_lr=self.args.lr,
             min_lr=self.args.min_lr,
         )
 
-    def _update_lr(self, lr: float):
-        """Update learning rate in optimizer."""
-        for pg in self.optimizer.param_groups:
-            pg["lr"] = lr
+    def compute_loss(self, batch, train: bool = True):
+        raise NotImplementedError
 
-    def save_checkpoint(self, epoch: int, is_best: bool = False, metric: float = float("inf")):
-        """Save training checkpoint."""
+    def sample(self, num_samples: int) -> torch.Tensor:
+        raise NotImplementedError
+
+    def train_epoch(self, epoch: int) -> float:
+        self.model.train()
+        progress = tqdm(
+            enumerate(self.train_loader),
+            total=len(self.train_loader),
+            disable=not self.accelerator.is_local_main_process,
+        )
+        progress.set_description(f"Epoch {epoch}")
+
+        epoch_loss = 0.0
+        for step, batch in progress:
+            self.global_step = epoch * len(self.train_loader) + step
+
+            with self.accelerator.accumulate(self.model):
+                out = self.compute_loss(batch, train=True)
+                loss, metrics = out if isinstance(out, tuple) else (out, {})
+
+                _check_loss_finite(loss, self.global_step, "training")
+                self.accelerator.backward(loss)
+
+                lr = self._get_lr()
+                if self.accelerator.sync_gradients:
+                    self.accelerator.clip_grad_norm_(self.model.parameters(), self.args.grad_clip)
+                    for pg in self.optimizer.param_groups:
+                        pg["lr"] = lr
+
+                self.optimizer.step()
+                self.optimizer.zero_grad()
+
+                if self.use_ema and self.accelerator.sync_gradients:
+                    self.ema.update()
+
+            loss_value = loss.item()
+            epoch_loss += loss_value
+            log = {"train/loss": loss_value, "train/lr": lr}
+            log.update({f"train/{k}": v for k, v in metrics.items()})
+            self.accelerator.log(log, step=self.global_step)
+            progress.set_postfix({"loss": f"{loss_value:.4f}", "lr": f"{lr:.6f}"})
+
+        return epoch_loss / max(len(self.train_loader), 1)
+
+    @contextlib.contextmanager
+    def _eval_weights(self):
+        """Evaluate with EMA weights (if enabled) in eval mode, restoring afterwards."""
+        if self.use_ema:
+            self.ema.store()
+            self.ema.copy_to()
+        self.model.eval()
+        try:
+            yield
+        finally:
+            if self.use_ema:
+                self.ema.restore()
+            self.model.train()
+
+    @torch.inference_mode()
+    def validate(self) -> float:
+        """Mean validation loss with EMA weights.
+
+        The RNG is re-seeded with ``args.seed`` so every validation pass draws the same
+        noise levels / masks, making losses comparable across epochs for
+        best-checkpoint selection.
+        """
+        device = self.accelerator.device
+        fork_devices = [device] if device.type == "cuda" else []
+        total = torch.zeros(2, device=device)
+        with self._eval_weights(), torch.random.fork_rng(devices=fork_devices):
+            torch.manual_seed(self.args.seed)
+            for batch in self.val_loader:
+                out = self.compute_loss(batch, train=False)
+                loss = out[0] if isinstance(out, tuple) else out
+                total += torch.stack([loss.float() * len(batch), total.new_tensor(len(batch))])
+        total = self.accelerator.reduce(total, reduction="sum")
+        return (total[0] / total[1].clamp(min=1)).item()
+
+    @torch.inference_mode()
+    def generate_samples(self, epoch: int, num_samples: int = 4) -> torch.Tensor:
+        with self._eval_weights():
+            samples = self.sample(num_samples)
+
+        if self.accelerator.is_main_process and self.args.use_wandb:
+            if samples.dtype == torch.long:
+                log = {
+                    f"samples/epoch_{epoch}": wandb.Image(
+                        self._preview(samples).cpu().numpy(),
+                        caption=f"{self.caption} epoch {epoch}",
+                    )
+                }
+            else:
+                log = {
+                    f"samples/epoch_{epoch}_mean": samples.mean().item(),
+                    f"samples/epoch_{epoch}_std": samples.std().item(),
+                }
+            wandb.log(log)
+        return samples
+
+    def _to_grid(self, seq: torch.Tensor) -> torch.Tensor:
+        """Token sequence [N, L] -> spatial grid (overridden for 3D)."""
+        H, W = _resolve_2d_spatial_shape(self.args)
+        return sequence_to_indices_2d(seq, H, W)
+
+    def _preview(self, grid: torch.Tensor) -> torch.Tensor:
+        """2D image of the first sample, for logging (overridden for 3D)."""
+        return grid[0]
+
+    def save_checkpoint(self, epoch: int, is_best: bool, metric: float):
+        """Save ``checkpoint.pt`` or ``checkpoint_best.pt``; ``metric`` is the best val loss."""
         checkpoint = {
             "net": self.accelerator.get_state_dict(self.model),
             "opt": self.optimizer.state_dict(),
@@ -722,413 +835,116 @@ class BaseTrainer:
         if self.use_ema:
             checkpoint["ema"] = self.ema.state_dict()
 
-        output_dir = os.path.join(self.args.logdir, self.args.name)
-        os.makedirs(output_dir, exist_ok=True)
-
-        filename = "checkpoint_best.pt" if is_best else "checkpoint.pt"
-        torch.save(checkpoint, os.path.join(output_dir, filename))
-
-    def train_epoch(self, epoch: int) -> float:
-        raise NotImplementedError
-
-    def validate(self) -> float:
-        raise NotImplementedError
-
-    def generate_samples(self, epoch: int, num_samples: int = 4):
-        raise NotImplementedError
+        if self.accelerator.is_main_process:
+            output_dir = os.path.join(self.args.logdir, self.args.name)
+            os.makedirs(output_dir, exist_ok=True)
+            filename = "checkpoint_best.pt" if is_best else "checkpoint.pt"
+            torch.save(checkpoint, os.path.join(output_dir, filename))
 
 
 class TransformerTrainer(BaseTrainer):
-    """Trainer for autoregressive transformer."""
+    """Autoregressive transformer: next-token prediction after a BOS token."""
+
+    caption = "Transformer samples"
 
     def __init__(self, model, train_loader, val_loader, args, accelerator):
+        self.bos_token = model.special_tokens.bos
         super().__init__(model, train_loader, val_loader, args, accelerator)
-        self._prepare()
 
-    def train_epoch(self, epoch: int) -> float:
-        self.model.train()
-        progress = tqdm(
-            enumerate(self.train_loader),
-            total=len(self.train_loader),
-            disable=not self.accelerator.is_local_main_process,
+    def compute_loss(self, batch, train=True):
+        return autoregressive_loss(self.model, batch, self.bos_token)
+
+    def sample(self, num_samples):
+        prompt = torch.full(
+            (num_samples, 1), self.bos_token, dtype=torch.long, device=self.accelerator.device
         )
-        progress.set_description(f"Epoch {epoch}")
-
-        epoch_loss = 0.0
-        num_batches = 0
-
-        for step, batch in progress:
-            self.global_step = epoch * len(self.train_loader) + step
-
-            with self.accelerator.accumulate(self.model):
-                x = batch[:, :-1]
-                y = batch[:, 1:]
-                logits = self.model(x)
-                loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1))
-
-                _check_loss_finite(loss, self.global_step, "training")
-                self.accelerator.backward(loss)
-
-                if self.accelerator.sync_gradients:
-                    self.accelerator.clip_grad_norm_(self.model.parameters(), self.args.grad_clip)
-
-                lr = self._get_lr()
-                self._update_lr(lr)
-
-                self.optimizer.step()
-                self.optimizer.zero_grad()
-
-                if self.use_ema:
-                    self.ema.update()
-
-            self.accelerator.log({"train/loss": loss.item(), "train/lr": lr}, step=self.global_step)
-            epoch_loss += loss.item()
-            num_batches += 1
-            progress.set_postfix({"loss": f"{loss.item():.4f}", "lr": f"{lr:.6f}"})
-
-        return epoch_loss / max(num_batches, 1)
-
-    @torch.inference_mode()
-    def validate(self) -> float:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-        val_loss = 0.0
-        num_batches = 0
-
-        for batch in self.val_loader:
-            x = batch[:, :-1]
-            y = batch[:, 1:]
-            logits = self.model(x)
-            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1))
-            val_loss += loss.item()
-            num_batches += 1
-
-        val_loss /= max(num_batches, 1)
-
-        if self.use_ema:
-            self.ema.restore()
-
-        self.model.train()
-        return val_loss
-
-    @torch.inference_mode()
-    def generate_samples(self, epoch: int, num_samples: int = 4) -> torch.Tensor:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-        device = self.accelerator.device
-
-        bos_token = (
-            self.model.special_tokens.bos
-            if getattr(self.model, "special_tokens", None) is not None
-            else 0
+        seq = self.unwrapped_model.generate(
+            prompt, max_length=self.args.seq_len + 1, temperature=0.9
         )
-        prompt = torch.full((num_samples, 1), bos_token, dtype=torch.long, device=device)
-        samples = self.model.generate(prompt, max_length=self.args.seq_len, temperature=0.9)
-
-        H, W = _resolve_2d_spatial_shape(self.args)
-        indices_2d = sequence_to_indices_2d(samples, H, W)
-
-        if self.use_ema:
-            self.ema.restore()
-
-        self.model.train()
-
-        if self.accelerator.is_main_process and self.args.use_wandb:
-            wandb.log(
-                {
-                    f"samples/epoch_{epoch}": wandb.Image(
-                        indices_2d[0].cpu().numpy(), caption=f"Transformer samples epoch {epoch}"
-                    )
-                }
-            )
-
-        return indices_2d
+        return self._to_grid(seq[:, 1:])
 
 
 class MaskGITTrainer(BaseTrainer):
-    """Trainer for MaskGIT."""
+    """MaskGIT: cross-entropy on masked positions.
 
-    def __init__(self, model, train_loader, val_loader, args, accelerator):
-        super().__init__(model, train_loader, val_loader, args, accelerator)
-        self._prepare()
+    Training mask ratio follows a linear 0.15 -> 0.6 curriculum (``--use_curriculum``)
+    or is drawn per sample from ``--mask_schedule``; validation always uses the
+    per-sample cosine distribution so losses are comparable across epochs.
+    """
 
-    def train_epoch(self, epoch: int) -> float:
-        self.model.train()
-        progress = tqdm(
-            enumerate(self.train_loader),
-            total=len(self.train_loader),
-            disable=not self.accelerator.is_local_main_process,
-        )
-        progress.set_description(f"Epoch {epoch}")
+    caption = "MaskGIT samples"
 
-        epoch_loss = 0.0
-        num_batches = 0
+    def compute_loss(self, batch, train=True):
+        if train and self.args.use_curriculum:
+            progress = self.global_step / (self.args.epochs * len(self.train_loader))
+            mask_ratio = 0.15 + 0.45 * progress
+        else:
+            schedule = self.args.mask_schedule if train else "cosine"
+            mask_ratio = sample_mask_ratio(batch.shape[0], schedule, batch.device)
+        loss = masked_token_loss(self.model, batch, mask_ratio)
+        return loss, {"mask_ratio": float(torch.as_tensor(mask_ratio).float().mean())}
 
-        for step, batch in progress:
-            self.global_step = epoch * len(self.train_loader) + step
-
-            with self.accelerator.accumulate(self.model):
-                # Curriculum learning for mask ratio
-                max_steps = self.args.epochs * len(self.train_loader)
-                prog = self.global_step / max_steps
-                if self.args.use_curriculum:
-                    mask_ratio = 0.15 + 0.45 * prog
-                else:
-                    mask_ratio = 0.15
-
-                logits = self.model(batch, mask_ratio=mask_ratio)
-                loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), batch.reshape(-1))
-
-                _check_loss_finite(loss, self.global_step, "training")
-                self.accelerator.backward(loss)
-
-                if self.accelerator.sync_gradients:
-                    self.accelerator.clip_grad_norm_(self.model.parameters(), self.args.grad_clip)
-
-                lr = self._get_lr()
-                self._update_lr(lr)
-
-                self.optimizer.step()
-                self.optimizer.zero_grad()
-
-                if self.use_ema:
-                    self.ema.update()
-
-            self.accelerator.log(
-                {"train/loss": loss.item(), "train/lr": lr, "train/mask_ratio": mask_ratio},
-                step=self.global_step,
-            )
-            epoch_loss += loss.item()
-            num_batches += 1
-            progress.set_postfix({"loss": f"{loss.item():.4f}", "lr": f"{lr:.6f}"})
-
-        return epoch_loss / max(num_batches, 1)
-
-    @torch.inference_mode()
-    def validate(self) -> float:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-        val_loss = 0.0
-        num_batches = 0
-
-        for batch in self.val_loader:
-            logits = self.model(batch, mask_ratio=0.15)
-            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), batch.reshape(-1))
-            val_loss += loss.item()
-            num_batches += 1
-
-        val_loss /= max(num_batches, 1)
-
-        if self.use_ema:
-            self.ema.restore()
-
-        self.model.train()
-        return val_loss
-
-    @torch.inference_mode()
-    def generate_samples(self, epoch: int, num_samples: int = 4) -> torch.Tensor:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-        device = self.accelerator.device
-
+    def sample(self, num_samples):
+        model = self.unwrapped_model
         x = torch.full(
             (num_samples, self.args.seq_len),
-            self.model.mask_token,
+            model.mask_token,
             dtype=torch.long,
-            device=device,
+            device=self.accelerator.device,
         )
-        samples = self.model.generate(x, num_steps=12, temperature=0.9)
-
-        H, W = _resolve_2d_spatial_shape(self.args)
-        indices_2d = sequence_to_indices_2d(samples, H, W)
-
-        if self.use_ema:
-            self.ema.restore()
-
-        self.model.train()
-
-        if self.accelerator.is_main_process and self.args.use_wandb:
-            wandb.log(
-                {
-                    f"samples/epoch_{epoch}": wandb.Image(
-                        indices_2d[0].cpu().numpy(), caption=f"MaskGIT samples epoch {epoch}"
-                    )
-                }
-            )
-
-        return indices_2d
+        return self._to_grid(model.generate(x, num_steps=12, temperature=0.9))
 
 
 class FlowMatchingTrainer(BaseTrainer):
-    """Trainer for discrete flow matching models."""
+    """Discrete flow matching on a DiscreteDiT."""
+
+    caption = "Flow samples"
 
     def __init__(self, model, train_loader, val_loader, args, accelerator):
         super().__init__(model, train_loader, val_loader, args, accelerator)
-
-        # Initialize flow matching components
         self.path = get_path(args.scheduler_type, args.scheduler_power)
         self.loss_fn = get_loss_function(args.flow_loss_type, self.path)
         self.source_dist = get_source_distribution(args.source_dist, args.vocab_size)
 
-        self._prepare()
-
-    def train_epoch(self, epoch: int) -> float:
-        self.model.train()
-        progress = tqdm(
-            enumerate(self.train_loader),
-            total=len(self.train_loader),
-            disable=not self.accelerator.is_local_main_process,
-        )
-        progress.set_description(f"Epoch {epoch}")
-
-        epoch_loss = 0.0
-        num_batches = 0
-
-        for step, batch in progress:
-            self.global_step = epoch * len(self.train_loader) + step
-
-            with self.accelerator.accumulate(self.model):
-                # Sample from path
-                with torch.no_grad():
-                    x_0 = self.source_dist.sample_like(batch)
-                    t = torch.rand(batch.shape[0], device=batch.device) * (1.0 - self.args.time_eps)
-                    path_sample = self.path.sample(t=t, x_0=x_0, x_1=batch)
-
-                # Forward pass
-                logits = self.model(x=path_sample.x_t, t=t)
-
-                # Compute loss
-                if isinstance(self.loss_fn, nn.CrossEntropyLoss):
-                    loss = self.loss_fn(logits.flatten(0, 1), batch.flatten(0, 1))
-                else:
-                    loss = self.loss_fn(logits=logits, x_1=batch, x_t=path_sample.x_t, t=t)
-                loss = loss.mean()
-
-                _check_loss_finite(loss, self.global_step, "training")
-                self.accelerator.backward(loss)
-
-                if self.accelerator.sync_gradients:
-                    self.accelerator.clip_grad_norm_(self.model.parameters(), self.args.grad_clip)
-
-                lr = self._get_lr()
-                self._update_lr(lr)
-
-                self.optimizer.step()
-                self.optimizer.zero_grad()
-
-                if self.use_ema:
-                    self.ema.update()
-
-            self.accelerator.log({"train/loss": loss.item(), "train/lr": lr}, step=self.global_step)
-            epoch_loss += loss.item()
-            num_batches += 1
-            progress.set_postfix({"loss": f"{loss.item():.4f}", "lr": f"{lr:.6f}"})
-
-        return epoch_loss / max(num_batches, 1)
-
-    @torch.inference_mode()
-    def validate(self) -> float:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-        val_loss = 0.0
-        num_batches = 0
-
-        for batch in self.val_loader:
+    def compute_loss(self, batch, train=True):
+        with torch.no_grad():
             x_0 = self.source_dist.sample_like(batch)
             t = torch.rand(batch.shape[0], device=batch.device) * (1.0 - self.args.time_eps)
             path_sample = self.path.sample(t=t, x_0=x_0, x_1=batch)
 
-            logits = self.model(x=path_sample.x_t, t=t)
-            if isinstance(self.loss_fn, nn.CrossEntropyLoss):
-                loss = self.loss_fn(logits.flatten(0, 1), batch.flatten(0, 1))
-            else:
-                loss = self.loss_fn(logits=logits, x_1=batch, x_t=path_sample.x_t, t=t)
-            val_loss += loss.mean().item()
-            num_batches += 1
+        logits = self.model(x=path_sample.x_t, t=t)
+        if isinstance(self.loss_fn, nn.CrossEntropyLoss):
+            loss = self.loss_fn(logits.flatten(0, 1), batch.flatten(0, 1))
+        else:
+            loss = self.loss_fn(logits=logits, x_1=batch, x_t=path_sample.x_t, t=t)
+        return loss.mean()
 
-        val_loss /= max(num_batches, 1)
-
-        if self.use_ema:
-            self.ema.restore()
-
-        self.model.train()
-        return val_loss
-
-    @torch.inference_mode()
-    def generate_samples(self, epoch: int, num_samples: int = 4) -> torch.Tensor:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-        device = self.accelerator.device
-
+    def sample(self, num_samples):
         from medlatents.flow_matching.core import MixtureDiscreteEulerSolver, ModelWrapper
 
         class WrappedModel(ModelWrapper):
-            @torch.no_grad()
             def forward(self, x, t, **extras):
-                # Return raw logits -- solver applies softmax internally
+                # Raw logits; the solver applies the softmax.
                 return self.model(x=x, t=t, **extras).float()
 
-        wrapped_model = WrappedModel(model=self.model)
         add_token = 1 if getattr(self.source_dist, "masked", False) else 0
         solver = MixtureDiscreteEulerSolver(
-            model=wrapped_model,
+            model=WrappedModel(model=self.unwrapped_model),
             path=self.path,
             vocabulary_size=self.args.vocab_size + add_token,
         )
-
-        x_init = self.source_dist.sample((num_samples, self.args.seq_len), device)
-        num_flow_steps = 100
-        samples = solver.sample(
-            x_init=x_init,
-            step_size=1 / num_flow_steps,
-            verbose=False,
-        )
-
-        H, W = _resolve_2d_spatial_shape(self.args)
-        indices_2d = sequence_to_indices_2d(samples, H, W)
-
-        if self.use_ema:
-            self.ema.restore()
-
-        self.model.train()
-
-        if self.accelerator.is_main_process and self.args.use_wandb:
-            wandb.log(
-                {
-                    f"samples/epoch_{epoch}": wandb.Image(
-                        indices_2d[0].cpu().numpy(), caption=f"Flow samples epoch {epoch}"
-                    )
-                }
-            )
-
-        return indices_2d
+        x_init = self.source_dist.sample((num_samples, self.args.seq_len), self.accelerator.device)
+        samples = solver.sample(x_init=x_init, step_size=1 / 100, verbose=False)
+        return self._to_grid(samples)
 
 
 class D3PMTrainer(BaseTrainer):
-    """Trainer for D3PM (discrete diffusion) models."""
+    """D3PM discrete diffusion on a DiscreteDiT."""
+
+    caption = "D3PM samples"
 
     def __init__(self, model, train_loader, val_loader, args, accelerator):
         super().__init__(model, train_loader, val_loader, args, accelerator)
-
-        # Initialize D3PM
         self.d3pm = D3PM(
             num_classes=args.vocab_size,
             num_timesteps=args.diffusion_steps,
@@ -1138,585 +954,117 @@ class D3PMTrainer(BaseTrainer):
             device=accelerator.device,
         )
 
-        self._prepare()
+    def compute_loss(self, batch, train=True):
+        return self.d3pm.compute_loss(self.model, batch, loss_type=self.args.d3pm_loss_type)
 
-    def train_epoch(self, epoch: int) -> float:
-        self.model.train()
-        progress = tqdm(
-            enumerate(self.train_loader),
-            total=len(self.train_loader),
-            disable=not self.accelerator.is_local_main_process,
+    def sample(self, num_samples):
+        samples = self.d3pm.sample(
+            self.unwrapped_model, (num_samples, self.args.seq_len), temperature=0.9
         )
-        progress.set_description(f"Epoch {epoch}")
-
-        epoch_loss = 0.0
-        num_batches = 0
-
-        for step, batch in progress:
-            self.global_step = epoch * len(self.train_loader) + step
-
-            with self.accelerator.accumulate(self.model):
-                loss = self.d3pm.compute_loss(self.model, batch, loss_type=self.args.d3pm_loss_type)
-
-                _check_loss_finite(loss, self.global_step, "training")
-                self.accelerator.backward(loss)
-
-                if self.accelerator.sync_gradients:
-                    self.accelerator.clip_grad_norm_(self.model.parameters(), self.args.grad_clip)
-
-                lr = self._get_lr()
-                self._update_lr(lr)
-
-                self.optimizer.step()
-                self.optimizer.zero_grad()
-
-                if self.use_ema:
-                    self.ema.update()
-
-            self.accelerator.log({"train/loss": loss.item(), "train/lr": lr}, step=self.global_step)
-            epoch_loss += loss.item()
-            num_batches += 1
-            progress.set_postfix({"loss": f"{loss.item():.4f}", "lr": f"{lr:.6f}"})
-
-        return epoch_loss / max(num_batches, 1)
-
-    @torch.inference_mode()
-    def validate(self) -> float:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-        val_loss = 0.0
-        num_batches = 0
-
-        for batch in self.val_loader:
-            loss = self.d3pm.compute_loss(self.model, batch, loss_type=self.args.d3pm_loss_type)
-            val_loss += loss.item()
-            num_batches += 1
-
-        val_loss /= max(num_batches, 1)
-
-        if self.use_ema:
-            self.ema.restore()
-
-        self.model.train()
-        return val_loss
-
-    @torch.inference_mode()
-    def generate_samples(self, epoch: int, num_samples: int = 4) -> torch.Tensor:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-
-        samples = self.d3pm.sample(self.model, (num_samples, self.args.seq_len), temperature=0.9)
-
-        H, W = _resolve_2d_spatial_shape(self.args)
-        indices_2d = sequence_to_indices_2d(samples, H, W)
-
-        if self.use_ema:
-            self.ema.restore()
-
-        self.model.train()
-
-        if self.accelerator.is_main_process and self.args.use_wandb:
-            wandb.log(
-                {
-                    f"samples/epoch_{epoch}": wandb.Image(
-                        indices_2d[0].cpu().numpy(), caption=f"D3PM samples epoch {epoch}"
-                    )
-                }
-            )
-
-        return indices_2d
+        return self._to_grid(samples)
 
 
 class SEDDTrainer(BaseTrainer):
-    """Trainer for SEDD (Score Entropy Discrete Diffusion) models."""
+    """Score entropy discrete diffusion (Lou et al., 2024): the DSE loss and its own sampler."""
+
+    caption = "SEDD samples"
 
     def __init__(self, model, train_loader, val_loader, args, accelerator):
         super().__init__(model, train_loader, val_loader, args, accelerator)
+        graph = "absorbing" if args.d3pm_transition == "absorbing" else "uniform"
+        self.sedd = SEDD(args.vocab_size, graph=graph)
 
-        self.d3pm = D3PM(
-            num_classes=args.vocab_size,
-            num_timesteps=args.diffusion_steps,
-            schedule_type=args.diffusion_schedule,
-            transition_type=args.d3pm_transition,
-            hybrid_loss_coeff=args.d3pm_hybrid_coeff,
-            device=accelerator.device,
+    def compute_loss(self, batch, train=True):
+        return self.sedd.compute_loss(self.model, batch)
+
+    def sample(self, num_samples):
+        samples = self.sedd.sample(
+            self.unwrapped_model,
+            (num_samples, self.args.seq_len),
+            num_steps=self.args.diffusion_steps,
+            device=self.accelerator.device,
         )
-
-        sedd_vocab = args.vocab_size + 1 if args.d3pm_transition == "absorbing" else args.vocab_size
-        noise_schedule = "absorbing" if args.d3pm_transition == "absorbing" else "uniform"
-        self.sedd_loss = SEDDLoss(
-            vocab_size=sedd_vocab,
-            noise_schedule=noise_schedule,
-            hybrid_coeff=args.sedd_hybrid_coeff,
-        )
-
-        self._prepare()
-
-    def train_epoch(self, epoch: int) -> float:
-        self.model.train()
-        progress = tqdm(
-            enumerate(self.train_loader),
-            total=len(self.train_loader),
-            disable=not self.accelerator.is_local_main_process,
-        )
-        progress.set_description(f"Epoch {epoch}")
-
-        epoch_loss = 0.0
-        num_batches = 0
-
-        for step, batch in progress:
-            self.global_step = epoch * len(self.train_loader) + step
-
-            with self.accelerator.accumulate(self.model):
-                t_int = torch.randint(
-                    0, self.d3pm.num_timesteps, (batch.shape[0],), device=batch.device
-                )
-                x_t = self.d3pm.q_sample(batch, t_int)
-                t_cont = t_int.float() / self.d3pm.num_timesteps
-
-                score_logits = self.model(x=x_t, t=t_cont)
-                loss = self.sedd_loss(score_logits, batch, x_t, t_cont)
-
-                _check_loss_finite(loss, self.global_step, "training")
-                self.accelerator.backward(loss)
-
-                if self.accelerator.sync_gradients:
-                    self.accelerator.clip_grad_norm_(self.model.parameters(), self.args.grad_clip)
-
-                lr = self._get_lr()
-                self._update_lr(lr)
-                self.optimizer.step()
-                self.optimizer.zero_grad()
-
-                if self.use_ema:
-                    self.ema.update()
-
-            self.accelerator.log({"train/loss": loss.item(), "train/lr": lr}, step=self.global_step)
-            epoch_loss += loss.item()
-            num_batches += 1
-            progress.set_postfix({"loss": f"{loss.item():.4f}", "lr": f"{lr:.6f}"})
-
-        return epoch_loss / max(num_batches, 1)
-
-    @torch.inference_mode()
-    def validate(self) -> float:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-        val_loss = 0.0
-        num_batches = 0
-
-        for batch in self.val_loader:
-            t_int = torch.randint(
-                0, self.d3pm.num_timesteps, (batch.shape[0],), device=batch.device
-            )
-            x_t = self.d3pm.q_sample(batch, t_int)
-            t_cont = t_int.float() / self.d3pm.num_timesteps
-            score_logits = self.model(x=x_t, t=t_cont)
-            loss = self.sedd_loss(score_logits, batch, x_t, t_cont)
-            val_loss += loss.item()
-            num_batches += 1
-
-        val_loss /= max(num_batches, 1)
-
-        if self.use_ema:
-            self.ema.restore()
-        self.model.train()
-        return val_loss
-
-    @torch.inference_mode()
-    def generate_samples(self, epoch: int, num_samples: int = 4) -> torch.Tensor:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-
-        # SEDD trains with continuous t in [0,1) but D3PM.sample() passes
-        # integer t. Wrap the model to normalize timesteps.
-        class _SEDDWrap(torch.nn.Module):
-            def __init__(self, model, num_timesteps):
-                super().__init__()
-                self.model = model
-                self.num_timesteps = num_timesteps
-
-            def forward(self, x, t, **kw):
-                return self.model(x=x, t=t.float() / self.num_timesteps, **kw)
-
-        wrapped = _SEDDWrap(self.model, self.d3pm.num_timesteps)
-        samples = self.d3pm.sample(wrapped, (num_samples, self.args.seq_len), temperature=0.9)
-        H, W = _resolve_2d_spatial_shape(self.args)
-        indices_2d = sequence_to_indices_2d(samples, H, W)
-
-        if self.use_ema:
-            self.ema.restore()
-        self.model.train()
-
-        if self.accelerator.is_main_process and self.args.use_wandb:
-            wandb.log(
-                {
-                    f"samples/epoch_{epoch}": wandb.Image(
-                        indices_2d[0].cpu().numpy(), caption=f"SEDD samples epoch {epoch}"
-                    )
-                }
-            )
-        return indices_2d
+        return self._to_grid(samples)
 
 
 class BayesianFlowTrainer(BaseTrainer):
-    """Trainer for Bayesian Flow Networks."""
+    """Bayesian Flow Networks."""
 
-    def __init__(self, model, train_loader, val_loader, args, accelerator):
-        super().__init__(model, train_loader, val_loader, args, accelerator)
-        self._prepare()
+    caption = "BFN samples"
 
-    def train_epoch(self, epoch: int) -> float:
-        self.model.train()
-        progress = tqdm(
-            enumerate(self.train_loader),
-            total=len(self.train_loader),
-            disable=not self.accelerator.is_local_main_process,
+    def compute_loss(self, batch, train=True):
+        return self.model.compute_loss(batch, loss_type=self.args.bfn_loss_type)
+
+    def sample(self, num_samples):
+        samples = self.unwrapped_model.sample(
+            (num_samples, self.args.seq_len), num_steps=self.args.bfn_num_steps, temperature=0.9
         )
-        progress.set_description(f"Epoch {epoch}")
+        return self._to_grid(samples)
 
-        epoch_loss = 0.0
-        num_batches = 0
 
-        for step, batch in progress:
-            self.global_step = epoch * len(self.train_loader) + step
-
-            with self.accelerator.accumulate(self.model):
-                loss = self.model.compute_loss(batch, loss_type=self.args.bfn_loss_type)
-
-                _check_loss_finite(loss, self.global_step, "training")
-                self.accelerator.backward(loss)
-
-                if self.accelerator.sync_gradients:
-                    self.accelerator.clip_grad_norm_(self.model.parameters(), self.args.grad_clip)
-
-                lr = self._get_lr()
-                self._update_lr(lr)
-
-                self.optimizer.step()
-                self.optimizer.zero_grad()
-
-                if self.use_ema:
-                    self.ema.update()
-
-            self.accelerator.log({"train/loss": loss.item(), "train/lr": lr}, step=self.global_step)
-            epoch_loss += loss.item()
-            num_batches += 1
-            progress.set_postfix({"loss": f"{loss.item():.4f}", "lr": f"{lr:.6f}"})
-
-        return epoch_loss / max(num_batches, 1)
-
-    @torch.inference_mode()
-    def validate(self) -> float:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-        val_loss = 0.0
-        num_batches = 0
-
-        for batch in self.val_loader:
-            loss = self.model.compute_loss(batch, loss_type=self.args.bfn_loss_type)
-            val_loss += loss.item()
-            num_batches += 1
-
-        val_loss /= max(num_batches, 1)
-
-        if self.use_ema:
-            self.ema.restore()
-
-        self.model.train()
-        return val_loss
-
-    @torch.inference_mode()
-    def generate_samples(self, epoch: int, num_samples: int = 4) -> torch.Tensor:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-
-        samples = self.model.sample(
-            (num_samples, self.args.seq_len),
-            num_steps=self.args.bfn_num_steps,
-            temperature=0.9,
-        )
-
-        H, W = _resolve_2d_spatial_shape(self.args)
-        indices_2d = sequence_to_indices_2d(samples, H, W)
-
-        if self.use_ema:
-            self.ema.restore()
-
-        self.model.train()
-
-        if self.accelerator.is_main_process and self.args.use_wandb:
-            wandb.log(
-                {
-                    f"samples/epoch_{epoch}": wandb.Image(
-                        indices_2d[0].cpu().numpy(), caption=f"BFN samples epoch {epoch}"
-                    )
-                }
-            )
-
-        return indices_2d
+def _flatten_latents(batch: torch.Tensor) -> torch.Tensor:
+    """[B, C, *spatial] latents -> [B, prod(spatial), C] sequence for ContinuousDiT."""
+    if batch.ndim >= 4:
+        return batch.flatten(2).transpose(1, 2)
+    return batch
 
 
 class ContinuousDiffusionTrainer(BaseTrainer):
-    """Trainer for continuous diffusion models."""
+    """Gaussian latent diffusion on a ContinuousDiT."""
 
     def __init__(self, model, train_loader, val_loader, args, accelerator):
         super().__init__(model, train_loader, val_loader, args, accelerator)
-
         self.diffusion = ContinuousGaussianDiffusion(
             num_timesteps=args.diffusion_steps,
             schedule_type=args.diffusion_schedule,
             device=accelerator.device,
         )
 
-        self._prepare()
+    def compute_loss(self, batch, train=True):
+        return self.diffusion.compute_loss(self.model, _flatten_latents(batch))
 
-    def _prepare_batch(self, batch):
-        """Prepare batch for ContinuousDiT (flatten spatial to sequence)."""
-        if batch.ndim == 4:
-            B, C, H, W = batch.shape
-            return batch.permute(0, 2, 3, 1).reshape(B, H * W, C)
-        return batch
-
-    def train_epoch(self, epoch: int) -> float:
-        self.model.train()
-        progress = tqdm(
-            enumerate(self.train_loader),
-            total=len(self.train_loader),
-            disable=not self.accelerator.is_local_main_process,
-        )
-        progress.set_description(f"Epoch {epoch}")
-
-        epoch_loss = 0.0
-        num_batches = 0
-
-        for step, batch in progress:
-            self.global_step = epoch * len(self.train_loader) + step
-
-            with self.accelerator.accumulate(self.model):
-                batch = self._prepare_batch(batch.to(self.accelerator.device))
-                loss = self.diffusion.compute_loss(self.model, batch)
-
-                _check_loss_finite(loss, self.global_step, "training")
-                self.accelerator.backward(loss)
-
-                if self.accelerator.sync_gradients:
-                    self.accelerator.clip_grad_norm_(self.model.parameters(), self.args.grad_clip)
-
-                lr = self._get_lr()
-                self._update_lr(lr)
-
-                self.optimizer.step()
-                self.optimizer.zero_grad()
-
-                if self.use_ema:
-                    self.ema.update()
-
-            self.accelerator.log({"train/loss": loss.item(), "train/lr": lr}, step=self.global_step)
-            epoch_loss += loss.item()
-            num_batches += 1
-            progress.set_postfix({"loss": f"{loss.item():.4f}", "lr": f"{lr:.6f}"})
-
-        return epoch_loss / max(num_batches, 1)
-
-    @torch.inference_mode()
-    def validate(self) -> float:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-        val_loss = 0.0
-        num_batches = 0
-
-        for batch in self.val_loader:
-            batch = self._prepare_batch(batch.to(self.accelerator.device))
-            loss = self.diffusion.compute_loss(self.model, batch)
-            val_loss += loss.item()
-            num_batches += 1
-
-        val_loss /= max(num_batches, 1)
-
-        if self.use_ema:
-            self.ema.restore()
-
-        self.model.train()
-        return val_loss
-
-    @torch.inference_mode()
-    def generate_samples(self, epoch: int, num_samples: int = 4) -> torch.Tensor:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-        C = self.args.latent_channels
-        H, W = self.args.latent_shape[1], self.args.latent_shape[2]
-        shape = (num_samples, H * W, C)
-        samples = self.diffusion.sample(self.model, shape, temperature=0.9)
-
-        if self.use_ema:
-            self.ema.restore()
-
-        self.model.train()
-
-        if self.accelerator.is_main_process and self.args.use_wandb:
-            sample_mean = samples.mean().item()
-            sample_std = samples.std().item()
-            wandb.log(
-                {
-                    f"samples/epoch_{epoch}_mean": sample_mean,
-                    f"samples/epoch_{epoch}_std": sample_std,
-                }
-            )
-
-        return samples
+    def sample(self, num_samples):
+        shape = (num_samples, math.prod(self.args.latent_shape[1:]), self.args.latent_channels)
+        return self.diffusion.sample(self.unwrapped_model, shape, temperature=0.9)
 
 
 class ContinuousFlowTrainer(BaseTrainer):
-    """Trainer for continuous rectified flow matching models."""
+    """Rectified flow on a ContinuousDiT."""
 
     def __init__(self, model, train_loader, val_loader, args, accelerator):
         super().__init__(model, train_loader, val_loader, args, accelerator)
-
         self.flow = RectifiedFlow(
+            latent_shape=(math.prod(args.latent_shape[1:]), args.latent_channels),
             base_std=args.base_std,
             device=accelerator.device,
         )
 
-        self._prepare()
+    def compute_loss(self, batch, train=True):
+        return self.flow.compute_loss(self.model, _flatten_latents(batch))
 
-    def _prepare_batch(self, batch):
-        """Prepare batch for ContinuousDiT (flatten spatial to sequence)."""
-        if batch.ndim == 4:
-            B, C, H, W = batch.shape
-            return batch.permute(0, 2, 3, 1).reshape(B, H * W, C)
-        return batch
-
-    def train_epoch(self, epoch: int) -> float:
-        self.model.train()
-        progress = tqdm(
-            enumerate(self.train_loader),
-            total=len(self.train_loader),
-            disable=not self.accelerator.is_local_main_process,
+    def sample(self, num_samples):
+        return self.flow.sample(
+            self.unwrapped_model, num_samples, num_steps=self.args.flow_num_steps
         )
-        progress.set_description(f"Epoch {epoch}")
 
-        epoch_loss = 0.0
-        num_batches = 0
 
-        for step, batch in progress:
-            self.global_step = epoch * len(self.train_loader) + step
-
-            with self.accelerator.accumulate(self.model):
-                batch = self._prepare_batch(batch.to(self.accelerator.device))
-                loss = self.flow.compute_loss(self.model, batch)
-
-                _check_loss_finite(loss, self.global_step, "training")
-                self.accelerator.backward(loss)
-
-                if self.accelerator.sync_gradients:
-                    self.accelerator.clip_grad_norm_(self.model.parameters(), self.args.grad_clip)
-
-                lr = self._get_lr()
-                self._update_lr(lr)
-                self.optimizer.step()
-                self.optimizer.zero_grad()
-
-                if self.use_ema:
-                    self.ema.update()
-
-            self.accelerator.log({"train/loss": loss.item(), "train/lr": lr}, step=self.global_step)
-            epoch_loss += loss.item()
-            num_batches += 1
-            progress.set_postfix({"loss": f"{loss.item():.4f}", "lr": f"{lr:.6f}"})
-
-        return epoch_loss / max(num_batches, 1)
-
-    @torch.inference_mode()
-    def validate(self) -> float:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-        val_loss = 0.0
-        num_batches = 0
-
-        for batch in self.val_loader:
-            batch = self._prepare_batch(batch.to(self.accelerator.device))
-            loss = self.flow.compute_loss(self.model, batch)
-            val_loss += loss.item()
-            num_batches += 1
-
-        val_loss /= max(num_batches, 1)
-
-        if self.use_ema:
-            self.ema.restore()
-        self.model.train()
-        return val_loss
-
-    @torch.inference_mode()
-    def generate_samples(self, epoch: int, num_samples: int = 4) -> torch.Tensor:
-        if self.use_ema:
-            self.ema.store()
-            self.ema.copy_to()
-
-        self.model.eval()
-        samples = self.flow.sample(self.model, num_samples, num_steps=self.args.flow_num_steps)
-
-        if self.use_ema:
-            self.ema.restore()
-        self.model.train()
-
-        if self.accelerator.is_main_process and self.args.use_wandb:
-            wandb.log(
-                {
-                    f"samples/epoch_{epoch}_mean": samples.mean().item(),
-                    f"samples/epoch_{epoch}_std": samples.std().item(),
-                }
-            )
-        return samples
+TRAINERS: dict[str, type[BaseTrainer]] = {
+    "transformer": TransformerTrainer,
+    "maskgit": MaskGITTrainer,
+    "flow": FlowMatchingTrainer,
+    "d3pm": D3PMTrainer,
+    "sedd": SEDDTrainer,
+    "bayesian_flow": BayesianFlowTrainer,
+    "diffusion": ContinuousDiffusionTrainer,
+    "continuous_flow": ContinuousFlowTrainer,
+}
 
 
 def get_trainer(model, train_loader, val_loader, args, accelerator) -> BaseTrainer:
     """Get appropriate trainer based on model type."""
-    if args.model == "transformer":
-        return TransformerTrainer(model, train_loader, val_loader, args, accelerator)
-    elif args.model == "maskgit":
-        return MaskGITTrainer(model, train_loader, val_loader, args, accelerator)
-    elif args.model == "flow":
-        return FlowMatchingTrainer(model, train_loader, val_loader, args, accelerator)
-    elif args.model == "d3pm":
-        return D3PMTrainer(model, train_loader, val_loader, args, accelerator)
-    elif args.model == "sedd":
-        return SEDDTrainer(model, train_loader, val_loader, args, accelerator)
-    elif args.model == "bayesian_flow":
-        return BayesianFlowTrainer(model, train_loader, val_loader, args, accelerator)
-    elif args.model == "diffusion":
-        return ContinuousDiffusionTrainer(model, train_loader, val_loader, args, accelerator)
-    elif args.model == "continuous_flow":
-        return ContinuousFlowTrainer(model, train_loader, val_loader, args, accelerator)
-    else:
+    if args.model not in TRAINERS:
         raise ValueError(f"Unknown model type: {args.model}")
+    return TRAINERS[args.model](model, train_loader, val_loader, args, accelerator)
 
 
 def load_checkpoint(checkpoint_dir: str, best: bool = False) -> dict | None:
@@ -1726,6 +1074,62 @@ def load_checkpoint(checkpoint_dir: str, best: bool = False) -> dict | None:
     if not os.path.exists(path):
         return None
     return torch.load(path, map_location="cpu", weights_only=False)
+
+
+def run_training(trainer: BaseTrainer, args, accelerator: Accelerator) -> None:
+    """Resume (optionally), then train/validate/checkpoint/sample for ``args.epochs``."""
+    start_epoch = 0
+    best_val_loss = float("inf")
+
+    if args.resume or args.resume_best:
+        checkpoint = load_checkpoint(os.path.join(args.logdir, args.name), best=args.resume_best)
+        if checkpoint is not None:
+            start_epoch = checkpoint.get("epoch", 0) + 1
+            best_val_loss = checkpoint.get("metric", best_val_loss)
+            load_state_dict_compat(trainer.model, checkpoint["net"])
+            trainer.optimizer.load_state_dict(checkpoint["opt"])
+            trainer.global_step = checkpoint.get("global_step", 0)
+            if args.use_ema and "ema" in checkpoint:
+                trainer.ema.load_state_dict(checkpoint["ema"])
+            accelerator.print(f"Resumed from epoch {start_epoch}")
+        else:
+            accelerator.print("No checkpoint found, starting from scratch")
+
+    if args.use_wandb:
+        accelerator.init_trackers(
+            args.project_name,
+            config=vars(args),
+            init_kwargs={
+                "wandb": {
+                    "entity": args.wandb_entity,
+                    "name": args.name,
+                }
+            },
+        )
+
+    for epoch in range(start_epoch, args.epochs):
+        train_loss = trainer.train_epoch(epoch)
+
+        if (epoch + 1) % args.val_interval == 0:
+            val_loss = trainer.validate()
+            accelerator.log(
+                {"epoch": epoch, "train/epoch_loss": train_loss, "val/loss": val_loss},
+                step=trainer.global_step,
+            )
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                trainer.save_checkpoint(epoch, is_best=True, metric=best_val_loss)
+                accelerator.print(f"New best validation loss: {val_loss:.4f}")
+            trainer.save_checkpoint(epoch, is_best=False, metric=best_val_loss)
+
+        if args.generate_samples_every and (epoch + 1) % args.generate_samples_every == 0:
+            try:
+                trainer.generate_samples(epoch)
+            except (ValueError, RuntimeError) as e:
+                accelerator.print(f"[warn] Sample generation skipped: {e}")
+
+    accelerator.end_training()
+    accelerator.print(f"Training complete. Best val loss: {best_val_loss:.4f}")
 
 
 def main():
@@ -1879,73 +1283,8 @@ def main():
 
         model = create_continuous_model(args)
 
-    # Create trainer
     trainer = get_trainer(model, train_loader, val_loader, args, accelerator)
-
-    # Resume from checkpoint if requested
-    start_epoch = 0
-    best_val_loss = float("inf")
-
-    if args.resume or args.resume_best:
-        checkpoint = load_checkpoint(os.path.join(args.logdir, args.name), best=args.resume_best)
-        if checkpoint is not None:
-            start_epoch = checkpoint.get("epoch", 0) + 1
-            best_val_loss = checkpoint.get("metric", best_val_loss)
-            load_state_dict_compat(trainer.model, checkpoint["net"])
-            trainer.optimizer.load_state_dict(checkpoint["opt"])
-            trainer.global_step = checkpoint.get("global_step", 0)
-            if args.use_ema and "ema" in checkpoint:
-                trainer.ema.load_state_dict(checkpoint["ema"])
-            print(f"Resumed from epoch {start_epoch}")
-        else:
-            print("No checkpoint found, starting from scratch")
-
-    # Initialize wandb
-    if args.use_wandb and accelerator.is_main_process:
-        accelerator.init_trackers(
-            args.project_name,
-            config=vars(args),
-            init_kwargs={
-                "wandb": {
-                    "entity": args.wandb_entity,
-                    "name": args.name,
-                    "settings": wandb.Settings(start_method="fork"),
-                }
-            },
-        )
-
-    # Training loop
-    for epoch in range(start_epoch, args.epochs):
-        train_loss = trainer.train_epoch(epoch)
-
-        if (epoch + 1) % args.val_interval == 0:
-            val_loss = trainer.validate()
-
-            if accelerator.is_main_process:
-                log_dict = {
-                    "epoch": epoch,
-                    "train/loss": train_loss,
-                    "val/loss": val_loss,
-                }
-                accelerator.log(log_dict, step=trainer.global_step)
-
-                if val_loss < best_val_loss:
-                    best_val_loss = val_loss
-                    trainer.save_checkpoint(epoch, is_best=True, metric=val_loss)
-                    print(f"New best validation loss: {val_loss:.4f}")
-
-            trainer.save_checkpoint(epoch, is_best=False, metric=val_loss)
-
-        if args.generate_samples_every and (epoch + 1) % args.generate_samples_every == 0:
-            try:
-                trainer.generate_samples(epoch)
-            except (ValueError, RuntimeError) as e:
-                if accelerator.is_main_process:
-                    print(f"[warn] Sample generation skipped: {e}")
-
-    if accelerator.is_main_process:
-        accelerator.end_training()
-        print(f"Training complete. Best val loss: {best_val_loss:.4f}")
+    run_training(trainer, args, accelerator)
 
 
 if __name__ == "__main__":

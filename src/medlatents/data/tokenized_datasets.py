@@ -56,8 +56,7 @@ def validate_discrete_tokens(
     max_valid = vocab_size + 4 if allow_special else vocab_size
 
     if tokens.numel() > 0:
-        min_val = tokens.min().item()
-        max_val = tokens.max().item()
+        min_val, max_val = (int(v) for v in torch.aminmax(tokens))
 
         if min_val < 0:
             raise ValueError(
@@ -152,32 +151,60 @@ def validate_image_for_tokenization(
         )
 
 
-def _build_dataloader_seed(seed: int | None) -> tuple[torch.Generator | None, Callable | None]:
+def _seed_worker(worker_id: int) -> None:
+    """Seed ``random``/``numpy`` in a DataLoader worker from its torch seed.
+
+    PyTorch already gives each worker ``base_seed + worker_id``, with
+    ``base_seed`` drawn from the loader's generator on every epoch, so this
+    varies across workers *and* epochs while staying reproducible.
+    """
+    worker_seed = torch.initial_seed() % 2**32
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
+
+
+def _seeded_generator(seed: int | None, offset: int) -> torch.Generator | None:
     if seed is None:
-        return None, None
+        return None
     if not isinstance(seed, int):
         raise TypeError(f"seed must be an int, got {type(seed)}")
     generator = torch.Generator()
-    generator.manual_seed(seed)
+    generator.manual_seed(seed + offset)
+    return generator
 
-    def _seed_worker(worker_id: int) -> None:
-        worker_seed = (seed + worker_id) % 2**32
-        random.seed(worker_seed)
-        np.random.seed(worker_seed)
-        torch.manual_seed(worker_seed)
 
-    return generator, _seed_worker
+def _make_loaders(
+    train_dataset: Dataset,
+    val_dataset: Dataset,
+    batch_size: int,
+    num_workers: int,
+    pin_memory: bool,
+    seed: int | None,
+) -> tuple[DataLoader, DataLoader]:
+    """Train (shuffled) and val loaders with independent, seedable RNG streams."""
+    common = {
+        "batch_size": batch_size,
+        "num_workers": num_workers,
+        "pin_memory": pin_memory,
+        "worker_init_fn": _seed_worker,
+    }
+    train_loader = DataLoader(
+        train_dataset, shuffle=True, generator=_seeded_generator(seed, 0), **common
+    )
+    val_loader = DataLoader(
+        val_dataset, shuffle=False, generator=_seeded_generator(seed, 1), **common
+    )
+    return train_loader, val_loader
 
 
 def _load_array(file_path: str) -> tuple[torch.Tensor, dict]:
-    """Load medical imaging data from disk using medrs for NIfTI files."""
+    """Load an image: NIfTI or .jvol via medrs, or a .npy/.npz array."""
 
-    if file_path.endswith((".nii", ".nii.gz")):
+    if file_path.endswith((".nii", ".nii.gz", ".jvol")):
         img = medrs.load(file_path)
-        data = medrs.load_to_torch(file_path, dtype=torch.float32)
-        # Handle channel dimension - medrs returns (C, H, W, D) or (H, W, D)
+        data = img.to_torch().float()
         if data.ndim == 3:
-            data = data.unsqueeze(0)  # Add channel dim
+            data = data.unsqueeze(0)  # (H, W, D) -> (1, H, W, D)
         metadata = {
             "file_path": file_path,
             "affine": img.affine,
@@ -381,8 +408,16 @@ class ContinuousLatentDataset(Dataset):
         if self.flatten:
             latents = latents.flatten(start_dim=1)
 
-        if self.channel_first and latents.ndim > 2 and latents.shape[-1] != latents.shape[1]:
-            # Assume shape (batch, H, W, C) -> (batch, C, H, W)
+        # Only move a trailing channel axis when the tokenizer tells us its channel count
+        # and the output is unambiguously channel-last; never guess from spatial sizes.
+        channels = getattr(self.tokenizer, "latent_channels", None)
+        if (
+            self.channel_first
+            and channels is not None
+            and latents.ndim > 2
+            and latents.shape[1] != channels
+            and latents.shape[-1] == channels
+        ):
             latents = latents.movedim(-1, 1)
 
         return latents
@@ -526,7 +561,7 @@ class PairedDataset(Dataset):
         self.mask_ratio = mask_ratio
         self.mask_token = mask_token
 
-        if mask_ratio and not mask_token:
+        if mask_ratio and mask_token is None:
             raise ValueError(
                 "mask_token is required when using mask_ratio. "
                 "Example: PairedDataset(..., mask_ratio=0.15, mask_token=tokenizer.mask_token)"
@@ -572,7 +607,7 @@ class PairedDataset(Dataset):
         metadata = {
             "input": input_meta,
             "target": target_meta,
-            "masked": self.mask_ratio is not None,
+            "masked": bool(self.mask_ratio),
         }
 
         return input_tokens, target_tokens, metadata
@@ -601,7 +636,14 @@ def pretokenize_dataset(
         **dataset_kwargs,
     )
 
-    loader = DataLoader(dataset, batch_size=batch_size, num_workers=num_workers, shuffle=False)
+    # Keep per-sample metadata dicts intact (default_collate would merge them into one dict).
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        shuffle=False,
+        collate_fn=lambda items: (torch.stack([t for t, _ in items]), [m for _, m in items]),
+    )
 
     if consolidate:
         all_tokens = []
@@ -669,29 +711,7 @@ def get_tokenized_dataloaders(
             **dataset_kwargs,
         )
 
-    generator, worker_init_fn = _build_dataloader_seed(seed)
-
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        generator=generator,
-        worker_init_fn=worker_init_fn,
-    )
-
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        generator=generator,
-        worker_init_fn=worker_init_fn,
-    )
-
-    return train_loader, val_loader
+    return _make_loaders(train_dataset, val_dataset, batch_size, num_workers, pin_memory, seed)
 
 
 def get_latent_dataloaders(
@@ -732,29 +752,7 @@ def get_latent_dataloaders(
         **dataset_kwargs,
     )
 
-    generator, worker_init_fn = _build_dataloader_seed(seed)
-
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        generator=generator,
-        worker_init_fn=worker_init_fn,
-    )
-
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        generator=generator,
-        worker_init_fn=worker_init_fn,
-    )
-
-    return train_loader, val_loader
+    return _make_loaders(train_dataset, val_dataset, batch_size, num_workers, pin_memory, seed)
 
 
 __all__ = [

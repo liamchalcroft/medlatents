@@ -110,6 +110,7 @@ class RewardModel(nn.Module):
         self.hidden_size = hidden_size
         self.timestep_aware = timestep_aware
         self.pooling = pooling
+        self.rope_theta = rope_theta
 
         # Input embedding
         if self.is_discrete:
@@ -180,6 +181,7 @@ class RewardModel(nn.Module):
             self.freqs_cis = precompute_freqs_cis(
                 self.hidden_size // self.blocks[0].attn.num_heads,
                 seq_len + 1,
+                theta=self.rope_theta,
             ).to(self.freqs_cis.device)
             self.seq_len_cached = seq_len + 1
 

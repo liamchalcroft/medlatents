@@ -14,7 +14,18 @@ from ..utils import SpecialTokenIds, resolve_special_tokens
 
 
 class BayesianFlowTransformer(DiscreteDiT):
-    """Transformer backbone with built-in Bayesian Flow process."""
+    """Discrete-data Bayesian Flow Network (Graves et al., 2023) on a DiT backbone.
+
+    Accuracy schedule: ``beta(t) = (beta * t) ** 2``, i.e. the ``beta`` argument is
+    ``sqrt(beta(1))`` in the paper's notation. The continuous-time accuracy rate is
+    ``alpha(t) = 2 beta**2 t`` and the n-step accuracies ``alpha_i = beta**2 (2i - 1) / n**2``
+    sum to ``beta(1)`` for any n.
+
+    Deviation from the paper: the backbone embeds token ids, so instead of the input
+    distribution theta the network sees one token drawn from theta. Training draws that
+    token from the Bayesian flow distribution at ``beta(t)``, which is what sampling feeds
+    it, so the two stay consistent.
+    """
 
     def __init__(
         self,
@@ -63,8 +74,10 @@ class BayesianFlowTransformer(DiscreteDiT):
         self.special_tokens = resolved_special
         self.num_steps = num_steps
         self.beta = beta
+        # Unused; kept so existing configs and checkpoints that pass it still load.
         self.sigma_schedule = sigma_schedule or "cosine"
         self.vocab_size = self.final_layer[-1].out_features
+        # Number of categories K (the token vocabulary, not class-conditioning labels).
         self.num_classes = self.vocab_size
 
         forbidden: set[int] = set()
@@ -83,17 +96,31 @@ class BayesianFlowTransformer(DiscreteDiT):
         self,
         t: Float[torch.Tensor, "batch"],
         continuous_time: bool = True,
+        num_steps: int | None = None,
     ) -> Float[torch.Tensor, "batch"]:
+        """Accuracy rate.
+
+        Continuous time: ``alpha(t) = 2 beta**2 t`` for ``t`` in [0, 1].
+        Discrete time: ``t`` holds 0-based step indices ``i - 1`` and the result is
+        ``alpha_i = beta**2 (2i - 1) / n**2`` with ``n = num_steps`` (default
+        ``self.num_steps``). Pass the sampler's step count when it differs from training.
+        """
         if continuous_time:
-            return (self.beta**2) * t
+            return 2 * (self.beta**2) * t
+        n = num_steps or self.num_steps
         i = t.long() + 1
-        return (self.beta / self.num_steps) ** 2 * (2 * i - 1)
+        return (self.beta / n) ** 2 * (2 * i - 1)
+
+    def _flow_accuracy(self, t: torch.Tensor) -> torch.Tensor:
+        """Cumulative accuracy ``beta(t) = (beta t)**2``."""
+        return (self.beta * t) ** 2
 
     def get_prior_params(
         self,
         batch_size: int,
         seq_len: int,
     ) -> Float[torch.Tensor, "batch seq classes"]:
+        """Uniform prior, as logits."""
         return torch.zeros(
             batch_size,
             seq_len,
@@ -106,25 +133,21 @@ class BayesianFlowTransformer(DiscreteDiT):
         x: Int[torch.Tensor, "batch seq"],
         alpha: Float[torch.Tensor, "batch"],
     ) -> Float[torch.Tensor, "batch seq classes"]:
-        batch_size, seq_len = x.shape
+        """Draw ``y ~ N(alpha (K e_x - 1), alpha K I)``."""
         K = self.num_classes
-
         x_onehot = F.one_hot(x, num_classes=K).float()
         alpha = alpha.view(-1, 1, 1)
         mean = alpha * (K * x_onehot - 1)
         std = torch.sqrt(alpha * K)
-        noise = torch.randn_like(mean)
-        return mean + std * noise
+        return mean + std * torch.randn_like(mean)
 
     def update_params_bayesian(
         self,
         params: Float[torch.Tensor, "batch seq classes"],
         y: Float[torch.Tensor, "batch seq classes"],
     ) -> Float[torch.Tensor, "batch seq classes"]:
-        # Work in log-space to avoid exp() overflow at large vocabs/many steps:
-        # log(new_probs) = log_softmax(params) + y - log_sum_exp(log_softmax(params) + y)
-        log_probs = F.log_softmax(params, dim=-1)
-        log_new_unnorm = log_probs + y
+        """Bayesian update ``theta' = exp(y) theta / Z`` in log space; returns log-probs."""
+        log_new_unnorm = F.log_softmax(params, dim=-1) + y
         return log_new_unnorm - torch.logsumexp(log_new_unnorm, dim=-1, keepdim=True)
 
     def _mask_logits(self, logits: torch.Tensor) -> torch.Tensor:
@@ -148,6 +171,19 @@ class BayesianFlowTransformer(DiscreteDiT):
         probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
         return probs
 
+    def _sample_tokens(self, logits: torch.Tensor) -> torch.Tensor:
+        """Draw one token per position from ``softmax(logits)``, never a forbidden token."""
+        # Mask before the softmax: a posterior concentrated on a forbidden token would
+        # otherwise leave every allowed token at probability 0 after underflow.
+        probs = self._sanitize_probs(F.softmax(self._mask_logits(logits), dim=-1))
+        return torch.multinomial(probs.reshape(-1, probs.size(-1)), 1).view(probs.shape[:-1])
+
+    def _sample_flow_tokens(
+        self, x_0: Int[torch.Tensor, "batch seq"], t: Float[torch.Tensor, "batch"]
+    ) -> Int[torch.Tensor, "batch seq"]:
+        """Network input during training: a token drawn from theta ~ p_F(theta | x_0; t)."""
+        return self._sample_tokens(self.sample_sender_distribution(x_0, self._flow_accuracy(t)))
+
     def _compute_logits(
         self,
         x: torch.Tensor,
@@ -169,6 +205,10 @@ class BayesianFlowTransformer(DiscreteDiT):
         logits = logits / temperature
         return self._mask_logits(logits)
 
+    def _output_probs(self, x: torch.Tensor, t: torch.Tensor, **kwargs) -> torch.Tensor:
+        logits = self._compute_logits(x, t, **kwargs)
+        return self._sanitize_probs(F.softmax(logits, dim=-1))
+
     def sample_receiver_distribution(
         self,
         x_current: Int[torch.Tensor, "batch seq"],
@@ -181,7 +221,8 @@ class BayesianFlowTransformer(DiscreteDiT):
         null_condition: torch.Tensor | None = None,
         **model_kwargs,
     ) -> Float[torch.Tensor, "batch seq classes"]:
-        logits = self._compute_logits(
+        """Draw y from the receiver ``sum_k p_O(k) N(alpha (K e_k - 1), alpha K I)``."""
+        pred_probs = self._output_probs(
             x_current,
             t,
             temperature=temperature,
@@ -190,15 +231,11 @@ class BayesianFlowTransformer(DiscreteDiT):
             null_condition=null_condition,
             **model_kwargs,
         )
+        k = torch.multinomial(pred_probs.reshape(-1, pred_probs.size(-1)), 1)
+        return self.sample_sender_distribution(k.view(x_current.shape), alpha)
 
-        pred_probs = F.softmax(logits, dim=-1)
-        pred_probs = self._sanitize_probs(pred_probs)
-
-        alpha_exp = alpha.view(-1, 1, 1)
-        mean = alpha_exp * (self.num_classes * pred_probs - 1)
-        std = torch.sqrt(alpha_exp * self.num_classes)
-        noise = torch.randn_like(mean)
-        return mean + std * noise
+    def _l2_to_target(self, x_0: torch.Tensor, pred_probs: torch.Tensor) -> torch.Tensor:
+        return (F.one_hot(x_0, self.num_classes).to(pred_probs.dtype) - pred_probs).pow(2).sum(-1)
 
     def discrete_time_loss(
         self,
@@ -207,33 +244,21 @@ class BayesianFlowTransformer(DiscreteDiT):
         temperature: float = 1.0,
         **model_kwargs,
     ) -> torch.Tensor:
-        batch_size, seq_len = x_0.shape
-        device = x_0.device
+        """n-step loss ``n E_i KL(sender || receiver)``, per token.
 
-        steps = torch.randint(0, self.num_steps, (batch_size,), device=device)
+        The receiver is approximated by the Gaussian with the mixture's mean, giving the
+        closed form ``KL = alpha_i K / 2 ||e_x - p_O||^2``.
+        """
+        batch_size = x_0.shape[0]
+        steps = torch.randint(0, self.num_steps, (batch_size,), device=x_0.device)
         t = steps.float() / self.num_steps
         alpha = self.get_accuracy(steps.float(), continuous_time=False)
 
-        y_sender = self.sample_sender_distribution(x_0, alpha)
-        sender_probs = F.softmax(y_sender, dim=-1)
-        sender_probs = self._sanitize_probs(sender_probs)
-        x_noisy = torch.multinomial(
-            sender_probs.view(-1, self.num_classes),
-            num_samples=1,
-        ).view(batch_size, seq_len)
+        x_in = self._sample_flow_tokens(x_0, t)
+        pred_probs = self._output_probs(x_in, t, temperature=temperature, **model_kwargs)
 
-        y_receiver = self.sample_receiver_distribution(
-            x_noisy,
-            t,
-            alpha,
-            temperature=temperature,
-            **model_kwargs,
-        )
-
-        variance = alpha.view(-1, 1, 1) * self.num_classes
-        kl_div = (y_sender - y_receiver).pow(2).sum(dim=-1) / (2 * variance)
-        loss = self.num_steps * kl_div.mean()
-        return loss
+        kl = 0.5 * alpha.view(-1, 1) * self.num_classes * self._l2_to_target(x_0, pred_probs)
+        return self.num_steps * kl.mean()
 
     def continuous_time_loss(
         self,
@@ -242,24 +267,15 @@ class BayesianFlowTransformer(DiscreteDiT):
         temperature: float = 1.0,
         **model_kwargs,
     ) -> torch.Tensor:
-        batch_size, seq_len = x_0.shape
-        device = x_0.device
-
-        t = torch.rand(batch_size, device=device)
+        """Continuous-time loss ``K beta(1) E_t[t ||e_x - p_O||^2]``, per token."""
+        t = torch.rand(x_0.shape[0], device=x_0.device)
         alpha = self.get_accuracy(t, continuous_time=True)
 
-        logits = self._compute_logits(
-            x_0,
-            t,
-            temperature=temperature,
-            **model_kwargs,
-        )
-        pred_probs = F.softmax(logits, dim=-1)
-        pred_probs = self._sanitize_probs(pred_probs)
+        x_in = self._sample_flow_tokens(x_0, t)
+        pred_probs = self._output_probs(x_in, t, temperature=temperature, **model_kwargs)
 
-        kl_div = -torch.log(pred_probs.gather(-1, x_0.unsqueeze(-1)).squeeze(-1) + 1e-10)
-        weight = alpha.view(-1, 1)
-        return (weight * kl_div).mean()
+        loss = 0.5 * alpha.view(-1, 1) * self.num_classes * self._l2_to_target(x_0, pred_probs)
+        return loss.mean()
 
     def compute_loss(
         self,
@@ -275,6 +291,29 @@ class BayesianFlowTransformer(DiscreteDiT):
             return self.continuous_time_loss(x_0, temperature=temperature, **model_kwargs)
         raise ValueError(f"Unknown loss_type: {loss_type}")
 
+    def _sampling_step(
+        self,
+        params: torch.Tensor,
+        i: int,
+        num_steps: int,
+        temperature: float,
+        **receiver_kwargs,
+    ) -> torch.Tensor:
+        """One step of the n-step sampler (0-based ``i``); returns updated params."""
+        batch_size = params.shape[0]
+        device = params.device
+        alpha = self.get_accuracy(
+            torch.full((batch_size,), float(i), device=device),
+            continuous_time=False,
+            num_steps=num_steps,
+        )
+        x_current = self._sample_tokens(params / temperature)
+        t = torch.full((batch_size,), i / num_steps, device=device)
+        y = self.sample_receiver_distribution(
+            x_current, t, alpha, temperature=temperature, **receiver_kwargs
+        )
+        return self.update_params_bayesian(params, y)
+
     def sample(
         self,
         shape: tuple[int, int],
@@ -287,55 +326,33 @@ class BayesianFlowTransformer(DiscreteDiT):
         null_condition: torch.Tensor | None = None,
         **model_kwargs,
     ) -> Int[torch.Tensor, "batch seq"]:
+        """Generate tokens with the n-step sampler (n defaults to ``self.num_steps``).
+
+        ``temperature`` scales both the input-distribution draw and the network logits;
+        ``temperature_schedule(i, n)`` overrides it per step.
+        """
         batch_size, seq_len = shape
-        device = self.device
         steps = num_steps or self.num_steps
 
-        params = self.get_prior_params(batch_size, seq_len)
-
-        for i in range(steps):
-            temp = (
+        def temp_at(i: int) -> float:
+            return (
                 temperature_schedule(i, steps) if temperature_schedule is not None else temperature
             )
 
-            alpha = self.get_accuracy(
-                torch.full((batch_size,), float(i), device=device),
-                continuous_time=False,
-            )
-
-            probs = F.softmax(self._mask_logits(params / temp), dim=-1)
-            x_current = torch.multinomial(
-                probs.view(-1, self.num_classes),
-                num_samples=1,
-            ).view(batch_size, seq_len)
-
-            t = torch.full((batch_size,), i / steps, device=device)
-
-            y_receiver = self.sample_receiver_distribution(
-                x_current,
-                t,
-                alpha,
-                temperature=temp,
+        params = self.get_prior_params(batch_size, seq_len)
+        for i in range(steps):
+            params = self._sampling_step(
+                params,
+                i,
+                steps,
+                temp_at(i),
                 condition=condition,
                 guidance_scale=guidance_scale,
                 null_condition=null_condition,
                 **model_kwargs,
             )
 
-            params = self.update_params_bayesian(params, y_receiver)
-
-        final_temp = (
-            temperature_schedule(steps - 1, steps)
-            if temperature_schedule is not None
-            else temperature
-        )
-        final_probs = F.softmax(self._mask_logits(params / final_temp), dim=-1)
-        samples = torch.multinomial(
-            final_probs.view(-1, self.num_classes),
-            num_samples=1,
-        ).view(batch_size, seq_len)
-
-        return samples
+        return self._sample_tokens(params / temp_at(steps - 1))
 
 
 #: Preset BayesianFlowTransformer model configurations (nano/small/base/large/xl).

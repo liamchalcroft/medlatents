@@ -1,34 +1,19 @@
-"""Post-training methods for generative models.
+"""Post-training for medlatents generators.
 
-This module provides implementations of state-of-the-art post-training techniques
-for improving and aligning generative models after initial training. Includes:
+- ``dpo``: DPO/IPO/KTO trainers per model type, and SPO.
+- ``preference``: preference pairs, reward models, AI-feedback scorers.
+- ``rl``: DDPO, GRPO, GARDO.
+- ``distillation``: consistency models, reflow.
+- ``self_play``: SPIN, rejection-sampling fine-tuning.
 
-- **Preference Learning**: DPO, SPO, and related methods for aligning models to preferences
-- **Reinforcement Learning**: DDPO, GRPO, GARDO for reward-based fine-tuning (coming soon)
-- **Distillation**: Consistency models, reflow for faster inference (coming soon)
-- **Self-Play**: Iterative self-improvement methods (coming soon)
+Only the DPO and preference APIs are re-exported here; import the others from
+their subpackages.
 
-All methods support FSDP for distributed training and are designed to work with
-the full range of model types in medlatents (autoregressive, MaskGIT, D3PM,
-flow matching, Bayesian flow).
-
-Example usage:
-    >>> from medlatents.post_training import PostTrainingConfig, DPOLoss
-    >>> from medlatents.post_training.dpo import DiscreteDPOTrainer
-    >>> from medlatents.post_training.preference import PreferenceDataset
-    >>>
-    >>> # Create preference data from generations
-    >>> dataset = PreferenceDataset.from_generations(
-    ...     generator=model,
-    ...     prompts=prompts,
-    ...     reward_fn=reward_model,
-    ...     num_samples_per_prompt=4,
-    ... )
-    >>>
-    >>> # Configure and run DPO
+Example:
+    >>> from medlatents.post_training import DiscreteDPOTrainer, PostTrainingConfig
     >>> config = PostTrainingConfig(method="dpo", beta=0.1, lr=1e-5)
-    >>> trainer = DiscreteDPOTrainer(model, ref_model, config)
-    >>> trainer.train(dataset)
+    >>> trainer = DiscreteDPOTrainer(model, copy.deepcopy(model), config)
+    >>> trainer.train(preference_dataset)
 """
 
 from .configs import (
@@ -40,12 +25,8 @@ from .configs import (
     SPO_STANDARD,
     PostTrainingConfig,
 )
-
-# Import DPO trainers and utilities
 from .dpo import (
-    # Model-specific trainers
     AutoregressiveDPOTrainer,
-    # Base classes
     BaseDPOTrainer,
     D3PMDPOTrainer,
     DiffusionDPOTrainer,
@@ -56,12 +37,9 @@ from .dpo import (
     FlowDPOTrainer,
     MaskGITDPOTrainer,
     SPOStepOutput,
-    # SPO
     SPOTrainer,
     StepPreferenceModel,
 )
-
-# Import preference data utilities
 from .preference import (
     PreferenceDataset,
     PreferencePair,

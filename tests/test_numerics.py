@@ -23,8 +23,15 @@ from medlatents.utils.numerics import (
     kl_divergence,
     safe_div,
     safe_log,
+    safe_multinomial,
     safe_normalize,
 )
+from medlatents.utils.special_tokens import (
+    SpecialTokenIds,
+    derive_special_tokens,
+    resolve_special_tokens,
+)
+from medlatents.utils.state_dict import load_state_dict_compat
 
 
 class TestNumericsConstants:
@@ -341,3 +348,85 @@ class TestGradientGuards:
 
         with pytest.raises(NaNLossError, match="Non-finite gradients"):
             _check_gradients_finite(model, step=0)
+
+
+class TestSafeMultinomial:
+    def test_zero_probability_entries_are_never_sampled(self):
+        """Regression: zeros used to be clamped up to EPS_PROB and become sampleable."""
+        torch.manual_seed(0)
+        vocab = 4096
+        probs = torch.zeros(2000, vocab)
+        probs[:, 0] = 1.0  # one allowed token; the old clamp leaked ~0.4% mass per row
+        assert torch.all(safe_multinomial(probs) == 0)
+
+    def test_shapes(self):
+        probs = torch.rand(2, 3, 5)
+        assert safe_multinomial(probs).shape == (2, 3)
+        assert safe_multinomial(probs, num_samples=4).shape == (2, 3, 4)
+
+    def test_rejects_rows_without_mass(self):
+        with pytest.raises(ValueError, match="zero total mass"):
+            safe_multinomial(torch.zeros(2, 5))
+
+    def test_rejects_nan(self):
+        with pytest.raises(ValueError, match="non-finite"):
+            safe_multinomial(torch.tensor([[0.5, float("nan")]]))
+
+
+class TestSpecialTokens:
+    def test_default_ids_follow_base_vocab(self):
+        vocab, sp = derive_special_tokens(10)
+        assert (sp.bos, sp.eos, sp.pad, sp.mask) == (10, 11, 12, 13)
+        assert vocab == 14
+
+    def test_auto_ids_skip_explicit_ones(self):
+        """Regression: an explicit id equal to base_vocab_size used to be reassigned to another token."""
+        vocab, sp = derive_special_tokens(10, bos_token_id=10)
+        ids = list(sp.as_dict().values())
+        assert len(set(ids)) == 4
+        assert sp.bos == 10
+        assert vocab == max(ids) + 1
+
+    def test_duplicate_explicit_ids_rejected(self):
+        with pytest.raises(ValueError, match="distinct"):
+            derive_special_tokens(10, bos_token_id=3, eos_token_id=3)
+
+    def test_in_vocab_ids_never_shrink_vocab(self):
+        """Regression: explicit in-vocab ids used to set vocab = max(id) + 1 < base vocab."""
+        explicit = SpecialTokenIds(bos=0, eos=1, pad=2, mask=3)
+        vocab, _ = resolve_special_tokens(100, special_tokens=explicit, add_special_tokens=False)
+        assert vocab == 100
+        vocab, _ = derive_special_tokens(100, 0, 1, 2, 3)
+        assert vocab == 100
+
+    def test_reuse_last_four_ids(self):
+        vocab, sp = resolve_special_tokens(16, add_special_tokens=False)
+        assert vocab == 16
+        assert sorted(sp.as_dict().values()) == [12, 13, 14, 15]
+
+
+class TestLoadStateDictCompat:
+    @staticmethod
+    def _model():
+        return torch.nn.Sequential(torch.nn.Linear(3, 4), torch.nn.Linear(4, 2))
+
+    @pytest.mark.parametrize("prefix", ["_orig_mod.", "module.", "module._orig_mod."])
+    def test_strips_wrapper_prefixes(self, prefix):
+        """Regression: checkpoints of compiled/DDP models could not be loaded into plain models."""
+        src, dst = self._model(), self._model()
+        sd = {prefix + k: v for k, v in src.state_dict().items()}
+        load_state_dict_compat(dst, sd)
+        for a, b in zip(src.parameters(), dst.parameters(), strict=True):
+            assert torch.equal(a, b)
+
+    def test_ignores_rotary_cache(self):
+        src, dst = self._model(), self._model()
+        sd = dict(src.state_dict())
+        sd["freqs_cis"] = torch.zeros(7)
+        load_state_dict_compat(dst, sd)
+
+    def test_missing_keys_raise(self):
+        sd = dict(self._model().state_dict())
+        sd.pop("0.weight")
+        with pytest.raises(RuntimeError, match="Missing keys"):
+            load_state_dict_compat(self._model(), sd)

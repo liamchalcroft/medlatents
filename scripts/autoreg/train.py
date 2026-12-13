@@ -6,7 +6,6 @@ import os
 import sys
 
 import torch
-import torch.nn.functional as F
 import wandb
 from accelerate import Accelerator
 from accelerate.utils import set_seed
@@ -16,11 +15,9 @@ from tqdm import tqdm
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from medlatents.autoregressive import AutoregressiveTransformer  # noqa: E402
+from medlatents.training.discrete import autoregressive_loss  # noqa: E402
 from training_utils import (  # noqa: E402
     MODEL_CONFIGS,
-    Epoch,
-    Metric,
-    WandBID,
     create_optimizer,
     enable_cuda_optimizations,
     get_loaders,
@@ -84,6 +81,8 @@ def run_model(args, train_loader, val_loader):
     if args.compile:
         model = torch.compile(model, mode=args.compile_mode)
 
+    bos_token = model.special_tokens.bos
+
     # Prepare with accelerator
     model, opt, train_loader, val_loader = accelerator.prepare(model, opt, train_loader, val_loader)
 
@@ -107,13 +106,7 @@ def run_model(args, train_loader, val_loader):
             global_step = epoch * len(train_loader) + step
 
             with accelerator.accumulate(model):
-                # Prepare input and target for autoregressive training
-                x = batch[:, :-1]
-                y = batch[:, 1:]
-
-                # Forward pass
-                logits = model(x)
-                loss = F.cross_entropy(logits.reshape(-1, model.vocab_size), y.reshape(-1))
+                loss = autoregressive_loss(model, batch, bos_token)
 
                 # Optimization
                 accelerator.backward(loss)
@@ -138,10 +131,7 @@ def run_model(args, train_loader, val_loader):
             val_steps = 0
             with torch.no_grad():
                 for batch in val_loader:
-                    x = batch[:, :-1]
-                    y = batch[:, 1:]
-                    logits = model(x)
-                    loss = F.cross_entropy(logits.reshape(-1, model.vocab_size), y.reshape(-1))
+                    loss = autoregressive_loss(model, batch, bos_token)
                     val_loss += loss.item()
                     val_steps += 1
 
@@ -152,14 +142,14 @@ def run_model(args, train_loader, val_loader):
             ckpt_data = {
                 "net": model.state_dict(),
                 "opt": opt.state_dict(),
-                "wandb": WandBID(wandb.run.id).state_dict(),
-                "epoch": Epoch(epoch).state_dict(),
-                "metric": Metric(metric_best).state_dict(),
+                "wandb": wandb.run.id,
+                "epoch": epoch,
+                "metric": metric_best,
             }
 
             if val_loss < metric_best:
                 metric_best = val_loss
-                ckpt_data["metric"] = Metric(metric_best).state_dict()
+                ckpt_data["metric"] = metric_best
                 torch.save(
                     ckpt_data,
                     os.path.join(args.logdir, args.name, "checkpoint_best.pt"),

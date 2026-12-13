@@ -1,90 +1,48 @@
-"""Tests for discrete flow generation sampling behavior."""
+"""Tests for discrete flow generation through DiscreteLatentGenerator."""
 
+import pytest
 import torch
 
-from medlatents.flow_matching.discrete import get_source_distribution
+from medlatents.generation import DiscreteLatentGenerator
 from medlatents.networks.diffusion_transformer import DiscreteDiT_models
 
 
-class TestDiscreteFlowGeneration:
-    """Test discrete flow matching generation produces valid discrete tokens."""
+class _Recorder(torch.nn.Module):
+    """Predicts token 3 everywhere and records the fraction of source tokens it sees."""
 
-    def test_flow_generation_produces_discrete_tokens(self):
-        """Verify flow generation samples from probabilities correctly."""
-        batch_size = 2
-        seq_length = 16
-        vocab_size = 32
+    def __init__(self, vocab_size: int, mask_token: int):
+        super().__init__()
+        self.vocab_size = vocab_size + 1
+        self.out_channels = vocab_size
+        self.mask_token = mask_token
+        self.seen: list[tuple[float, float]] = []
 
-        model = DiscreteDiT_models["DiscreteDiT-Nano"](
-            seq_length=seq_length,
-            vocab_size=vocab_size,
-        )
-        model.train(False)
+    def forward(self, x, t, y=None):
+        self.seen.append((float(t[0]), (x == self.mask_token).float().mean().item()))
+        logits = torch.zeros(*x.shape, self.vocab_size)
+        logits[..., 3] = 20.0
+        logits[..., self.mask_token] = 40.0  # must never be sampled
+        return logits
 
-        source_dist = get_source_distribution("uniform", vocab_size)
-        x = source_dist.sample((batch_size, seq_length), device="cpu")
 
-        num_steps = 5
-        time_steps = torch.linspace(0.0, 1.0, num_steps + 1)
+def test_generator_flow_follows_mixture_path():
+    torch.manual_seed(0)
+    vocab = 8
+    model = _Recorder(vocab, mask_token=vocab)
+    gen = DiscreteLatentGenerator("flow", model, torch.nn.Identity(), torch.device("cpu"))
+    x = gen.generate(
+        num_samples=32, seq_length=64, num_steps=10, source_dist="mask", scheduler_power=1.0
+    )
+    assert (x == 3).all()
+    assert len(model.seen) == 10
+    for t, masked in model.seen:
+        assert masked == pytest.approx(1.0 - t, abs=0.06)
 
-        with torch.no_grad():
-            for t in time_steps[:-1]:
-                t_batch = t.expand(batch_size)
-                logits = model(x, t_batch)
 
-                probs = torch.softmax(logits, dim=-1)
-                x = torch.multinomial(probs.view(-1, probs.size(-1)), num_samples=1).view(
-                    batch_size, seq_length
-                )
-
-        assert x.shape == (batch_size, seq_length)
-        assert x.dtype == torch.long
-        assert x.min() >= 0
-        assert x.max() < vocab_size
-
-    def test_flow_generation_with_temperature(self):
-        """Test that temperature scaling affects sampling distribution."""
-        # Create synthetic logits with variation to test temperature scaling
-        batch_size = 2
-        seq_length = 16
-        vocab_size = 32
-
-        # Create logits with meaningful variation
-        logits = torch.randn(batch_size, seq_length, vocab_size)
-
-        # Low temperature should make distribution more peaked
-        low_temp_probs = torch.softmax(logits / 0.1, dim=-1)
-        high_temp_probs = torch.softmax(logits / 2.0, dim=-1)
-
-        # Low temp has higher max probability (more confident)
-        low_max = low_temp_probs.max(dim=-1).values.mean()
-        high_max = high_temp_probs.max(dim=-1).values.mean()
-
-        assert low_max > high_max
-
-    def test_source_distribution_uniform(self):
-        """Test uniform source distribution produces valid tokens."""
-        vocab_size = 64
-        batch_size = 4
-        seq_length = 32
-
-        source_dist = get_source_distribution("uniform", vocab_size)
-        samples = source_dist.sample((batch_size, seq_length), device="cpu")
-
-        assert samples.shape == (batch_size, seq_length)
-        assert samples.min() >= 0
-        assert samples.max() < vocab_size
-
-    def test_source_distribution_mask(self):
-        """Test masked source distribution uses mask token."""
-        vocab_size = 64
-        mask_token = vocab_size  # Mask token is vocab_size
-        batch_size = 4
-        seq_length = 32
-
-        source_dist = get_source_distribution("mask", vocab_size, mask_token=mask_token)
-        samples = source_dist.sample((batch_size, seq_length), device="cpu")
-
-        assert samples.shape == (batch_size, seq_length)
-        # All tokens should be the mask token
-        assert (samples == mask_token).all()
+def test_generator_flow_with_dit_produces_valid_tokens():
+    vocab = 32
+    model = DiscreteDiT_models["DiscreteDiT-Nano"](seq_length=16, vocab_size=vocab)
+    gen = DiscreteLatentGenerator("flow", model, torch.nn.Identity(), torch.device("cpu"))
+    x = gen.generate(num_samples=2, seq_length=16, num_steps=5, seed=0)
+    assert x.shape == (2, 16) and x.dtype == torch.long
+    assert x.min() >= 0 and x.max() < vocab

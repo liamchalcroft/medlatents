@@ -6,7 +6,6 @@ import os
 import sys
 
 import torch
-import torch.nn.functional as F
 import wandb
 from accelerate import Accelerator
 from accelerate.utils import set_seed
@@ -16,16 +15,13 @@ from tqdm import tqdm
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from medlatents.maskgit import MaskGIT  # noqa: E402
+from medlatents.training.discrete import masked_token_loss, sample_mask_ratio  # noqa: E402
 from training_utils import (  # noqa: E402
     MODEL_CONFIGS,
-    Epoch,
-    Metric,
-    WandBID,
     create_optimizer,
     enable_cuda_optimizations,
     get_loaders,
     get_lr,
-    get_mask_ratio,
     get_wandb_init_kwargs,
 )
 
@@ -108,13 +104,9 @@ def run_model(args, train_loader, val_loader):
             global_step = epoch * len(train_loader) + step
 
             with accelerator.accumulate(model):
-                # Calculate dynamic mask ratio based on training progress
-                progress = global_step / (args.epochs * len(train_loader))
-                curr_mask_ratio = get_mask_ratio(progress, args.mask_schedule)
-
-                # Forward pass using built-in masking
-                logits = model(batch, mask_ratio=curr_mask_ratio)
-                loss = F.cross_entropy(logits.reshape(-1, model.vocab_size), batch.reshape(-1))
+                # MaskGIT: per-sample mask ratio gamma(u), u ~ U(0, 1); loss on masked tokens.
+                mask_ratio = sample_mask_ratio(batch.shape[0], args.mask_schedule, batch.device)
+                loss = masked_token_loss(model, batch, mask_ratio)
 
                 # Optimization
                 accelerator.backward(loss)
@@ -133,7 +125,7 @@ def run_model(args, train_loader, val_loader):
                 {
                     "train/loss": loss.item(),
                     "train/lr": lr,
-                    "train/mask_ratio": curr_mask_ratio,
+                    "train/mask_ratio": mask_ratio.mean().item(),
                 }
             )
             progress_bar.set_postfix({"loss": f"{loss.item():.4f}", "lr": f"{lr:.6f}"})
@@ -145,8 +137,8 @@ def run_model(args, train_loader, val_loader):
             val_steps = 0
             with torch.no_grad():
                 for batch in val_loader:
-                    logits = model(batch)
-                    loss = F.cross_entropy(logits.reshape(-1, model.vocab_size), batch.reshape(-1))
+                    mask_ratio = sample_mask_ratio(batch.shape[0], "cosine", batch.device)
+                    loss = masked_token_loss(model, batch, mask_ratio)
                     val_loss += loss.item()
                     val_steps += 1
 
@@ -157,14 +149,14 @@ def run_model(args, train_loader, val_loader):
             ckpt_data = {
                 "net": model.state_dict(),
                 "opt": opt.state_dict(),
-                "wandb": WandBID(wandb.run.id).state_dict(),
-                "epoch": Epoch(epoch).state_dict(),
-                "metric": Metric(metric_best).state_dict(),
+                "wandb": wandb.run.id,
+                "epoch": epoch,
+                "metric": metric_best,
             }
 
             if val_loss < metric_best:
                 metric_best = val_loss
-                ckpt_data["metric"] = Metric(metric_best).state_dict()
+                ckpt_data["metric"] = metric_best
                 torch.save(
                     ckpt_data,
                     os.path.join(args.logdir, args.name, "checkpoint_best.pt"),

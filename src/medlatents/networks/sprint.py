@@ -1,22 +1,11 @@
-"""SPRINT: Sparse-Dense Residual Fusion for Efficient Diffusion Transformers.
+"""SPRINT-style token dropping for DiTs.
 
-Implements token dropping with sparse-dense residual fusion for efficient DiT training.
-Early layers process all tokens, deep layers process sparse subset, outputs are fused.
+The first ``dense_layers`` blocks see every token; the remaining blocks see only a kept
+subset (each kept token keeps its own RoPE position); the sparse output is then fused back
+into the dense activations before the final layer.
 
-Key features:
-- Up to 75% token dropping during training (9.8x training savings)
-- Sparse-dense residual fusion preserves quality
-- Path-Drop Guidance (PDG) for efficient inference (nearly halves FLOPs)
-- Two-stage training: masked pre-training + full-token fine-tuning
-
-Reference:
-    Park et al., "Sprint: Sparse-Dense Residual Fusion for Efficient Diffusion Transformers"
-    arXiv:2510.21986
-
-Architecture:
-    Early blocks (dense): Process all tokens for local detail
-    Deep blocks (sparse): Process subset of tokens for efficiency
-    Fusion: Residual connection between dense and sparse paths
+Reference: "Sprint: Sparse-Dense Residual Fusion for Efficient Diffusion Transformers"
+(arXiv:2510.21986).
 """
 
 from __future__ import annotations
@@ -49,14 +38,15 @@ class SPRINTConfig:
     """Configuration for SPRINT token dropping.
 
     Attributes:
-        drop_ratio: Fraction of tokens to drop (0.0-0.75 typical)
-        dense_layers: Number of initial layers that process all tokens
-        sparse_layers: Number of deep layers that process sparse tokens
-        fusion_method: How to fuse sparse and dense outputs
-        drop_schedule: How drop ratio changes during training
-        importance_type: How to select which tokens to keep
-        path_drop_guidance: Whether to use Path-Drop Guidance at inference
-        pdg_scale: Scale factor for Path-Drop Guidance
+        drop_ratio: Fraction of tokens dropped in the sparse blocks.
+        dense_layers: Number of initial blocks that see all tokens.
+        sparse_layers: Number of sparse blocks; only used when the wrapped model has no
+            ``blocks`` attribute (otherwise every block after ``dense_layers`` is sparse).
+        fusion_method: See :class:`TokenRestorer`.
+        drop_schedule: Not read by :class:`SPRINTDiT`; see :class:`SPRINTScheduler`.
+        importance_type: See :class:`TokenSelector`.
+        path_drop_guidance: Not read by :class:`SPRINTDiT`.
+        pdg_scale: Default scale for :meth:`SPRINTDiT.forward_with_pdg`.
     """
 
     drop_ratio: float = 0.5
@@ -67,7 +57,7 @@ class SPRINTConfig:
     drop_schedule: Literal["constant", "linear", "cosine"] = "constant"
 
     # Token selection
-    importance_type: Literal["random", "attention", "gradient", "learned"] = "random"
+    importance_type: Literal["random", "attention", "learned"] = "random"
 
     # Path-Drop Guidance (inference)
     path_drop_guidance: bool = False
@@ -75,13 +65,13 @@ class SPRINTConfig:
 
 
 class TokenSelector(nn.Module):
-    """Selects which tokens to keep based on importance.
+    """Selects which tokens the sparse blocks see.
 
-    Supports multiple selection strategies:
-    - random: Uniform random selection
-    - attention: Keep tokens with highest attention scores
-    - gradient: Keep tokens with highest gradient magnitudes
-    - learned: Use a learned scoring network
+    - ``random``: independent uniform subset per sample.
+    - ``attention``: top-k of ``attention_scores`` summed over heads and queries; falls back
+      to ``random`` when no scores are given (``SPRINTDiT`` never passes them).
+    - ``learned``: top-k of an MLP score. The hard top-k passes no gradient to the scorer,
+      so it is only trained if its scores are used elsewhere.
     """
 
     def __init__(
@@ -125,23 +115,15 @@ class TokenSelector(nn.Module):
         batch_size, seq_len, hidden = x.shape
         num_keep = max(1, int(seq_len * keep_ratio))
 
-        if self.importance_type == "random":
-            # Random selection
-            indices = torch.stack(
-                [torch.randperm(seq_len, device=x.device)[:num_keep] for _ in range(batch_size)]
-            )
+        use_random = self.importance_type == "random" or (
+            self.importance_type == "attention" and attention_scores is None
+        )
+        if use_random:
+            indices = torch.rand(batch_size, seq_len, device=x.device).argsort(dim=1)[:, :num_keep]
 
         elif self.importance_type == "attention":
-            # Select based on attention scores
-            if attention_scores is None:
-                # Fall back to random if no attention scores
-                indices = torch.stack(
-                    [torch.randperm(seq_len, device=x.device)[:num_keep] for _ in range(batch_size)]
-                )
-            else:
-                # Sum attention across heads and select top-k
-                importance = attention_scores.sum(dim=1).sum(dim=1)  # [batch, seq_len]
-                _, indices = importance.topk(num_keep, dim=-1)
+            importance = attention_scores.sum(dim=1).sum(dim=1)  # [batch, seq_len]
+            _, indices = importance.topk(num_keep, dim=-1)
 
         elif self.importance_type == "learned":
             # Use learned scorer
@@ -166,10 +148,13 @@ class TokenSelector(nn.Module):
 
 
 class TokenRestorer(nn.Module):
-    """Restores full sequence from sparse tokens.
+    """Writes the sparse-path output back into the dense activations.
 
-    Uses various fusion strategies to combine sparse token outputs
-    with the original dense representation.
+    - ``residual``: kept positions take the sparse output (which already carries the dense
+      activations through the blocks' residual connections); dropped positions keep the
+      dense activations.
+    - ``gate``: kept positions take ``g * sparse + (1 - g) * dense`` with a learned gate.
+    - ``concat``: kept positions take ``Linear([sparse, dense])``.
     """
 
     def __init__(
@@ -212,7 +197,6 @@ class TokenRestorer(nn.Module):
         batch_size, seq_len, hidden = dense_residual.shape
 
         if self.fusion_method == "residual":
-            # Simple residual: scatter sparse output back, add dense residual
             output = dense_residual.clone()
             indices_expanded = indices.unsqueeze(-1).expand(-1, -1, hidden)
             output.scatter_(1, indices_expanded, sparse_output)
@@ -281,24 +265,16 @@ class SPRINTDiTBlock(nn.Module):
             x: Input tokens [batch, seq_len, hidden] or [batch, num_keep, hidden]
             c: Conditioning [batch, hidden]
             freqs_cis: RoPE frequencies
-            indices: Token indices if sparse mode (for RoPE adjustment)
+            indices: ``[batch, num_keep]`` kept positions (sparse mode), used to pick each
+                token's RoPE rotation
             **kwargs: Additional block arguments
 
         Returns:
             Output tokens
         """
         if self.is_sparse and indices is not None:
-            # Adjust RoPE frequencies for sparse tokens
-            # Select frequencies corresponding to kept token positions
-
-            # freqs_cis: [seq_len, head_dim//2]
-            # indices: [batch, num_keep]
-            # We need to select the right frequencies for each position
-            freqs_sparse = freqs_cis[indices[0]]  # Assume same indices across batch
-
-            return self.block(x, c, freqs_sparse, **kwargs)
-        else:
-            return self.block(x, c, freqs_cis, **kwargs)
+            freqs_cis = freqs_cis[indices]  # [batch, num_keep, head_dim // 2]
+        return self.block(x, c, freqs_cis, **kwargs)
 
 
 class SPRINTDiT(nn.Module):
@@ -408,45 +384,32 @@ class SPRINTDiT(nn.Module):
         dit = self.dit
 
         if hasattr(dit, "x_embedder"):
-            x_embedder = dit.x_embedder
-            x = x_embedder(x)
-
-        t_emb = None
-        if hasattr(dit, "t_embedder"):
-            t_embedder = dit.t_embedder
-            t_emb = t_embedder(t)
-
-        c = t_emb
-        if hasattr(dit, "y_embedder") and y is not None:
-            y_embedder = dit.y_embedder
-            y_emb = y_embedder(y, self.training)
-            c = t_emb + y_emb if t_emb is not None else y_emb
+            x = dit.x_embedder(x)
+        c = dit.t_embedder(t) if hasattr(dit, "t_embedder") else None
+        if getattr(dit, "y_embedder", None) is not None and y is not None:
+            y_emb = dit.y_embedder(y, self.training)
+            c = y_emb if c is None else c + y_emb
 
         freqs_cis = getattr(dit, "freqs_cis", None)
+        if freqs_cis is not None:
+            freqs_cis = freqs_cis[: x.size(1)]
 
         blocks = getattr(dit, "blocks", None)
         if blocks is not None:
             for idx in self.dense_block_indices:
-                block = blocks[idx]
-                x = block(x, c, freqs_cis)
+                x = blocks[idx](x, c, freqs_cis)
 
-        dense_residual = x.clone()
-
-        keep_ratio = 1.0 - drop_ratio
-        sparse_x, indices, mask = self.token_selector(x, keep_ratio)
+        sparse_x, indices, mask = self.token_selector(x, 1.0 - drop_ratio)
 
         if blocks is not None:
+            sparse_freqs = freqs_cis[indices] if freqs_cis is not None else None
             for idx in self.sparse_block_indices:
-                block = blocks[idx]
-                sparse_freqs = freqs_cis[indices[0]] if freqs_cis is not None else None
-                sparse_x = block(sparse_x, c, sparse_freqs)
+                sparse_x = blocks[idx](sparse_x, c, sparse_freqs)
 
-        x = self.token_restorer(sparse_x, dense_residual, indices, mask)
+        x = self.token_restorer(sparse_x, x, indices, mask)
 
         if hasattr(dit, "final_layer"):
-            final_layer = dit.final_layer
-            x = final_layer(x)
-
+            x = dit.final_layer(x)
         return x
 
     def forward_with_pdg(
@@ -457,31 +420,15 @@ class SPRINTDiT(nn.Module):
         cfg_scale: float = 1.5,
         pdg_scale: float | None = None,
     ) -> torch.Tensor:
-        """Forward with Path-Drop Guidance (PDG) for efficient inference.
+        """Return ``dense + pdg_scale * (dense - sparse)``.
 
-        PDG uses both sparse and dense paths, combining them similar to CFG
-        but across paths instead of conditional/unconditional.
-
-        Args:
-            x: Input tensor
-            t: Timesteps
-            y: Optional class labels
-            cfg_scale: Standard CFG scale
-            pdg_scale: Path-Drop Guidance scale (default: config value)
-
-        Returns:
-            PDG-guided output
+        ``dense`` is the full forward pass and ``sparse`` the token-dropped pass with
+        ``config.drop_ratio`` (random tokens), so this extrapolates from the sparse to the
+        dense prediction at the cost of two forward passes. ``cfg_scale`` is ignored.
         """
         pdg_scale = pdg_scale if pdg_scale is not None else self.config.pdg_scale
-
-        # Dense path (full computation)
         dense_out = self._forward_full(x, t, y)
-
-        # Sparse path (efficient computation)
-        sparse_out = self._forward_with_dropping(x, t, y, drop_ratio=0.5)
-
-        # PDG combination: similar to CFG but for paths
-        # output = dense + pdg_scale * (dense - sparse)
+        sparse_out = self._forward_with_dropping(x, t, y, drop_ratio=self.config.drop_ratio)
         return dense_out + pdg_scale * (dense_out - sparse_out)
 
 

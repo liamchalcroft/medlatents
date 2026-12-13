@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -58,10 +58,12 @@ class TrainingProfiler:
     """
 
     enabled: bool = True
-    sync_cuda: bool = True  # Synchronize CUDA for accurate GPU timing
-    _stats: dict[str, TimingStats] = field(default_factory=lambda: defaultdict(TimingStats))
-    _active_section: str | None = field(default=None, init=False)
-    _section_start: float = field(default=0.0, init=False)
+    # Synchronize CUDA around each section for accurate GPU timing. This adds two
+    # host-device syncs per section, so keep the profiler disabled in production runs.
+    sync_cuda: bool = True
+    _stats: dict[str, TimingStats] = field(
+        default_factory=lambda: defaultdict(TimingStats), init=False
+    )
 
     @contextmanager
     def section(self, name: str) -> Iterator[None]:
@@ -233,7 +235,7 @@ def profile_training_step(
     model: torch.nn.Module,
     batch: torch.Tensor,
     optimizer: torch.optim.Optimizer,
-    loss_fn: callable,
+    loss_fn: Callable[[torch.nn.Module, torch.Tensor], torch.Tensor],
     profiler: TrainingProfiler | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Profile a single training step.

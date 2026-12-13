@@ -32,7 +32,7 @@ dependencies = [
     "torch-ema>=0.3",
     "wandb>=0.15",
     "medtokenizers>=0.1.2",
-    "medrs>=0.2.0",
+    "medrs>=0.3.0",  # .jvol format version 2
     "lpips>=0.1",
     "jaxtyping>=0.2.20",
     "beartype>=0.15.0",
@@ -64,6 +64,10 @@ dev = [
     "ruff>=0.4.0",
     "pre-commit>=3.5",
     "setuptools>=64",
+]
+
+phenotypes = [
+    "h5py>=3.0",  # only for convert_synthseg_weights
 ]
 
 docs = [

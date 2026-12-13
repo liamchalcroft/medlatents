@@ -21,10 +21,10 @@ imagery, see the documentation and the ``scripts/`` directory.
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 
 from medlatents import AutoregressiveTransformer
 from medlatents.configs import MODEL_CONFIGS
+from medlatents.training.discrete import autoregressive_loss
 
 
 def main() -> None:
@@ -61,13 +61,8 @@ def main() -> None:
     for step in range(num_steps):
         optimizer.zero_grad()
 
-        # Next-token prediction: predict token t+1 from tokens [0..t].
-        logits = model(data[:, :-1])  # [B, L-1, vocab]
-        targets = data[:, 1:]  # [B, L-1]
-        loss = F.cross_entropy(
-            logits.reshape(-1, logits.size(-1)),
-            targets.reshape(-1),
-        )
+        # Next-token prediction on [BOS, x_0, ..., x_{L-2}] -> [x_0, ..., x_{L-1}].
+        loss = autoregressive_loss(model, data, bos_token=model.special_tokens.bos)
 
         loss.backward()
         optimizer.step()
@@ -77,10 +72,11 @@ def main() -> None:
 
     print(f"Final training loss: {loss.item():.4f}")
 
-    # Autoregressive sampling from a single beginning-of-sequence-style prompt.
+    # Autoregressive sampling from a BOS prompt; drop the BOS from the output.
     model.eval()
-    prompt = torch.zeros((4, 1), dtype=torch.long, device=device)
-    samples = model.generate(prompt, max_length=seq_length, temperature=1.0, top_k=50)
+    prompt = torch.full((4, 1), model.special_tokens.bos, dtype=torch.long, device=device)
+    samples = model.generate(prompt, max_length=seq_length + 1, temperature=1.0, top_k=50)
+    samples = samples[:, 1:]
 
     print(f"Generated samples shape: {tuple(samples.shape)}")  # (4, 64)
     assert samples.shape == (4, seq_length)
