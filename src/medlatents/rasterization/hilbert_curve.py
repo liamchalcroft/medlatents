@@ -242,67 +242,43 @@ class HilbertCurve:
     @staticmethod
     @lru_cache(maxsize=32)
     def _hilbert_curve_3d(order: int) -> np.ndarray:
+        """3D Hilbert curve of side ``2**order``: ``curve[z, y, x]`` is the visit index.
+
+        Uses Skilling's transpose-to-axes construction ("Programming the Hilbert
+        curve", AIP Conf. Proc. 707, 2004), vectorized over all indices, so
+        consecutive indices are always face-adjacent voxels.
         """
-        Generate 3D Hilbert curve of given order using vectorized operations.
-
-        Cached for performance - curves are computed once per order.
-
-        Args:
-            order: curve order (size will be 2^order x 2^order x 2^order)
-
-        Returns:
-            curve: [2^order, 2^order, 2^order] array with traversal indices
-        """
+        n_dims = 3
         n = 2**order
-        total = n * n * n
+        d = np.arange(n**n_dims, dtype=np.int64)
 
-        # Vectorized Hilbert d2xyz conversion for 3D
-        d = np.arange(total, dtype=np.int64)
-        x = np.zeros(total, dtype=np.int64)
-        y = np.zeros(total, dtype=np.int64)
-        z = np.zeros(total, dtype=np.int64)
+        # De-interleave the index into its "transposed" form: bit k of axis i is
+        # bit (k * n_dims + n_dims - 1 - i) of d.
+        axes = [np.zeros_like(d) for _ in range(n_dims)]
+        for k in range(order):
+            for i in range(n_dims):
+                axes[i] |= ((d >> (k * n_dims + n_dims - 1 - i)) & 1) << k
 
-        s = 1
-        d_remaining = d.copy()
-        while s < n:
-            # Extract quadrant bits
-            rx = (d_remaining >> 2) & 1
-            ry = ((d_remaining >> 1) ^ rx) & 1
-            rz = (d_remaining ^ (d_remaining >> 1)) & 1
+        if order > 0:
+            # Gray decode.
+            t = axes[-1] >> 1
+            for i in range(n_dims - 1, 0, -1):
+                axes[i] ^= axes[i - 1]
+            axes[0] ^= t
+            # Undo the excess rotations/reflections.
+            q = 2
+            while q != n:
+                p = q - 1
+                for i in range(n_dims - 1, -1, -1):
+                    invert = (axes[i] & q) != 0
+                    axes[0] = np.where(invert, axes[0] ^ p, axes[0])
+                    t = np.where(invert, 0, (axes[0] ^ axes[i]) & p)
+                    axes[0] ^= t
+                    axes[i] ^= t
+                q <<= 1
 
-            # Rotation for rz==0, ry==0 (swap x,z and conditionally flip)
-            mask_rz0_ry0 = (rz == 0) & (ry == 0)
-            mask_rz0_ry0_rx1 = mask_rz0_ry0 & (rx == 1)
-            # Flip x and z where rz==0, ry==0, rx==1
-            x[mask_rz0_ry0_rx1] = s - 1 - x[mask_rz0_ry0_rx1]
-            z[mask_rz0_ry0_rx1] = s - 1 - z[mask_rz0_ry0_rx1]
-            # Swap x, z where rz==0, ry==0
-            x_temp = x[mask_rz0_ry0].copy()
-            x[mask_rz0_ry0] = z[mask_rz0_ry0]
-            z[mask_rz0_ry0] = x_temp
-
-            # Rotation for rz==0, ry==1 (swap y,z and conditionally flip)
-            mask_rz0_ry1 = (rz == 0) & (ry == 1)
-            mask_rz0_ry1_rx0 = mask_rz0_ry1 & (rx == 0)
-            # Flip y and z where rz==0, ry==1, rx==0
-            y[mask_rz0_ry1_rx0] = s - 1 - y[mask_rz0_ry1_rx0]
-            z[mask_rz0_ry1_rx0] = s - 1 - z[mask_rz0_ry1_rx0]
-            # Swap y, z where rz==0, ry==1
-            y_temp = y[mask_rz0_ry1].copy()
-            y[mask_rz0_ry1] = z[mask_rz0_ry1]
-            z[mask_rz0_ry1] = y_temp
-
-            # Translate based on quadrant
-            x += s * rx
-            y += s * ry
-            z += s * rz
-            d_remaining >>= 3
-            s <<= 1
-
-        # Build curve array
         curve = np.zeros((n, n, n), dtype=np.int64)
-        curve[z, y, x] = d
-
+        curve[axes[0], axes[1], axes[2]] = d
         return curve
 
     @staticmethod

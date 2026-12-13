@@ -319,3 +319,157 @@ class TestEncodeLatentsFallback:
         # Should raise because tokenize/encode_latents/encode are all missing
         with pytest.raises(AttributeError, match="does not expose"):
             dataset._encode_latents(data)
+
+
+class _RandomDataset(torch.utils.data.Dataset):
+    """Returns a draw from numpy's global RNG, to observe per-worker seeding."""
+
+    def __len__(self):
+        return 8
+
+    def __getitem__(self, idx):
+        import numpy as np
+
+        return torch.tensor(np.random.randint(0, 2**31 - 1))
+
+
+def _epoch_draws(loader):
+    return torch.cat(list(loader)).tolist()
+
+
+class TestDataloaderSeeding:
+    def _loaders(self, seed):
+        from medlatents.data.tokenized_datasets import _make_loaders
+
+        ds = _RandomDataset()
+        return _make_loaders(ds, ds, batch_size=4, num_workers=2, pin_memory=False, seed=seed)
+
+    def test_worker_rng_differs_between_epochs(self):
+        """Regression: workers were reseeded with seed + worker_id every epoch,
+        so random augmentations repeated identically each epoch."""
+        train, _ = self._loaders(seed=0)
+        assert sorted(_epoch_draws(train)) != sorted(_epoch_draws(train))
+
+    def test_same_seed_is_reproducible(self):
+        a, _ = self._loaders(seed=123)
+        b, _ = self._loaders(seed=123)
+        assert _epoch_draws(a) == _epoch_draws(b)
+
+    def test_validation_does_not_perturb_training_stream(self):
+        """Regression: train and val shared one generator, so running validation
+        changed the next training epoch's shuffling/worker seeds."""
+        a_train, a_val = self._loaders(seed=7)
+        b_train, _ = self._loaders(seed=7)
+        _epoch_draws(a_train)
+        _epoch_draws(a_val)  # only run A consumes the val loader
+        _epoch_draws(b_train)
+        assert _epoch_draws(a_train) == _epoch_draws(b_train)
+
+
+class TestContinuousLatentChannelAxis:
+    @staticmethod
+    def _dataset(tokenizer):
+        from medlatents.data.tokenized_datasets import ContinuousLatentDataset
+
+        ds = ContinuousLatentDataset.__new__(ContinuousLatentDataset)
+        ds.tokenizer = tokenizer
+        ds.tokenizer_kwargs = {}
+        ds.flatten = False
+        ds.channel_first = True
+        return ds
+
+    def test_channel_first_latents_are_left_alone(self):
+        """Regression: (B, C, H, W) latents with C != W were permuted to (B, W, C, H)."""
+
+        class Tok:
+            latent_channels = 4
+
+            def encode(self, x):
+                return x, None
+
+        z = torch.randn(1, 4, 8, 8)
+        assert torch.equal(self._dataset(Tok())._encode_latents(z), z)
+
+    def test_channel_last_latents_are_moved(self):
+        class Tok:
+            latent_channels = 4
+
+            def encode(self, x):
+                return x, None
+
+        z = torch.randn(1, 8, 8, 4)
+        out = self._dataset(Tok())._encode_latents(z)
+        assert torch.equal(out, z.movedim(-1, 1))
+
+    def test_unknown_channel_count_is_not_guessed(self):
+        class Tok:
+            def encode(self, x):
+                return x, None
+
+        z = torch.randn(1, 4, 8, 8)
+        assert torch.equal(self._dataset(Tok())._encode_latents(z), z)
+
+
+class _ToyTokenizer:
+    def tokenize(self, x):
+        return (x.clamp(0, 0.999) * 10).long().flatten(1)
+
+
+def _write_images(tmp_path, n=3):
+    import numpy as np
+
+    for i in range(n):
+        np.save(tmp_path / f"img_{i}.npy", np.random.rand(4, 4).astype("float32"))
+    return str(tmp_path / "*.npy")
+
+
+class TestPretokenizeDataset:
+    """Regression: default_collate merged the per-sample metadata dicts, so the
+    consolidated file stored dict keys as metadata and the per-file mode crashed."""
+
+    @pytest.mark.parametrize("consolidate", [True, False])
+    def test_metadata_is_per_sample(self, tmp_path, consolidate):
+        from medlatents.data.tokenized_datasets import PreTokenizedDataset, pretokenize_dataset
+
+        pattern = _write_images(tmp_path)
+        out = tmp_path / "out"
+        pretokenize_dataset(
+            pattern,
+            str(out),
+            _ToyTokenizer(),
+            consolidate=consolidate,
+            num_workers=0,
+            batch_size=2,
+            normalize=False,
+        )
+        if consolidate:
+            ds = PreTokenizedDataset(
+                str(out / "tokens.pt"), consolidated=True, return_metadata=True
+            )
+        else:
+            ds = PreTokenizedDataset(str(out / "tokens_*.pt"), return_metadata=True)
+        assert len(ds) == 3
+        paths = []
+        for i in range(3):
+            tokens, meta = ds[i]
+            assert tokens.shape == (16,)
+            paths.append(meta["file_path"])
+        assert sorted(paths) == sorted(str(p) for p in tmp_path.glob("*.npy"))
+
+
+class TestPairedDatasetMaskToken:
+    def test_mask_token_zero_is_accepted(self, tmp_path):
+        """Regression: mask_token=0 was rejected because the check used truthiness."""
+        from medlatents.data.tokenized_datasets import PairedDataset
+
+        ds = PairedDataset(
+            _write_images(tmp_path, n=1),
+            tokenizer=_ToyTokenizer(),
+            use_cache=False,
+            mask_ratio=0.5,
+            mask_token=0,
+            normalize=False,
+        )
+        masked, _, meta = ds[0]
+        assert meta["masked"] is True
+        assert (masked == 0).sum() >= 8  # half of the 16 positions now hold the mask id

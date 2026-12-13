@@ -116,3 +116,23 @@ def test_encode_tokens_missing_methods_raises():
         assert "tokenize" in str(exc) or "encode" in str(exc)
     else:
         raise AssertionError("Expected AttributeError for tokenizer without encode/tokenize")
+
+
+def test_autoreg_generation_primes_with_bos_and_strips_it():
+    """Training prepends BOS, so sampling must ask for L + 1 tokens and drop BOS."""
+    from medlatents.utils import SpecialTokenIds
+
+    calls = {}
+
+    class Autoreg(torch.nn.Module):
+        special_tokens = SpecialTokenIds(bos=10, eos=11, pad=12, mask=13)
+
+        def generate(self, prompt, max_length, temperature, top_k, eos_token):
+            calls.update(prompt=prompt, max_length=max_length, eos=eos_token)
+            body = torch.full((prompt.shape[0], max_length - 1), 3, dtype=torch.long)
+            return torch.cat([prompt, body], dim=1)
+
+    gen = DiscreteLatentGenerator("autoreg", Autoreg(), torch.nn.Identity(), torch.device("cpu"))
+    out = gen.generate(num_samples=2, seq_length=5)
+    assert calls["max_length"] == 6 and (calls["prompt"] == 10).all() and calls["eos"] == 11
+    assert out.shape == (2, 5) and (out == 3).all()

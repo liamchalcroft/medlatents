@@ -8,16 +8,13 @@ from typing import Any, Literal
 
 @dataclass
 class PostTrainingConfig:
-    """Configuration for post-training methods.
+    """Configuration shared by all post-training trainers.
 
-    This config class supports all post-training methods in medlatents:
-    - DPO variants (standard, IPO, KTO, SPO)
-    - RL methods (DDPO, GRPO, GARDO)
-    - Distillation (consistency, reflow)
-    - Self-play (SPIN, RFT)
-
-    The config is designed to be serializable for experiment tracking and
-    supports sensible defaults that can be overridden as needed.
+    ``method`` is only used for validation and, for ``"ipo"``/``"kto"``, to pick
+    the matching ``loss_type``; the trainer class decides what is run. Fields
+    marked "not read by any trainer" are kept so existing configs still load;
+    trainers take the corresponding objects (teacher, reward model, step
+    scorer) as constructor arguments instead.
 
     Example:
         >>> config = PostTrainingConfig(method="dpo", beta=0.1, lr=1e-5)
@@ -62,7 +59,7 @@ class PostTrainingConfig:
 
     # ===== SPO-Specific Parameters =====
     num_candidates: int = 4  # Candidates per denoising step
-    step_preference_model: str | None = None  # Path or "train"
+    step_preference_model: str | None = None  # not read by any trainer
 
     # ===== RL-Specific Parameters =====
     clip_range: float = 0.2  # PPO/GRPO clipping
@@ -72,14 +69,16 @@ class PostTrainingConfig:
     gae_lambda: float = 0.95  # GAE lambda for DDPO
 
     # ===== GARDO-Specific =====
-    reward_threshold: float = 0.1  # Minimum reward improvement
+    reward_threshold: float = (
+        0.1  # GARDO: compared with batch-normalised rewards if normalize_rewards
+    )
     distance_penalty: float = 0.01  # Penalty for KL divergence
 
     # ===== Distillation Parameters =====
-    teacher_path: str | None = None
-    num_distillation_steps: int = 50
+    teacher_path: str | None = None  # not read by any trainer
+    num_distillation_steps: int = 50  # not read by any trainer
     huber_c: float = 0.00054  # Pseudo-Huber loss parameter
-    discretization_steps: int = 18  # Consistency model discretization
+    discretization_steps: int = 18  # not read by any trainer
 
     # ===== Reflow Parameters =====
     num_reflow_iterations: int = 2
@@ -87,9 +86,9 @@ class PostTrainingConfig:
 
     # ===== Self-Play Parameters =====
     num_self_play_iterations: int = 3
-    top_k_samples: int = 4  # For RFT
+    top_k_samples: int = 4  # not read by any trainer
 
-    # ===== Reward Model Settings =====
+    # ===== Reward Model Settings (not read by any trainer) =====
     reward_model_type: Literal["trained", "ai", "discriminator", "external"] = "ai"
     reward_model_path: str | None = None
     reward_model_config: dict[str, Any] = field(default_factory=dict)
@@ -108,8 +107,11 @@ class PostTrainingConfig:
     fsdp_sharding_strategy: Literal["full", "shard_grad_op", "no_shard"] = "full"
 
     def __post_init__(self) -> None:
-        """Validate configuration after initialization."""
-        # Validate method-specific requirements
+        # ``method="ipo"``/``"kto"`` selects the matching DPOLoss variant unless
+        # ``loss_type`` was set explicitly.
+        if self.method in ("ipo", "kto") and self.loss_type == "sigmoid":
+            self.loss_type = self.method
+
         if self.method == "spo" and self.num_candidates < 2:
             raise ValueError("SPO requires at least 2 candidates per step")
 

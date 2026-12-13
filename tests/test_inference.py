@@ -202,3 +202,317 @@ class TestConfidenceMask:
 
         assert mask_low[0, 0]  # 0.25 >= 0.2
         assert not mask_high[0, 0]  # 0.25 < 0.3
+
+
+# ---------------------------------------------------------------------------
+# Quantization and pruning
+# ---------------------------------------------------------------------------
+
+import torch.nn as nn  # noqa: E402
+
+from medlatents.inference import (  # noqa: E402
+    ModelPruner,
+    ModelQuantizer,
+    PagedKVCache,
+    PrunedLinear,
+    PruningConfig,
+    PruningMethod,
+    QuantizationConfig,
+    QuantizationMethod,
+    QuantizedKVCache,
+    QuantizedLinear,
+    compute_head_importance,
+    compute_scale_zero_point,
+    dequantize_tensor,
+    inpaint_autoregressive,
+    inpaint_diffusion_repaint,
+    inpaint_flow_matching,
+    inpaint_maskgit,
+    inpaint_volume,
+    prune_attention_heads,
+    quantize_tensor,
+)
+
+
+class TestQuantization:
+    @pytest.mark.parametrize("symmetric", [True, False])
+    @pytest.mark.parametrize("dtype", ["int8", "int4"])
+    @pytest.mark.parametrize("offset", [0.0, 10.0, -10.0])
+    def test_round_trip_error_within_half_step(self, symmetric, dtype, offset):
+        torch.manual_seed(0)
+        x = torch.rand(256) + offset
+        scale, zero_point = compute_scale_zero_point(x, dtype=dtype, symmetric=symmetric)
+        restored = dequantize_tensor(
+            quantize_tensor(x, scale, zero_point, dtype), scale, zero_point
+        )
+        assert (restored - x).abs().max() <= scale / 2 + 1e-5
+
+    def test_per_channel_scales_follow_channel_dim(self):
+        w = torch.randn(3, 8) * torch.tensor([[1.0], [10.0], [100.0]])
+        scale, _ = compute_scale_zero_point(w, per_channel=True, channel_dim=0)
+        assert scale.shape == (3, 1)
+        assert scale[0] < scale[1] < scale[2]
+
+    @pytest.mark.parametrize("per_channel", [True, False])
+    def test_quantized_linear_matches_float(self, per_channel):
+        torch.manual_seed(0)
+        linear = nn.Linear(16, 8)
+        q = QuantizedLinear.from_float(linear, per_channel=per_channel)
+        x = torch.randn(4, 16)
+        torch.testing.assert_close(q(x), linear(x), atol=0.02, rtol=0.02)
+
+    def test_quantized_linear_state_dict_round_trip(self):
+        for per_channel in (True, False):
+            q = QuantizedLinear.from_float(nn.Linear(4, 1), per_channel=per_channel)
+            fresh = QuantizedLinear(4, 1, per_channel=per_channel)
+            fresh.load_state_dict(q.state_dict())
+            x = torch.randn(2, 4)
+            torch.testing.assert_close(fresh(x), q(x))
+
+    def test_smoothquant_preserves_outputs(self):
+        """Weights are scaled by s, so inputs must be divided by s."""
+        torch.manual_seed(0)
+        model = nn.Sequential(nn.Linear(8, 16), nn.ReLU(), nn.Linear(16, 4))
+        x = torch.randn(32, 8) * torch.tensor([1, 1, 1, 1, 1, 1, 1, 50.0])
+        config = QuantizationConfig(method=QuantizationMethod.SMOOTHQUANT)
+        quantized = ModelQuantizer(config).quantize(model, iter([x]))
+        rel_err = (quantized(x) - model(x)).norm() / model(x).norm()
+        assert rel_err < 0.05
+
+
+class TestPruning:
+    def test_iterative_pruning_reaches_target_sparsity(self):
+        model = nn.Sequential(nn.Linear(8, 16), nn.ReLU(), nn.Linear(16, 4))
+        pruned = ModelPruner(PruningConfig(sparsity=0.5, iterative_steps=3)).prune(model)
+        layers = [m for m in pruned.modules() if isinstance(m, PrunedLinear)]
+        assert len(layers) == 2
+        assert all(abs(m.sparsity - 0.5) < 0.05 for m in layers)
+
+    def test_pruning_mask_is_applied(self):
+        torch.manual_seed(0)
+        model = nn.Sequential(nn.Linear(8, 8))
+        pruned = ModelPruner(PruningConfig(sparsity=0.5)).prune(model)[0]
+        x = torch.randn(3, 8)
+        expected = x @ (model[0].weight * pruned.mask).T + model[0].bias
+        torch.testing.assert_close(pruned(x), expected)
+
+    def test_wanda_uses_each_layers_own_inputs(self):
+        """Layer 2's input feature 0 is huge, so WANDA must keep its small weight."""
+        first = nn.Linear(2, 3, bias=False)
+        first.weight.data = torch.tensor([[1000.0, 0.0], [0.0, 1.0], [0.0, 1.0]])
+        second = nn.Linear(3, 1, bias=False)
+        second.weight.data = torch.tensor([[0.01, 1.0, 1.0]])
+        model = nn.Sequential(first, second)
+
+        config = PruningConfig(method=PruningMethod.WANDA, sparsity=0.34)
+        pruned = ModelPruner(config).prune(model, iter([torch.randn(64, 2)]))
+
+        assert pruned[1].mask[0, 0] == 1  # magnitude alone would prune this weight
+        assert pruned[1].mask.sum() == 2
+
+    def test_head_importance_and_head_pruning(self):
+        from medlatents.autoregressive import AutoregressiveTransformer
+
+        model = AutoregressiveTransformer(
+            seq_length=8, vocab_size=8, hidden_size=16, depth=2, num_heads=2
+        )
+        importance = compute_head_importance(model, iter([]), num_layers=2, num_heads=2)
+        assert (importance > 0).all()
+
+        pruned = prune_attention_heads(model, {0: [1]}, num_heads=2, head_dim=8)
+        importance = compute_head_importance(pruned, iter([]), num_layers=2, num_heads=2)
+        assert importance[0, 1] == 0
+        assert importance[0, 0] > 0 and (importance[1] > 0).all()
+
+
+class TestKVCaches:
+    def test_paged_cache_layers_share_token_slots(self):
+        cache = PagedKVCache(
+            num_layers=2,
+            num_heads=2,
+            head_dim=4,
+            block_size=2,
+            num_blocks=8,
+            dtype=torch.float32,
+            device="cpu",
+        )
+        keys = torch.randn(3, 2, 1, 2, 1, 4)  # token, layer, [1, heads, 1, dim]
+        for t in range(3):
+            for layer in range(2):
+                cache.append(0, layer, keys[t, layer], keys[t, layer] + 1)
+        assert cache.sequence_lengths[0] == 3
+        for layer in range(2):
+            k, v = cache.get(0, layer)
+            expected = keys[:, layer, 0, :, 0].transpose(0, 1).unsqueeze(0)  # [1, heads, 3, dim]
+            torch.testing.assert_close(k, expected)
+            torch.testing.assert_close(v, expected + 1)
+
+    def test_quantized_kv_cache_round_trip(self):
+        cache = QuantizedKVCache(num_layers=1)
+        k = torch.randn(2, 2, 5, 8)
+        cache.update(0, (k, k * 2))
+        k_out, v_out = cache.get(0)
+        step = k.abs().amax(-1, keepdim=True) / 127
+        assert ((k_out - k).abs() <= step / 2 + 1e-6).all()
+        assert ((v_out - 2 * k).abs() <= step + 1e-6).all()
+
+
+# ---------------------------------------------------------------------------
+# Inpainting
+# ---------------------------------------------------------------------------
+
+
+class _Successor(nn.Module):
+    """Causal toy model: token i is always followed by token (i + 1) % vocab."""
+
+    def __init__(self, vocab: int = 6):
+        super().__init__()
+        self.vocab = vocab
+
+    def forward(self, x):
+        return torch.nn.functional.one_hot((x + 1) % self.vocab, self.vocab).float() * 50
+
+
+class _ConstantLogits(nn.Module):
+    """Predicts `token` everywhere, whatever the call signature."""
+
+    def __init__(self, vocab: int, token: int):
+        super().__init__()
+        self.vocab_size = vocab
+        self.token = token
+
+    def forward(self, *args, **kwargs):
+        x = args[0] if args else next(v for k, v in kwargs.items() if k in ("x", "x_t"))
+        return (
+            torch.nn.functional.one_hot(torch.full_like(x, self.token), self.vocab_size).float()
+            * 50
+        )
+
+
+class TestInpainting:
+    def test_autoregressive_uses_next_token_alignment(self):
+        tokens = torch.tensor([[0, 1, 2, 3, 4, 5, 0, 1]])
+        mask = torch.tensor([1, 1, 0, 0, 1, 1, 0, 1], dtype=torch.bool)
+        corrupted = torch.where(mask, tokens, torch.zeros_like(tokens))
+        out = inpaint_autoregressive(_Successor(), corrupted, mask, mask_token=0, top_p=None)
+        assert torch.equal(out, tokens)
+
+    def test_autoregressive_rejects_masked_first_token(self):
+        mask = torch.tensor([0, 1, 1], dtype=torch.bool)
+        with pytest.raises(ValueError, match="first token"):
+            inpaint_autoregressive(_Successor(), torch.zeros(1, 3, dtype=torch.long), mask, 0)
+
+    def test_maskgit_commits_tokens_once(self):
+        """Tokens unmasked at one step must not be resampled at later steps."""
+        torch.manual_seed(0)
+        tokens = torch.randint(0, 8, (2, 16))
+        mask = torch.rand(2, 16) > 0.5
+        seen = []
+
+        class Recorder(nn.Module):
+            def forward(self, x):
+                seen.append(x.clone())
+                return torch.randn(*x.shape, 9)
+
+        out = inpaint_maskgit(Recorder(), tokens, mask, mask_token=8, num_steps=6)
+
+        assert torch.equal(out[mask], tokens[mask])
+        assert (out != 8).all()
+        for before, after in zip(seen, seen[1:] + [out]):
+            committed = before != 8
+            assert torch.equal(after[committed], before[committed])
+        remaining = [int((x == 8).sum()) for x in seen]
+        assert remaining == sorted(remaining, reverse=True) and remaining[-1] < remaining[0]
+
+    def test_flow_matching_keeps_known_and_fills_unknown(self):
+        torch.manual_seed(0)
+        tokens = torch.randint(0, 8, (2, 16))
+        mask = torch.rand(16) > 0.5
+        out = inpaint_flow_matching(
+            _ConstantLogits(8, 3), tokens, mask, mask_token=8, num_steps=10, vocab_size=8
+        )
+        assert torch.equal(out[:, mask], tokens[:, mask])
+        assert (out[:, ~mask] == 3).all()
+
+    @pytest.mark.parametrize("transition", ["uniform", "absorbing"])
+    def test_repaint_keeps_known_and_fills_unknown(self, transition):
+        from medlatents.diffusion.d3pm import D3PM
+
+        torch.manual_seed(0)
+        diffusion = D3PM(num_classes=6, num_timesteps=12, transition_type=transition)
+        model = _ConstantLogits(diffusion.effective_num_classes, 3)
+        tokens = torch.randint(0, 6, (2, 10))
+        mask = torch.rand(10) > 0.5
+        out = inpaint_diffusion_repaint(
+            model, diffusion, tokens, mask, jump_length=4, jump_n_sample=2
+        )
+        assert torch.equal(out[:, mask], tokens[:, mask])
+        assert (out[:, ~mask] == 3).all()
+
+    def test_inpaint_volume_diffusion_dispatch(self):
+        from medlatents.diffusion.d3pm import D3PM
+
+        class _Tokenizer:
+            def encode(self, volume):
+                return volume.flatten(1).long()
+
+            def detokenize(self, tokens):
+                return tokens.float()
+
+        diffusion = D3PM(num_classes=6, num_timesteps=8, transition_type="uniform")
+        volume = torch.randint(0, 6, (1, 4, 4)).float()
+        mask = torch.ones(4, 4, dtype=torch.bool)
+        mask[1:3, 1:3] = False
+        out = inpaint_volume(
+            _ConstantLogits(6, 3),
+            _Tokenizer(),
+            volume,
+            mask,
+            model_type="diffusion",
+            rasterization_method="raster",
+            diffusion=diffusion,
+            jump_n_sample=1,
+        )
+        assert out.shape == (1, 16)
+        assert (out == 3).sum() >= 4
+
+    def test_super_resolve_slices_keeps_centred_slices(self):
+        from medlatents.inference import super_resolve_slices
+
+        class _Tokenizer:
+            def encode(self, volume):
+                return volume.round().long().clamp(0, 7).flatten(1)
+
+            def detokenize(self, tokens):
+                return tokens.view(1, 1, 9, 2, 2).float()
+
+        torch.manual_seed(0)
+        volume = torch.randint(0, 8, (1, 1, 3, 2, 2)).float()
+        out = super_resolve_slices(
+            _ConstantLogits(9, 3),
+            _Tokenizer(),
+            volume,
+            target_slices=9,
+            rasterization_method="raster",
+            mask_token=8,
+            num_steps=2,
+        )
+        assert out.shape == (1, 1, 9, 2, 2)
+        # factor 3: kept slices 1, 4, 7 coincide with the original slices
+        torch.testing.assert_close(out[:, :, 1::3], volume)
+
+    def test_inpaint_volume_rejects_voxel_resolution_mask(self):
+        class _Downsampling:
+            def encode(self, volume):
+                return torch.zeros(1, 4, dtype=torch.long)
+
+        with pytest.raises(ValueError, match="token grid"):
+            inpaint_volume(
+                _ConstantLogits(9, 3),
+                _Downsampling(),
+                torch.zeros(1, 4, 4),
+                torch.ones(4, 4, dtype=torch.bool),
+                model_type="maskgit",
+                rasterization_method="raster",
+                mask_token=8,
+            )

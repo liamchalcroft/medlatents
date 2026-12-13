@@ -1,40 +1,20 @@
-"""FID-192 utilities with bootstrap CI estimation.
-
-Two reasons this lives in ``medlatents.evaluation`` rather than as a one-off
-script:
-
-  * The fast ``fid_from_features`` (eigendecomposition-based, ~50× faster
-    than ``scipy.linalg.sqrtm`` on 192-dim covariances) is broadly useful.
-
-  * Bootstrap CI estimation for FID --- both the "real-vs-real noise floor"
-    (split a held-out set in two, repeat) and "real-vs-gen estimator CI"
-    (resample (real_idx, gen_idx) pairs, repeat) --- shows whether a gap
-    between two FID numbers is larger than the estimator's sampling noise.
-    Exposing it as a library function lets
-    users of medlatents reproduce the same uncertainty bound on their own
-    generators with three lines of code.
+"""FID from pre-extracted features, with bootstrap uncertainty estimates.
 
 Typical usage::
 
     from medlatents.evaluation import (
         InceptionPool3FeatureExtractor,
-        fid_from_features,
         bootstrap_fid_noise_floor,
         bootstrap_fid_real_vs_gen,
+        fid_from_features,
     )
 
     extractor = InceptionPool3FeatureExtractor(device="cuda")
     real_feats = extractor.extract(real_test_uint8).numpy()
-    gen_feats  = extractor.extract(generated_uint8).numpy()
+    gen_feats = extractor.extract(generated_uint8).numpy()
 
-    # Single FID:
     fid = fid_from_features(real_feats, gen_feats)
-
-    # 95% CI on the FID estimator at a given sample size:
     ci = bootstrap_fid_real_vs_gen(real_feats, gen_feats, n=10_000, B=200)
-    # {'mean': ..., 'p2.5': ..., 'p97.5': ..., 'ci_width_95': ...}
-
-    # Noise floor of FID at this domain at varying sample sizes:
     noise = bootstrap_fid_noise_floor(real_feats, n_per_half=[1000, 5000, 10000])
 """
 
@@ -49,14 +29,24 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
-def fid_from_features(real_feats: np.ndarray, gen_feats: np.ndarray, ridge: float = 1e-6) -> float:
-    """Closed-form Fréchet Inception Distance on already-extracted features.
+def _summarise(fids: np.ndarray) -> dict[str, float]:
+    p_lo, p_hi = np.percentile(fids, [2.5, 97.5])
+    return {
+        "mean": float(fids.mean()),
+        "std": float(fids.std()),
+        "p2.5": float(p_lo),
+        "p97.5": float(p_hi),
+        "ci_width_95": float(p_hi - p_lo),
+    }
 
-    Uses the symmetric form
-    ``tr( (sigma_r sigma_g)^{1/2} ) = sum sqrt eig( sigma_r^{1/2} sigma_g sigma_r^{1/2} )``
-    computed via two ``eigh`` calls. ~50× faster than ``scipy.linalg.sqrtm``
-    on the 192-dim covariances used for FID-192 at low resolution, and
-    numerically more stable (eigenvalues are non-negative by construction).
+
+def fid_from_features(real_feats: np.ndarray, gen_feats: np.ndarray, ridge: float = 1e-6) -> float:
+    """Frechet distance between Gaussians fitted to two ``(N, D)`` feature sets.
+
+    Covariances use ``ddof=1`` (as pytorch-fid/torchmetrics) plus ``ridge * I``.
+    The trace of the matrix square root is computed from the symmetric product
+    ``sigma_r^{1/2} sigma_g sigma_r^{1/2}`` with two ``eigh`` calls, which is
+    faster and more stable than ``scipy.linalg.sqrtm(sigma_r @ sigma_g)``.
     """
     if real_feats.ndim != 2 or gen_feats.ndim != 2:
         raise ValueError(
@@ -114,15 +104,10 @@ def bootstrap_fid_noise_floor(
         for _ in range(B):
             idx = rng.permutation(N)[: 2 * n]
             fids.append(fid_from_features(features[idx[:n]], features[idx[n:]]))
-        fids = np.array(fids)
         out[str(n)] = {
             "n_per_half": int(n),
             "B": int(B),
-            "mean": float(fids.mean()),
-            "std": float(fids.std()),
-            "p2.5": float(np.percentile(fids, 2.5)),
-            "p97.5": float(np.percentile(fids, 97.5)),
-            "ci_width_95": float(np.percentile(fids, 97.5) - np.percentile(fids, 2.5)),
+            **_summarise(np.array(fids)),
             "time_s": time.time() - t0,
         }
         if verbose:
@@ -141,14 +126,14 @@ def bootstrap_fid_real_vs_gen(
     seed: int = 42,
     verbose: bool = False,
 ) -> dict:
-    """95% CI for FID(real, gen) via paired bootstrap of feature indices.
+    """Bootstrap distribution of FID(real, gen) at sample size ``n``.
 
-    For ``B`` reps, sample ``n`` indices with replacement from each of
-    ``real_feats`` and ``gen_feats``, recompute FID. The resulting
-    distribution captures the *estimator* uncertainty at the given sample
-    size, given a fixed underlying generator. It does *not* capture
-    train-time stochasticity (which requires re-sampling the model itself).
-    Defaults ``n`` to ``min(len(real_feats), len(gen_feats))``.
+    Each of ``B`` replicates draws ``n`` rows with replacement from each feature
+    set and recomputes FID; ``n`` defaults to the smaller set size. This is
+    estimator uncertainty for a fixed generator, not training-seed variance.
+    FID is biased upward at finite ``n`` and resampling with replacement adds
+    to that bias, so the bootstrap ``mean`` sits above ``point`` (the FID of
+    the full feature sets, also returned).
     """
     rng = np.random.default_rng(seed)
     if n is None:
@@ -159,15 +144,11 @@ def bootstrap_fid_real_vs_gen(
         r_idx = rng.choice(real_feats.shape[0], size=n, replace=True)
         g_idx = rng.choice(gen_feats.shape[0], size=n, replace=True)
         fids.append(fid_from_features(real_feats[r_idx], gen_feats[g_idx]))
-    fids = np.array(fids)
     out = {
         "n": int(n),
         "B": int(B),
-        "mean": float(fids.mean()),
-        "std": float(fids.std()),
-        "p2.5": float(np.percentile(fids, 2.5)),
-        "p97.5": float(np.percentile(fids, 97.5)),
-        "ci_width_95": float(np.percentile(fids, 97.5) - np.percentile(fids, 2.5)),
+        "point": fid_from_features(real_feats, gen_feats),
+        **_summarise(np.array(fids)),
         "time_s": time.time() - t0,
     }
     if verbose:

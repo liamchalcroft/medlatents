@@ -12,6 +12,8 @@ The design prioritizes simplicity and compatibility with various data formats.
 from __future__ import annotations
 
 import json
+import math
+import random
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,8 +32,8 @@ class PreferencePair:
         chosen: The preferred sample (tokens or continuous latents)
         rejected: The non-preferred sample
         prompt: Optional conditioning information (class label, text, etc.)
-        margin: Preference strength in [0, 1]. Higher = stronger preference.
-            Default 1.0 for binary preferences, can be soft for uncertain labels.
+        margin: Preference strength in [0, 1]; DPOLoss multiplies the reward gap
+            by it. Default 1.0 for binary preferences.
         metadata: Optional dictionary for additional information (source, annotator, etc.)
 
     Example:
@@ -39,7 +41,7 @@ class PreferencePair:
         ...     chosen=torch.tensor([1, 2, 3]),
         ...     rejected=torch.tensor([1, 2, 4]),
         ...     prompt="Generate a brain MRI",
-        ...     margin=0.8,  # Slight preference
+        ...     margin=0.8,
         ... )
     """
 
@@ -175,12 +177,10 @@ class RankedSamples:
         return pairs
 
     def _compute_margin(self, i: int, j: int) -> float:
-        """Compute margin from score difference."""
+        """Bradley-Terry probability that sample i beats sample j: sigmoid(s_i - s_j)."""
         if self.scores is None:
             return 1.0
-        diff = self.scores[i] - self.scores[j]
-        # Sigmoid to normalize to [0, 1]
-        return 1.0 / (1.0 + (-diff).__abs__())
+        return 1.0 / (1.0 + math.exp(-(self.scores[i] - self.scores[j])))
 
 
 @dataclass
@@ -285,12 +285,8 @@ class PreferenceDataset(Dataset):
 
     def shuffle(self, seed: int | None = None) -> "PreferenceDataset":
         """Return new dataset with shuffled pairs."""
-        import random
-
         pairs = list(self.pairs)
-        if seed is not None:
-            random.seed(seed)
-        random.shuffle(pairs)
+        random.Random(seed).shuffle(pairs)
         return PreferenceDataset(pairs=pairs, transform=self.transform)
 
     def split(
@@ -315,7 +311,7 @@ class PreferenceDataset(Dataset):
         num_samples_per_prompt: int = 4,
         pair_strategy: Literal["all", "adjacent", "best_worst"] = "best_worst",
         generation_kwargs: dict[str, Any] | None = None,
-        device: torch.device | str = "cuda",
+        device: torch.device | str | None = "cuda",
         show_progress: bool = True,
     ) -> "PreferenceDataset":
         """Create dataset by generating samples and ranking with reward function.
@@ -329,7 +325,8 @@ class PreferenceDataset(Dataset):
             num_samples_per_prompt: Number of samples to generate per prompt
             pair_strategy: How to create pairs from rankings
             generation_kwargs: Extra kwargs for generator.generate()
-            device: Device for generation
+            device: Device the stacked samples are moved to for ``reward_fn``
+                (None: leave them on the CPU)
             show_progress: Show progress bar
 
         Returns:
@@ -338,7 +335,6 @@ class PreferenceDataset(Dataset):
         from tqdm import tqdm
 
         generation_kwargs = generation_kwargs or {}
-        device = torch.device(device)
         dataset = cls()
 
         generator.eval()
@@ -362,7 +358,9 @@ class PreferenceDataset(Dataset):
                         samples.append(torch.as_tensor(sample))
 
             # Score and rank
-            stacked = torch.stack(samples).to(device)
+            stacked = torch.stack(samples)
+            if device is not None:
+                stacked = stacked.to(device)
             with torch.no_grad():
                 scores = reward_fn(stacked)
                 if scores.dim() > 1:

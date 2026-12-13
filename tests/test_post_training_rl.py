@@ -15,6 +15,8 @@ loss method touches. This deliberately avoids the heavyweight ``__init__``
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 import torch.nn as nn
@@ -319,49 +321,52 @@ class TestKLPenalty:
         kl = trainer.compute_kl_penalty(lp, lp.clone())
         assert kl.item() == pytest.approx(0.0, abs=1e-6)
 
-    def test_handchecked_mean_difference(self):
+    def test_handchecked_k3(self):
+        # k3 = mean(exp(d) - d - 1) with d = ref - lp.
         trainer = self._trainer()
         lp = torch.tensor([0.0, 0.0])
         ref = torch.tensor([-1.0, -3.0])
-        # mean(lp - ref) = mean([1, 3]) = 2.0
+        expected = ((math.exp(-1) + 1 - 1) + (math.exp(-3) + 3 - 1)) / 2
         kl = trainer.compute_kl_penalty(lp, ref)
-        assert kl.item() == pytest.approx(2.0, abs=1e-6)
+        assert kl.item() == pytest.approx(expected, abs=1e-6)
 
-    def test_sign_when_policy_more_confident(self):
-        # If policy assigns higher log-prob than ref, KL estimate is positive.
+    def test_never_negative(self):
+        # Regression: the old estimator mean(lp - ref) went negative here (-1.0),
+        # so minimising it pushed the policy *away* from the reference.
         trainer = self._trainer()
-        lp = torch.tensor([-0.5, -0.5])
-        ref = torch.tensor([-2.0, -2.0])
+        lp = torch.tensor([0.0, -3.0])
+        ref = torch.tensor([-1.0, 0.0])
         assert trainer.compute_kl_penalty(lp, ref).item() > 0
 
 
 # --------------------------------------------------------------------------- #
 # GRPO policy loss: group-relative normalization + PG correctness
 # --------------------------------------------------------------------------- #
-def _make_grpo_trainer(num_samples=4, kl_coeff=0.1, ref_model=None, model_type="maskgit"):
+def _make_grpo_trainer(num_samples=4, kl_coeff=0.1, ref_model=None, model_type="flow", model=None):
     trainer = GRPOTrainer.__new__(GRPOTrainer)
     trainer.accelerator = _StubAccelerator()
-    # Config validation requires num_samples_per_prompt >= 2 for RL methods;
-    # the compute_policy_loss path itself groups by traj.prompt and never reads
-    # self.num_samples, so we keep the config valid and set num_samples freely.
     trainer.config = PostTrainingConfig(
         method="grpo", num_samples_per_prompt=max(2, num_samples), kl_coeff=kl_coeff
     )
     trainer.ref_model = ref_model
-    trainer.model = None
+    trainer.model = model if model is not None else TinyTokenModel(8)
     trainer.model_type = model_type
+    trainer.diffusion = None
     trainer.num_samples = num_samples
     return trainer
+
+
+def _grpo_group(rewards, n_steps=3, seq_len=5, vocab=8):
+    return [
+        _make_trajectory(n_steps, seq_len, vocab, final_reward=r, group_id=0, seed=i)
+        for i, r in enumerate(rewards)
+    ]
 
 
 class TestGRPOLoss:
     def test_group_advantages_zero_mean_unit_std(self):
         trainer = _make_grpo_trainer(num_samples=4)
-        rewards = [1.0, 2.0, 3.0, 4.0]
-        trajs = [
-            _make_trajectory(3, 5, 8, final_reward=r, group_id=0, seed=i)
-            for i, r in enumerate(rewards)
-        ]
+        trajs = _grpo_group([1.0, 2.0, 3.0, 4.0])
         trainer.compute_policy_loss(trajs)
         advs = torch.stack([t.advantages[0] for t in trajs])
         assert advs.mean().item() == pytest.approx(0.0, abs=1e-5)
@@ -369,48 +374,44 @@ class TestGRPOLoss:
 
     def test_advantage_broadcast_over_trajectory_length(self):
         trainer = _make_grpo_trainer(num_samples=2)
-        trajs = [
-            _make_trajectory(4, 5, 8, final_reward=1.0, group_id=0, seed=0),
-            _make_trajectory(4, 5, 8, final_reward=3.0, group_id=0, seed=1),
-        ]
+        trajs = _grpo_group([1.0, 3.0], n_steps=4)
         trainer.compute_policy_loss(trajs)
         for t in trajs:
             assert t.advantages.shape == (len(t.states),)
 
-    def test_loss_is_scalar_and_differentiable(self):
+    def test_loss_has_gradient_wrt_model(self):
+        # Regression: the old loss used the log-probs stored at sampling time
+        # (computed under no_grad), so it had no path to the model parameters and
+        # train_step raised "element 0 of tensors does not require grad".
+        torch.manual_seed(0)
         trainer = _make_grpo_trainer(num_samples=4)
-        trajs = [
-            _make_trajectory(3, 5, 8, final_reward=r, group_id=0, requires_grad=True, seed=i)
-            for i, r in enumerate([1.0, 2.0, 3.0, 4.0])
-        ]
-        loss, metrics = trainer.compute_policy_loss(trajs)
-        assert loss.ndim == 0
-        assert loss.requires_grad
+        loss, metrics = trainer.compute_policy_loss(_grpo_group([1.0, 2.0, 3.0, 4.0]))
+        assert loss.ndim == 0 and loss.requires_grad
         loss.backward()
-        # At least one trajectory's log_probs receives a gradient.
-        assert any(t.log_probs.grad is not None for t in trajs)
-        assert "loss" in metrics and "kl" in metrics
+        assert any(
+            p.grad is not None and p.grad.abs().sum() > 0 for p in trainer.model.parameters()
+        )
         assert metrics["num_groups"] == 1
 
-    def test_policy_gradient_value_handchecked(self):
-        # With one group of 4 rewards [1,2,3,4]:
-        #   advantages = normalize([1,2,3,4]) (zero-mean, ~unit-std).
-        # Per-traj loss = -adv * sum(log_probs); averaged over 4 samples.
-        # No ref_model => no KL term.
-        trainer = _make_grpo_trainer(num_samples=4, ref_model=None)
-        log_prob_sums = [0.5, -1.0, 2.0, -0.5]
-        rewards = [1.0, 2.0, 3.0, 4.0]
-        trajs = []
-        for i, (r, lps) in enumerate(zip(rewards, log_prob_sums)):
-            t = _make_trajectory(2, 5, 8, final_reward=r, group_id=0, seed=i)
-            # Overwrite log_probs so the sum is exactly known.
-            t.log_probs = torch.tensor([lps, 0.0])
-            trajs.append(t)
+    def test_on_policy_gradient_is_group_baselined_reinforce(self):
+        # With ratio == 1 the GRPO gradient is -1/N sum_i A_i * mean_tokens grad log pi.
+        torch.manual_seed(0)
+        model = TinyTokenModel(8)
+        trainer = _make_grpo_trainer(num_samples=3, model=model)
+        rewards = [0.0, 1.0, 5.0]
+        trajs = _grpo_group(rewards)
         loss, _ = trainer.compute_policy_loss(trajs)
+        grads = torch.autograd.grad(loss, list(model.parameters()))
 
         adv = normalize_advantages(torch.tensor(rewards))
-        expected = sum(-adv[i] * torch.tensor(log_prob_sums[i]) for i in range(4)) / 4.0
-        assert loss.item() == pytest.approx(expected.item(), abs=1e-5)
+        expected = 0.0
+        for a, traj in zip(adv, trajs):
+            lp = F.log_softmax(model(x=traj.states, t=traj.timesteps), dim=-1)
+            tok = torch.gather(lp, -1, traj.actions.unsqueeze(-1)).squeeze(-1)
+            expected = expected - a * tok.mean() / len(trajs)
+        expected_grads = torch.autograd.grad(expected, list(model.parameters()))
+        for g, e in zip(grads, expected_grads):
+            torch.testing.assert_close(g, e)
 
     def test_two_groups_counted_separately(self):
         trainer = _make_grpo_trainer(num_samples=2)
@@ -424,8 +425,6 @@ class TestGRPOLoss:
         assert metrics["num_groups"] == 2
 
     def test_singleton_group_has_zero_advantage(self):
-        # A group with a single trajectory cannot be normalized -> advantage 0,
-        # so its policy-gradient contribution is exactly 0.
         trainer = _make_grpo_trainer(num_samples=1)
         trajs = [_make_trajectory(3, 5, 8, final_reward=9.0, group_id=0, seed=0)]
         loss, _ = trainer.compute_policy_loss(trajs)
@@ -433,19 +432,14 @@ class TestGRPOLoss:
         torch.testing.assert_close(trajs[0].advantages, torch.zeros(3))
 
     def test_kl_term_active_with_ref_model(self):
-        # With a ref model, the loss includes kl_coeff * KL and metrics["kl"]
-        # becomes non-zero (the two models differ in parameters).
         torch.manual_seed(0)
-        vocab = 8
-        ref = TinyTokenModel(vocab)
+        ref = TinyTokenModel(8)
         trainer = _make_grpo_trainer(num_samples=2, kl_coeff=0.5, ref_model=ref)
-        trajs = [
-            _make_trajectory(2, 5, vocab, final_reward=1.0, group_id=0, seed=0),
-            _make_trajectory(2, 5, vocab, final_reward=3.0, group_id=0, seed=1),
-        ]
-        _, metrics = trainer.compute_policy_loss(trajs)
-        assert "kl" in metrics
-        assert metrics["kl"] != 0.0
+        trajs = _grpo_group([1.0, 3.0], n_steps=2)
+        loss, metrics = trainer.compute_policy_loss(trajs)
+        assert metrics["kl"] > 0.0
+        # Advantages sum to zero and ratios are 1, so the loss is the KL term alone.
+        assert loss.item() == pytest.approx(0.5 * metrics["kl"], abs=1e-5)
 
 
 # --------------------------------------------------------------------------- #
@@ -627,7 +621,6 @@ def _make_gardo_trainer(
     trainer.adaptive_kl = adaptive_kl
     trainer.kl_target = kl_target
     trainer.kl_coeff = distance_penalty
-    trainer.grad_history = []
     return trainer
 
 
@@ -717,41 +710,207 @@ class TestGARDOLoss:
         # _update_kl_coefficient: kl_value > 1.5 * kl_target raises kl_coeff.
         trainer = _make_gardo_trainer(distance_penalty=0.1, adaptive_kl=True, kl_target=0.1)
         before = trainer.kl_coeff
-        trainer._update_kl_coefficient(kl_value=10.0, grad_alignment=0.0)
+        trainer._update_kl_coefficient(kl_value=10.0)
         assert trainer.kl_coeff > before
 
     def test_adaptive_kl_decreases_when_kl_far_below_target(self):
         trainer = _make_gardo_trainer(distance_penalty=0.5, adaptive_kl=True, kl_target=0.1)
         before = trainer.kl_coeff
-        trainer._update_kl_coefficient(kl_value=0.0, grad_alignment=0.0)
+        trainer._update_kl_coefficient(kl_value=0.0)
         assert trainer.kl_coeff < before
 
     def test_adaptive_kl_noop_when_disabled(self):
         trainer = _make_gardo_trainer(distance_penalty=0.2, adaptive_kl=False)
         before = trainer.kl_coeff
-        trainer._update_kl_coefficient(kl_value=100.0, grad_alignment=-1.0)
+        trainer._update_kl_coefficient(kl_value=100.0)
         assert trainer.kl_coeff == before
 
     def test_adaptive_kl_clamped_to_max_one(self):
         trainer = _make_gardo_trainer(distance_penalty=0.99, adaptive_kl=True, kl_target=0.1)
         trainer.kl_coeff = 0.99
         for _ in range(50):
-            trainer._update_kl_coefficient(kl_value=100.0, grad_alignment=-1.0)
+            trainer._update_kl_coefficient(kl_value=100.0)
         assert trainer.kl_coeff <= 1.0
 
-    def test_gradient_alignment_cosine_handchecked(self):
-        # Identical gradient lists -> cosine similarity == 1.
-        trainer = _make_gardo_trainer()
-        g = [torch.tensor([1.0, 2.0, 3.0]), torch.tensor([4.0, 5.0])]
-        cos = trainer._compute_gradient_alignment(g, [t.clone() for t in g])
-        assert cos == pytest.approx(1.0, abs=1e-5)
 
-    def test_gradient_alignment_opposite_is_minus_one(self):
-        trainer = _make_gardo_trainer()
-        g = [torch.tensor([1.0, 2.0, 3.0])]
-        neg = [-t for t in g]
-        cos = trainer._compute_gradient_alignment(g, neg)
-        assert cos == pytest.approx(-1.0, abs=1e-5)
+# --------------------------------------------------------------------------- #
+# End-to-end: real trainers, rollouts and train_step on CPU
+# --------------------------------------------------------------------------- #
+@pytest.fixture(scope="module")
+def accelerator():
+    from accelerate import Accelerator
+
+    return Accelerator(mixed_precision="no", cpu=True)
+
+
+def _rl_config(method, **kw):
+    return PostTrainingConfig(
+        method=method,
+        num_samples_per_prompt=2,
+        batch_size=2,
+        max_steps=1,
+        use_ema=False,
+        wandb_project=None,
+        **kw,
+    )
+
+
+def _mean_token_reward(x):
+    return x.float().mean(dim=-1)
+
+
+class TestEndToEnd:
+    def test_grpo_train_step_updates_model(self, accelerator):
+        # Regression: GRPO's loss had no gradient path, so train_step raised.
+        torch.manual_seed(0)
+        model = TinyTokenModel(8)
+        trainer = GRPOTrainer(
+            model,
+            _mean_token_reward,
+            _rl_config("grpo"),
+            ref_model=TinyTokenModel(8),
+            accelerator=accelerator,
+            model_type="maskgit",
+            num_inference_steps=3,
+        )
+        before = [p.detach().clone() for p in model.parameters()]
+        metrics = trainer.train_step(seq_length=6)
+        assert math.isfinite(metrics["loss"])
+        assert any(not torch.equal(b, p) for b, p in zip(before, model.parameters()))
+
+    def test_maskgit_rollout_commits_every_position_once(self, accelerator):
+        torch.manual_seed(0)
+        model = TinyTokenModel(8)
+        trainer = GRPOTrainer(
+            model,
+            _mean_token_reward,
+            _rl_config("grpo"),
+            accelerator=accelerator,
+            model_type="maskgit",
+            num_inference_steps=3,
+        )
+        trajs = trainer.generate_trajectories(4, seq_length=7)
+        for traj in trajs:
+            assert (traj.final_sample < 8).all()  # nothing left masked
+            assert torch.equal(traj.action_mask.sum(0), torch.ones(7, dtype=torch.long))
+            # Stored log-probs are those of the committed tokens only.
+            recomputed = trainer.trajectory_log_probs(model, traj).sum(-1)
+            torch.testing.assert_close(recomputed, traj.log_probs)
+        # Samples in a group share their initial state; groups are labelled.
+        assert [t.prompt for t in trajs] == [0, 0, 1, 1]
+
+    @pytest.mark.parametrize("transition", ["absorbing", "uniform"])
+    def test_ddpo_d3pm_trajectory_is_consistent(self, accelerator, transition):
+        # Regression: DDPO could not be built with an absorbing D3PM (it tried to move
+        # its None transition matrices), recorded the log-prob of an x_0 draw that was
+        # never used, and with num_inference_steps < T skipped timesteps while calling
+        # the one-step reverse kernel, so the "final" sample was not x_0.
+        from medlatents.diffusion.d3pm import D3PM
+
+        torch.manual_seed(0)
+        d3pm = D3PM(num_classes=6, num_timesteps=5, transition_type=transition)
+
+        class D3PMModel(TinyTokenModel):
+            def __init__(self):
+                super().__init__(d3pm.effective_num_classes)
+
+        model = D3PMModel()
+        trainer = DDPOTrainer(
+            model, _mean_token_reward, _rl_config("ddpo"), diffusion=d3pm, accelerator=accelerator
+        )
+        trajs = trainer.generate_trajectories(3, seq_length=4)
+        for traj in trajs:
+            assert traj.timesteps.tolist() == [4, 3, 2, 1, 0]
+            # Each action is the next state, and the last action is the sample.
+            assert torch.equal(traj.actions[:-1], traj.states[1:])
+            assert torch.equal(traj.actions[-1], traj.final_sample)
+            if transition == "absorbing":
+                assert (traj.final_sample != d3pm.mask_token).all()
+            # Importance ratio is exactly 1 for the sampling policy.
+            model.eval()
+            recomputed = trainer.trajectory_log_probs(model, traj).sum(-1)
+            torch.testing.assert_close(recomputed, traj.log_probs)
+        assert torch.isfinite(trajs[0].log_probs).all()
+
+    def test_ddpo_rejects_strided_steps(self, accelerator):
+        from medlatents.diffusion.d3pm import D3PM
+
+        d3pm = D3PM(num_classes=6, num_timesteps=10)
+        with pytest.raises(ValueError, match="full chain"):
+            DDPOTrainer(
+                TinyTokenModel(7),
+                _mean_token_reward,
+                _rl_config("ddpo"),
+                diffusion=d3pm,
+                accelerator=accelerator,
+                num_inference_steps=5,
+            )
+
+    def test_train_step_advantages_keep_reward_order(self, accelerator):
+        # Regression: advantages were standardised within each trajectory over time,
+        # which erased the reward: rewards 1 and 100 gave identical advantages.
+        captured = {}
+
+        class Fixed(_ConcreteRLTrainer):
+            def generate_trajectories(self, batch_size, seq_length, **kwargs):
+                return [
+                    _make_trajectory(3, seq_length, 8, final_reward=0.0, seed=i)
+                    for i in range(batch_size)
+                ]
+
+            def compute_policy_loss(self, trajectories):
+                captured["adv"] = torch.stack([t.advantages for t in trajectories])
+                return sum(p.sum() for p in self.model.parameters()) * 0.0, {}
+
+        rewards = torch.tensor([1.0, 100.0, 1.0, 100.0])
+        trainer = Fixed(
+            TinyTokenModel(8),
+            lambda x: rewards,
+            _rl_config("ddpo", normalize_rewards=False),
+            accelerator=accelerator,
+        )
+        trainer.train_step(seq_length=4)
+        adv = captured["adv"]
+        assert (adv[1] > adv[0]).all() and (adv[3] > adv[2]).all()
+
+    def test_train_step_calls_value_model_with_states_and_timesteps(self, accelerator):
+        # Regression: train_step called value_model(states) while the DDPO loss called
+        # value_model(states, t), so a value model could not satisfy both.
+        class Value(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = nn.Embedding(9, 4)
+                self.head = nn.Linear(4, 1)
+
+            def forward(self, x, t):
+                return self.head(self.embed(x.clamp(0, 8)).mean(dim=1))
+
+        torch.manual_seed(0)
+        from medlatents.diffusion.d3pm import D3PM
+
+        d3pm = D3PM(num_classes=7, num_timesteps=3)
+        trainer = DDPOTrainer(
+            TinyTokenModel(8),
+            _mean_token_reward,
+            _rl_config("ddpo"),
+            diffusion=d3pm,
+            value_model=Value(),
+            accelerator=accelerator,
+        )
+        metrics = trainer.train_step(seq_length=4)
+        assert metrics["value_loss"] > 0.0
+
+    def test_gardo_zero_threshold_is_respected(self, accelerator):
+        # Regression: `reward_threshold or config.reward_threshold` replaced 0.0 by 0.1.
+        trainer = GARDOTrainer(
+            TinyTokenModel(8),
+            _mean_token_reward,
+            _rl_config("gardo"),
+            accelerator=accelerator,
+            reward_threshold=0.0,
+            model_type="flow",
+        )
+        assert trainer.reward_threshold == 0.0
 
 
 # --------------------------------------------------------------------------- #

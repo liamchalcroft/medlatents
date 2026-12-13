@@ -475,3 +475,203 @@ class TestAdaptiveLossWeighting:
         losses = [torch.tensor(1.0), torch.tensor(2.0)]
         weighted = alw.compute_weighted_loss(losses)
         assert weighted.item() > 0
+
+
+# ---------------------------------------------------------------------------
+# DiscreteLatentTrainer / ContinuousLatentTrainer behaviour
+# ---------------------------------------------------------------------------
+
+
+def _discrete_args(**overrides):
+    from types import SimpleNamespace
+
+    base = {
+        "lr": 1e-3,
+        "min_lr": 0.0,
+        "weight_decay": 0.0,
+        "grad_clip": 1.0,
+        "gradient_accumulation_steps": 1,
+        "mixed_precision": "no",
+        "epochs": 1,
+        "lr_warmup_epochs": 0,
+        "vocab_size": 16,
+        "seq_length": 8,
+        "mask_schedule": "cosine",
+        "use_curriculum": False,
+        "seed": 0,
+        "fused_optimizer": False,
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def _token_loader(num=8, seq_len=8, vocab=16, batch_size=2):
+    g = torch.Generator().manual_seed(0)
+    tokens = torch.randint(0, vocab, (num, seq_len), generator=g)
+    return torch.utils.data.DataLoader(tokens, batch_size=batch_size)
+
+
+def _make_discrete_trainer(model_type, model, args, **kwargs):
+    from accelerate import Accelerator
+
+    from medlatents.training import DiscreteLatentTrainer
+
+    accelerator = Accelerator(
+        cpu=True,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        mixed_precision="no",
+    )
+    return DiscreteLatentTrainer(
+        model_type=model_type,
+        model=model,
+        train_loader=_token_loader(seq_len=args.seq_length, vocab=args.vocab_size),
+        val_loader=_token_loader(seq_len=args.seq_length, vocab=args.vocab_size),
+        args=args,
+        accelerator=accelerator,
+        log_gradients=False,
+        **kwargs,
+    )
+
+
+class _CopyMaskModel(nn.Module):
+    """MaskGIT stand-in that copies its (masked) input into near one-hot logits.
+
+    It can predict visible tokens perfectly but knows nothing at masked positions,
+    so its loss measures *which* positions the objective scores.
+    """
+
+    def __init__(self, vocab_size):
+        super().__init__()
+        self.mask_token = vocab_size
+        self.vocab_size = vocab_size + 1
+        self.dummy = nn.Parameter(torch.zeros(()))
+
+    def forward(self, x, mask=None, mask_ratio=None):
+        if mask is None and self.training:
+            mask = torch.rand(x.shape) < (0.15 if mask_ratio is None else mask_ratio)
+        if mask is not None:
+            x = x.masked_fill(mask, self.mask_token)
+        return 30.0 * nn.functional.one_hot(x, self.vocab_size).float() + self.dummy
+
+
+class TestDiscreteLatentTrainer:
+    def test_autoreg_conditions_first_token_on_bos(self):
+        """Training must teach p(x_1 | BOS), which is what BOS-prompted sampling uses."""
+        from medlatents.autoregressive import AutoregressiveTransformer
+
+        args = _discrete_args()
+        model = AutoregressiveTransformer(
+            seq_length=8, vocab_size=16, hidden_size=16, depth=1, num_heads=2
+        )
+        seen = []
+        model.register_forward_pre_hook(lambda _m, inp: seen.append(inp[0].clone()))
+        trainer = _make_discrete_trainer("autoreg", model, args, use_ema=False)
+        batch = next(iter(trainer.train_loader))
+        trainer.compute_loss(batch)
+
+        inputs = seen[-1]
+        assert inputs.shape == batch.shape
+        assert (inputs[:, 0] == model.special_tokens.bos).all()
+        assert torch.equal(inputs[:, 1:], batch[:, :-1])
+
+    def test_maskgit_loss_scores_masked_positions_only(self):
+        args = _discrete_args()
+        trainer = _make_discrete_trainer("maskgit", _CopyMaskModel(16), args, use_ema=False)
+        batch = next(iter(trainer.train_loader))
+        loss, _ = trainer.compute_loss(batch, step=0)
+        # Every scored position is masked, so the copy model cannot do better than ~30 nats.
+        assert loss.item() > 20.0
+
+    def test_maskgit_validation_masks_tokens_in_eval_mode(self):
+        args = _discrete_args()
+        trainer = _make_discrete_trainer("maskgit", _CopyMaskModel(16), args, use_ema=False)
+        # Without masking at validation time the copy model would score ~0.
+        assert trainer.validate() > 20.0
+
+    def test_ema_updates_once_per_optimizer_step(self):
+        from medlatents.autoregressive import AutoregressiveTransformer
+
+        args = _discrete_args(gradient_accumulation_steps=2)
+        model = AutoregressiveTransformer(
+            seq_length=8, vocab_size=16, hidden_size=16, depth=1, num_heads=2
+        )
+        trainer = _make_discrete_trainer("autoreg", model, args, use_ema=True)
+        trainer.train_epoch(0)  # 4 micro-batches -> 2 optimizer steps
+        assert trainer.ema.num_updates == 2
+
+    def test_lr_schedule_counts_optimizer_steps(self):
+        from medlatents.autoregressive import AutoregressiveTransformer
+
+        args = _discrete_args(gradient_accumulation_steps=2, epochs=2, lr=1.0, min_lr=0.0)
+        model = AutoregressiveTransformer(
+            seq_length=8, vocab_size=16, hidden_size=16, depth=1, num_heads=2
+        )
+        trainer = _make_discrete_trainer("autoreg", model, args, use_ema=False)
+        trainer.train_epoch(0)
+        # After half the optimizer steps the cosine schedule must not have decayed to min_lr.
+        lr = trainer.optimizer.param_groups[0]["lr"]
+        assert 0.3 < lr < 1.0
+
+    def test_train_keeps_best_metric_and_resumes(self, tmp_path, monkeypatch):
+        from medlatents.autoregressive import AutoregressiveTransformer
+
+        args = _discrete_args(epochs=2, val_interval=1, logdir=str(tmp_path), name="run")
+        model = AutoregressiveTransformer(
+            seq_length=8, vocab_size=16, hidden_size=16, depth=1, num_heads=2
+        )
+        trainer = _make_discrete_trainer("autoreg", model, args, use_ema=True)
+        losses = iter([1.0, 2.0])
+        monkeypatch.setattr(trainer, "validate", lambda: next(losses))
+        trainer.train()
+
+        last = torch.load(tmp_path / "run" / "checkpoint.pt", weights_only=False)
+        best = torch.load(tmp_path / "run" / "checkpoint_best.pt", weights_only=False)
+        assert (last["epoch"], last["metric"]) == (1, 1.0)
+        assert (best["epoch"], best["metric"]) == (0, 1.0)
+
+        args.epochs = 3
+        resumed = _make_discrete_trainer("autoreg", model, args, use_ema=True)
+        monkeypatch.setattr(resumed, "validate", lambda: 1.5)
+        resumed.train(resume=True)
+        assert torch.load(tmp_path / "run" / "checkpoint.pt", weights_only=False)["metric"] == 1.0
+
+
+class TestContinuousLatentTrainer:
+    def _trainer(self, **overrides):
+        from types import SimpleNamespace
+
+        from accelerate import Accelerator
+
+        from medlatents.training import ContinuousLatentTrainer
+
+        args = SimpleNamespace(
+            lr=1.0,
+            min_lr=0.0,
+            weight_decay=0.0,
+            grad_clip=1.0,
+            gradient_accumulation_steps=2,
+            epochs=2,
+            lr_warmup_epochs=0,
+            diffusion_steps=10,
+            diffusion_schedule="linear",
+        )
+        for k, v in overrides.items():
+            setattr(args, k, v)
+        model = nn.Linear(4, 4)
+        model.forward = lambda x, t, y=None: nn.Linear.forward(model, x)
+        loader = torch.utils.data.DataLoader(torch.randn(8, 4), batch_size=2)
+        accelerator = Accelerator(cpu=True, gradient_accumulation_steps=2, mixed_precision="no")
+        return ContinuousLatentTrainer(
+            "diffusion", model, loader, None, args, accelerator=accelerator, use_ema=True
+        )
+
+    def test_ema_and_lr_follow_optimizer_steps(self):
+        trainer = self._trainer()
+        trainer.train_epoch(0)
+        assert trainer.ema.num_updates == 2
+        assert 0.3 < trainer.optimizer.param_groups[0]["lr"] < 1.0
+
+    def test_resume_returns_next_epoch(self, tmp_path):
+        trainer = self._trainer()
+        trainer.save_checkpoint(str(tmp_path / "run"), epoch=3)
+        assert trainer.resume_from_checkpoint(str(tmp_path), "run") == 4

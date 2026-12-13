@@ -1,10 +1,4 @@
-"""MaskGIT scheduling strategies: Halton sequences and confidence-based masking.
-
-This module provides:
-- Halton sequence generation for spatially-dispersed unmasking
-- Confidence-based adaptive masking schedules
-- Temperature scheduling for iterative decoding
-"""
+"""MaskGIT masking schedules: curves, Halton orderings and confidence-based masking."""
 
 import math
 
@@ -13,19 +7,7 @@ import torch.nn.functional as F
 
 
 def halton_sequence(index: int, base: int) -> float:
-    """
-    Generate the nth value of the Halton sequence for a given base.
-
-    The Halton sequence is a low-discrepancy sequence that provides
-    better spatial coverage than random sampling.
-
-    Args:
-        index: The index in the sequence (0-indexed)
-        base: The base (prime number, typically 2, 3, 5, 7, etc.)
-
-    Returns:
-        value in [0, 1)
-    """
+    """Return the ``index``-th (0-indexed) element of the base-``base`` Halton sequence."""
     result = 0.0
     f = 1.0 / base
     i = index
@@ -36,23 +18,33 @@ def halton_sequence(index: int, base: int) -> float:
     return result
 
 
-def halton_schedule_1d(step: int, total_steps: int, base: int = 2) -> float:
+def mask_schedule_value(schedule: str, progress: float, power: float = 2.0) -> float:
+    """Masking curve ``gamma(progress)``: 1 at ``progress=0``, 0 at ``progress=1``.
+
+    ``"cosine_legacy"`` is MaskGIT's ``cos(pi r / 2)``; ``"cosine"`` is
+    ``(1 + cos(pi r)) / 2``; ``"linear"``, ``"sqrt"`` and ``"power"`` are ``1 - r``,
+    ``1 - sqrt(r)`` and ``1 - r**power``.
     """
-    Halton-based masking schedule for 1D sequences.
+    if schedule == "cosine":
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
+    if schedule == "cosine_legacy":
+        return max(0.0, math.cos(progress * math.pi / 2))
+    if schedule == "linear":
+        return 1.0 - progress
+    if schedule == "sqrt":
+        return 1.0 - math.sqrt(progress)
+    if schedule == "power":
+        return 1.0 - progress**power
+    raise ValueError(f"Unknown mask schedule: {schedule}")
 
-    Uses the Halton sequence to ensure spatially dispersed unmasking.
-    This is particularly useful for spatial data (e.g., image patches arranged
-    via space-filling curves) where structure should emerge coherently.
 
-    Reference: "Halton Scheduler for Masked Generative Image Transformer" (arXiv:2503.17076)
+def halton_schedule_1d(step: int, total_steps: int, base: int = 2) -> float:
+    """Fraction of tokens still masked after ``step``: ``cos(pi r / 2) * (1 - 0.3 h)``.
 
-    Args:
-        step: current step
-        total_steps: total number of steps
-        base: Halton sequence base (default: 2)
-
-    Returns:
-        mask_ratio: fraction of tokens to keep masked
+    ``r = (step + 1) / total_steps`` and ``h`` is the ``step``-th Halton value, so the
+    MaskGIT cosine count is jittered by a low-discrepancy sequence. This only changes *how
+    many* tokens are unmasked; the spatial ordering of the Halton scheduler
+    (arXiv:2503.17076) is :func:`halton_schedule_2d`.
     """
     if not isinstance(step, int) or step < 0:
         raise ValueError(f"step must be a non-negative int, got {step}")
@@ -60,14 +52,11 @@ def halton_schedule_1d(step: int, total_steps: int, base: int = 2) -> float:
         raise ValueError(f"total_steps must be a positive int, got {total_steps}")
     if not isinstance(base, int) or base < 2:
         raise ValueError(f"base must be an int >= 2, got {base}")
-    if step >= total_steps:
+    if step >= total_steps - 1:
         return 0.0
 
-    halton_value = halton_sequence(step, base)
     progress = (step + 1) / total_steps
-    cosine_component = math.cos(progress * math.pi / 2)
-
-    return cosine_component * (1.0 - halton_value * 0.3)
+    return math.cos(progress * math.pi / 2) * (1.0 - halton_sequence(step, base) * 0.3)
 
 
 def halton_schedule_2d(
@@ -78,36 +67,31 @@ def halton_schedule_2d(
     base_x: int = 2,
     base_y: int = 3,
 ) -> list[tuple[int, int]]:
-    """
-    2D Halton schedule for spatial data.
+    """Grid cells unmasked by the end of ``step`` under the 2D Halton ordering.
 
-    Returns the unmasking order for a 2D grid using 2D Halton sequence.
-    This ensures spatially dispersed unmasking across both dimensions.
-
-    Args:
-        step: current step
-        total_steps: total number of steps
-        width: grid width
-        height: grid height
-        base_x: Halton base for x dimension (default: 2)
-        base_y: Halton base for y dimension (default: 3)
+    Cells are ordered by the first time the 2D Halton sequence (bases ``base_x``,
+    ``base_y``) lands in them, which spreads consecutive cells over the grid
+    (arXiv:2503.17076). The count follows :func:`halton_schedule_1d`.
 
     Returns:
-        List of (x, y) coordinates to unmask at this step
+        ``(x, y)`` coordinates, cumulative over steps (a prefix of one fixed order).
     """
     num_tokens = width * height
     tokens_to_unmask = int(num_tokens * (1.0 - halton_schedule_1d(step, total_steps)))
 
-    halton_points = []
-    for i in range(num_tokens):
-        h_x = halton_sequence(i, base_x)
-        h_y = halton_sequence(i, base_y)
-        x = int(h_x * width)
-        y = int(h_y * height)
-        halton_points.append((h_x * h_y, x, y))
-
-    halton_points.sort(key=lambda p: p[0])
-    return [(p[1], p[2]) for p in halton_points[:tokens_to_unmask]]
+    order: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    i = 0
+    max_draws = 1000 * num_tokens
+    while len(order) < tokens_to_unmask and i < max_draws:
+        cell = (int(halton_sequence(i, base_x) * width), int(halton_sequence(i, base_y) * height))
+        if cell not in seen:
+            seen.add(cell)
+            order.append(cell)
+        i += 1
+    if len(order) < tokens_to_unmask:  # pragma: no cover - only for pathological bases
+        order += [(x, y) for y in range(height) for x in range(width) if (x, y) not in seen]
+    return order[:tokens_to_unmask]
 
 
 def confidence_based_schedule(
@@ -117,21 +101,13 @@ def confidence_based_schedule(
     target_mask_ratio: float,
     temperature: float = 1.0,
 ) -> torch.Tensor:
-    """
-    Adaptive masking based on model confidence.
+    """Mask the least confident tokens so that ``target_mask_ratio`` of each row is masked.
 
-    Instead of using a fixed schedule, mask tokens where the model
-    is least confident. This allows the model to focus on difficult regions.
-
-    Args:
-        logits: [batch, seq_len, vocab_size] model predictions
-        current_tokens: [batch, seq_len] current token assignments
-        mask_token: index of mask token
-        target_mask_ratio: desired fraction of tokens to mask
-        temperature: temperature for confidence scoring
+    Positions already equal to ``mask_token`` always stay masked; the remaining budget goes
+    to the committed tokens with the lowest ``softmax(logits / temperature)`` probability.
 
     Returns:
-        mask: [batch, seq_len] boolean mask (True = keep masked)
+        ``[batch, seq_len]`` boolean mask, True = masked.
     """
     if logits.dim() != 3:
         raise ValueError(
@@ -150,25 +126,17 @@ def confidence_based_schedule(
     ):
         raise ValueError(f"temperature must be finite and > 0, got {temperature}")
 
-    batch_size, seq_len, vocab_size = logits.shape
-
+    seq_len = logits.shape[1]
     probs = F.softmax(logits / temperature, dim=-1)
-
     confidence = torch.gather(probs, dim=-1, index=current_tokens.unsqueeze(-1)).squeeze(-1)
-
     is_masked = current_tokens == mask_token
-    confidence[is_masked] = float("inf")
+    confidence = confidence.masked_fill(is_masked, -float("inf"))
 
+    mask = is_masked.clone()
     num_to_mask = int(seq_len * target_mask_ratio)
-
     if num_to_mask > 0:
-        threshold = torch.kthvalue(confidence, num_to_mask, dim=-1, keepdim=True)[0]
-        new_mask = confidence <= threshold
-    else:
-        new_mask = torch.zeros_like(current_tokens, dtype=torch.bool)
-
-    mask = is_masked | new_mask
-
+        lowest = torch.topk(confidence, num_to_mask, dim=-1, largest=False).indices
+        mask.scatter_(1, lowest, True)
     return mask
 
 
@@ -184,23 +152,11 @@ def adaptive_masking(
     schedule_power: float = 2.0,
     halton_base: int = 2,
 ) -> torch.Tensor:
-    """
-    Hybrid masking: combine fixed schedule with confidence-based adjustment.
+    """:func:`confidence_based_schedule` with the target ratio taken from a schedule.
 
-    Args:
-        logits: [batch, seq_len, vocab_size] model predictions
-        current_tokens: [batch, seq_len] current token assignments
-        mask_token: index of mask token
-        step: current iteration
-        total_steps: total iterations
-        base_schedule: base schedule type ('cosine', 'linear', 'sqrt', 'power', 'halton')
-        confidence_weight: weight for confidence-based adjustment (0-1)
-        temperature: temperature for confidence scoring
-        schedule_power: power for power schedule
-        halton_base: base for halton schedule
-
-    Returns:
-        mask: [batch, seq_len] boolean mask
+    The target is the fraction still masked after ``step`` under ``base_schedule``
+    (same convention as :meth:`MaskGITScheduler.get_mask_ratio`). ``confidence_weight`` is
+    validated but currently has no effect.
     """
     if not (0.0 <= confidence_weight <= 1.0):
         raise ValueError(f"confidence_weight must be in [0, 1], got {confidence_weight}")
@@ -209,26 +165,12 @@ def adaptive_masking(
     if halton_base < 2:
         raise ValueError(f"halton_base must be >= 2, got {halton_base}")
 
-    # Use (total_steps - 1) as denominator so final step has progress=1.0
-    progress = step / max(total_steps - 1, 1)
-
-    if base_schedule == "cosine":
-        # Cosine decay from 1.0 to 0.0
-        base_ratio = 0.5 * (1.0 + math.cos(math.pi * progress))
-    elif base_schedule == "linear":
-        # Linear decay from 1.0 to 0.0
-        base_ratio = 1.0 - progress
-    elif base_schedule == "sqrt":
-        # Sqrt decay from 1.0 to 0.0
-        base_ratio = 1.0 - math.sqrt(progress)
-    elif base_schedule == "power":
-        # Power decay from 1.0 to 0.0
-        base_ratio = 1.0 - (progress**schedule_power)
+    if step >= total_steps - 1:
+        base_ratio = 0.0
     elif base_schedule == "halton":
-        # Halton uses its own (step+1) convention
         base_ratio = halton_schedule_1d(step, total_steps, base=halton_base)
     else:
-        raise ValueError(f"Unknown schedule: {base_schedule}")
+        base_ratio = mask_schedule_value(base_schedule, (step + 1) / total_steps, schedule_power)
 
     return confidence_based_schedule(logits, current_tokens, mask_token, base_ratio, temperature)
 
@@ -239,4 +181,5 @@ __all__ = [
     "halton_schedule_2d",
     "confidence_based_schedule",
     "adaptive_masking",
+    "mask_schedule_value",
 ]

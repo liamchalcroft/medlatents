@@ -7,8 +7,8 @@ Reference:
     - SD3: Stable Diffusion 3 (timestep shifting)
     - "Flow Matching for Generative Modeling" (Lipman et al., 2022)
 
-Note: u_shaped, logit_normal samplers and get_timestep_sampler are imported
-from common/time.py to avoid duplication.
+The u-shaped and logit-normal samplers and ``get_timestep_sampler`` are
+re-exported from ``medlatents.common.time``.
 """
 
 from __future__ import annotations
@@ -98,17 +98,10 @@ def compute_log_snr(
 
 
 def apply_timestep_shift(t: Tensor, shift: float) -> Tensor:
-    """Apply timestep shift from SD3.
+    """SD3 timestep shift in this module's convention (t=0 noise, t=1 data).
 
-    Shifts timesteps to focus training on later parts of the flow.
-    When shift > 1, more samples are drawn near t=1 (close to data).
-
-    Args:
-        t: Timesteps [batch]
-        shift: Shift factor. 1.0 = no shift, >1 = more near t=1
-
-    Returns:
-        Shifted timesteps
+    Equivalent to SD3's ``s' = shift * s / (1 + (shift - 1) * s)`` with ``s = 1 - t``.
+    ``shift > 1`` moves samples towards t=0 (noise), as SD3 does for high resolutions.
     """
     if shift == 1.0:
         return t

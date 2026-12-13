@@ -6,8 +6,6 @@ import torch
 import torch.nn.functional as F
 from jaxtyping import Float
 
-from ..sampling.flow_diffusion import sample_with_cfg_diffusion
-
 
 def _linear_beta_schedule(
     timesteps: int, beta_start: float = 1e-4, beta_end: float = 2e-2
@@ -58,18 +56,6 @@ class ContinuousGaussianDiffusion:
         )
         self.sqrt_alphas_cumprod = torch.sqrt(self.alphas_cumprod)
         self.sqrt_one_minus_alphas_cumprod = torch.sqrt(1.0 - self.alphas_cumprod)
-        self.sqrt_recip_alphas = torch.sqrt(1.0 / self.alphas)
-
-        self.posterior_variance = (
-            self.betas * (1.0 - self.alphas_cumprod_prev) / (1.0 - self.alphas_cumprod)
-        )
-        self.posterior_log_variance_clipped = torch.log(self.posterior_variance.clamp(min=1e-20))
-        self.posterior_mean_coef1 = (
-            self.betas * torch.sqrt(self.alphas_cumprod_prev) / (1.0 - self.alphas_cumprod)
-        )
-        self.posterior_mean_coef2 = (
-            (1.0 - self.alphas_cumprod_prev) * torch.sqrt(self.alphas) / (1.0 - self.alphas_cumprod)
-        )
 
     def _extract(self, a: torch.Tensor, t: torch.Tensor, x_shape: torch.Size) -> torch.Tensor:
         out = a.gather(0, t)
@@ -179,6 +165,13 @@ class ContinuousGaussianDiffusion:
             return sqrt_alpha * x_t - sqrt_one_minus_alpha * model_output
         raise ValueError(f"Unknown prediction_type: {self.prediction_type}")
 
+    def _model_output(self, model, x_t, t, y, guidance_scale, null_y, model_kwargs):
+        out = self._call_model(model, x_t, t, y=y, **model_kwargs)
+        if guidance_scale != 1.0 and y is not None and null_y is not None:
+            uncond = self._call_model(model, x_t, t, y=null_y, **model_kwargs)
+            out = uncond + guidance_scale * (out - uncond)
+        return out
+
     def p_sample(
         self,
         model,
@@ -188,31 +181,35 @@ class ContinuousGaussianDiffusion:
         guidance_scale: float = 1.0,
         null_y=None,
         model_kwargs: dict | None = None,
+        t_prev: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Mean, variance and log-variance of q(x_s | x_t, x_0 = x0_hat).
+
+        ``s = t_prev`` (default ``t - 1``); ``t_prev = -1`` means s is the clean data.
+        Classifier-free guidance is applied when ``guidance_scale != 1`` and both
+        ``y`` and ``null_y`` are given.
+        """
         model_kwargs = model_kwargs or {}
-
-        if guidance_scale != 1.0 and y is not None and null_y is not None:
-            model_output = sample_with_cfg_diffusion(
-                model,
-                x_t,
-                t,
-                condition=y,
-                guidance_scale=guidance_scale,
-                null_condition=null_y,
-                model_kwargs=model_kwargs,
-            )
-        else:
-            model_output = self._call_model(model, x_t, t, y=y, **model_kwargs)
-
+        model_output = self._model_output(model, x_t, t, y, guidance_scale, null_y, model_kwargs)
         pred_x0 = self.predict_x0(model_output, x_t, t)
 
-        posterior_mean = (
-            self._extract(self.posterior_mean_coef1, t, x_t.shape) * pred_x0
-            + self._extract(self.posterior_mean_coef2, t, x_t.shape) * x_t
+        if t_prev is None:
+            t_prev = t - 1
+        ab_t = self._extract(self.alphas_cumprod, t, x_t.shape)
+        ab_s = torch.where(
+            t_prev >= 0,
+            self.alphas_cumprod.gather(0, t_prev.clamp(min=0)),
+            torch.ones_like(t_prev, dtype=self.alphas_cumprod.dtype),
         )
-        posterior_variance = self._extract(self.posterior_variance, t, x_t.shape)
-        posterior_log_variance = self._extract(self.posterior_log_variance_clipped, t, x_t.shape)
-
+        while ab_s.ndim < x_t.ndim:
+            ab_s = ab_s.unsqueeze(-1)
+        # Respaced DDPM posterior: the effective single-step beta between s and t.
+        beta_ts = 1.0 - ab_t / ab_s
+        coef_x0 = ab_s.sqrt() * beta_ts / (1.0 - ab_t)
+        coef_xt = (1.0 - beta_ts).sqrt() * (1.0 - ab_s) / (1.0 - ab_t)
+        posterior_mean = coef_x0 * pred_x0 + coef_xt * x_t
+        posterior_variance = beta_ts * (1.0 - ab_s) / (1.0 - ab_t)
+        posterior_log_variance = torch.log(posterior_variance.clamp(min=1e-20))
         return posterior_mean, posterior_variance, posterior_log_variance
 
     @torch.no_grad()
@@ -228,17 +225,19 @@ class ContinuousGaussianDiffusion:
         model_kwargs: dict | None = None,
         initial_noise: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Ancestral sampling; ``num_inference_steps < num_timesteps`` uses a respaced chain."""
         model_kwargs = model_kwargs or {}
         steps = num_inference_steps or self.num_timesteps
 
         x = initial_noise if initial_noise is not None else torch.randn(shape, device=self.device)
-        timesteps = torch.linspace(
-            self.num_timesteps - 1, 0, steps, device=self.device, dtype=torch.long
+        timesteps = (
+            torch.linspace(self.num_timesteps - 1, 0, steps, device=self.device).round().long()
         )
+        timesteps_prev = torch.cat([timesteps[1:], timesteps.new_tensor([-1])])
 
-        for idx, timestep in enumerate(timesteps):
-            t = timestep.repeat(shape[0]).to(self.device, dtype=torch.long)
-            mean, variance, log_variance = self.p_sample(
+        for idx, (timestep, timestep_prev) in enumerate(zip(timesteps, timesteps_prev)):
+            t = timestep.repeat(shape[0])
+            mean, _, log_variance = self.p_sample(
                 model,
                 x,
                 t,
@@ -246,6 +245,7 @@ class ContinuousGaussianDiffusion:
                 guidance_scale=guidance_scale,
                 null_y=null_y,
                 model_kwargs=model_kwargs,
+                t_prev=timestep_prev.repeat(shape[0]),
             )
             if idx < steps - 1:
                 noise = torch.randn_like(x) * temperature

@@ -1,7 +1,6 @@
 """Shared utilities for training scripts."""
 
 import glob
-import math
 import random
 from pathlib import Path
 from typing import Literal
@@ -11,32 +10,33 @@ import torch
 import wandb
 from torch.utils.data import DataLoader, Dataset
 
+from medlatents.common.schedules import get_cosine_schedule_with_warmup
+
 _MmapMode = Literal["r+", "r", "w+", "c"] | None
 
 
 class NpyDataset(Dataset):
-    """Dataset for loading numpy arrays from files matching a glob pattern."""
+    """One sample per ``.npy`` file matching a glob pattern (memory-mapped on access)."""
 
     def __init__(self, file_pattern: str, mmap_mode: _MmapMode = "r"):
         self.files = sorted(glob.glob(file_pattern))
         if len(self.files) == 0:
             raise ValueError(f"No files found matching pattern: {file_pattern}")
         self.mmap_mode: _MmapMode = mmap_mode
-        self._cache: np.ndarray | None = None
-
-    def _load_data(self) -> np.ndarray:
-        if self._cache is None:
-            self._cache = np.stack(
-                [np.load(f, mmap_mode=self.mmap_mode) for f in self.files], axis=0
-            )
-        return self._cache
 
     def __len__(self) -> int:
         return len(self.files)
 
     def __getitem__(self, idx: int) -> torch.Tensor:
-        data = self._load_data()
-        return torch.from_numpy(np.ascontiguousarray(data[idx])).long().flatten()
+        data = np.load(self.files[idx], mmap_mode=self.mmap_mode)
+        return torch.from_numpy(np.ascontiguousarray(data)).long().flatten()
+
+
+def seed_worker(worker_id: int) -> None:
+    """Seed random/numpy in a DataLoader worker from its per-epoch torch seed."""
+    worker_seed = torch.initial_seed() % 2**32
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
 
 
 def get_loaders(
@@ -55,21 +55,11 @@ def get_loaders(
         persistent_workers: Keep workers alive between epochs (reduces overhead).
         prefetch_factor: Number of batches to prefetch per worker.
     """
-    generator = None
-    worker_init_fn = None
-    if seed is not None:
-        if not isinstance(seed, int):
-            raise TypeError(f"seed must be an int, got {type(seed)}")
-        generator = torch.Generator()
-        generator.manual_seed(seed)
-
-        def _seed_worker(worker_id: int) -> None:
-            worker_seed = (seed + worker_id) % 2**32
-            random.seed(worker_seed)
-            np.random.seed(worker_seed)
-            torch.manual_seed(worker_seed)
-
-        worker_init_fn = _seed_worker
+    if seed is not None and not isinstance(seed, int):
+        raise TypeError(f"seed must be an int, got {type(seed)}")
+    # Separate streams so validation never perturbs the training shuffle order.
+    train_gen = torch.Generator().manual_seed(seed) if seed is not None else None
+    val_gen = torch.Generator().manual_seed(seed + 1) if seed is not None else None
 
     use_persistent = persistent_workers and num_workers > 0
 
@@ -79,8 +69,8 @@ def get_loaders(
         shuffle=True,
         num_workers=num_workers,
         pin_memory=True,
-        generator=generator,
-        worker_init_fn=worker_init_fn,
+        generator=train_gen,
+        worker_init_fn=seed_worker,
         persistent_workers=use_persistent,
         prefetch_factor=prefetch_factor if num_workers > 0 else None,
     )
@@ -90,68 +80,29 @@ def get_loaders(
         shuffle=False,
         num_workers=num_workers,
         pin_memory=True,
-        generator=generator,
-        worker_init_fn=worker_init_fn,
+        generator=val_gen,
+        worker_init_fn=seed_worker,
         persistent_workers=use_persistent,
         prefetch_factor=prefetch_factor if num_workers > 0 else None,
     )
     return train_loader, val_loader
 
 
-class WandBID:
-    """Wrapper for WandB run ID to make it serializable in checkpoints."""
-
-    def __init__(self, wandb_id: str):
-        self.wandb_id = wandb_id
-
-    def state_dict(self) -> str:
-        return self.wandb_id
-
-
-class Epoch:
-    """Wrapper for epoch number to make it serializable in checkpoints."""
-
-    def __init__(self, epoch: int):
-        self.epoch = epoch
-
-    def state_dict(self) -> int:
-        return self.epoch
-
-
-class Metric:
-    """Wrapper for metric value to make it serializable in checkpoints."""
-
-    def __init__(self, metric: float):
-        self.metric = metric
-
-    def state_dict(self) -> float:
-        return self.metric
-
-
 def get_lr(step: int, args, steps_per_epoch: int) -> float:
-    """Get learning rate based on current step with warmup and cosine decay.
+    """Cosine-with-warmup LR at micro-batch ``step``, scheduled in optimizer steps.
 
-    Args:
-        step: Current global step
-        args: Namespace with lr, min_lr, lr_warmup_epochs, epochs, gradient_accumulation_steps
-        steps_per_epoch: Number of steps per epoch
-
-    Returns:
-        Learning rate for the current step
+    ``args`` needs lr, min_lr, lr_warmup_epochs, epochs and gradient_accumulation_steps;
+    ``steps_per_epoch`` is the number of micro-batches per epoch.
     """
-    warmup_steps = args.lr_warmup_epochs * steps_per_epoch // args.gradient_accumulation_steps
-    total_steps = args.epochs * steps_per_epoch // args.gradient_accumulation_steps
-
-    if total_steps == warmup_steps:
-        return args.lr
-
-    if step < warmup_steps:
-        # Linear warmup
-        return args.lr * (step / warmup_steps)
-    else:
-        # Cosine decay from lr to min_lr
-        progress = (step - warmup_steps) / (total_steps - warmup_steps)
-        return args.min_lr + 0.5 * (args.lr - args.min_lr) * (1 + math.cos(math.pi * progress))
+    accum = args.gradient_accumulation_steps
+    opt_steps_per_epoch = steps_per_epoch // accum
+    return get_cosine_schedule_with_warmup(
+        step=step // accum,
+        warmup_steps=args.lr_warmup_epochs * opt_steps_per_epoch,
+        total_steps=args.epochs * opt_steps_per_epoch,
+        max_lr=args.lr,
+        min_lr=args.min_lr,
+    )
 
 
 def validate_file_pattern(pattern: str, description: str = "pattern") -> None:
@@ -299,26 +250,6 @@ def get_wandb_init_kwargs(args, checkpoint=None) -> dict:
     return kwargs
 
 
-def get_mask_ratio(ratio: float, schedule: str = "cosine") -> float:
-    """Get mask ratio based on training progress and schedule type.
-
-    Args:
-        ratio: Training progress (0 to 1)
-        schedule: Schedule type ('cosine', 'linear', or 'square')
-
-    Returns:
-        Mask ratio for current training step
-    """
-    if schedule == "cosine":
-        return 0.5 * (1 + math.cos(ratio * math.pi))
-    elif schedule == "linear":
-        return 1 - ratio
-    elif schedule == "square":
-        return (1 - ratio) ** 2
-    else:
-        raise ValueError(f"Unknown schedule: {schedule}")
-
-
 def create_optimizer(
     model: torch.nn.Module,
     lr: float,
@@ -337,32 +268,6 @@ def create_optimizer(
     )
 
 
-def enable_cuda_optimizations(deterministic: bool = False) -> dict:
-    settings = {
-        "cuda_available": torch.cuda.is_available(),
-        "tf32_matmul": False,
-        "tf32_cudnn": False,
-        "benchmark": False,
-        "deterministic": deterministic,
-    }
-    if not torch.cuda.is_available():
-        return settings
-
-    if deterministic:
-        torch.backends.cudnn.benchmark = False
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
-    else:
-        torch.backends.cudnn.benchmark = True
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        settings["tf32_matmul"] = True
-        settings["tf32_cudnn"] = True
-        settings["benchmark"] = True
-
-    return settings
-
-
-# Re-export MODEL_CONFIGS from configs module for convenience
+# Re-exported for the per-model training scripts.
 from medlatents.configs import MODEL_CONFIGS  # noqa: E402, F401
+from medlatents.training import enable_cuda_optimizations  # noqa: E402, F401

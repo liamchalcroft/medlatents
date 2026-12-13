@@ -1,15 +1,9 @@
-"""Bayesian Flow Networks for discrete latent modelling.
+"""Bayesian Flow Networks for discrete latent tokens (Graves et al., 2023).
 
-This module provides:
-- BayesianFlowTransformer: Core transformer architecture
-- Entropy encoding utilities for uncertainty-aware generation
-- Conditional sampling methods (score-guided)
-- Accuracy schedules for controlling information flow
-- ODE/SDE solvers for generation
-
-References:
-- Graves et al. "Bayesian Flow Networks" (2023)
-- Xue et al. "Unifying Bayesian Flow Networks and Diffusion Models through SDEs" (2024)
+``BayesianFlowTransformer`` holds the model, losses and n-step sampler; accuracy schedules
+live in ``schedules``. The solver classes and ``ScoreGuidedSampler`` call the network on
+distribution parameters with a ``temperature`` keyword, which ``BayesianFlowTransformer``
+(a token-input DiT) does not accept, so they do not run with it.
 """
 
 from .entropy import (

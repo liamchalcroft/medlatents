@@ -30,10 +30,16 @@ from .schedules import (
     sample_timesteps_log_snr_importance,
 )
 from .sedd import (
+    MDLM,
+    SEDD,
+    AbsorbingGraph,
     ContinuousTimeMDLM,
+    GeometricNoise,
+    LogLinearNoise,
     MDLMLoss,
     ScoreEntropyLoss,
     SEDDLoss,
+    UniformGraph,
 )
 
 __all__ = [
@@ -53,7 +59,13 @@ __all__ = [
     "min_snr_weighting",
     "get_beta_schedule_with_zero_snr",
     "sample_timesteps_log_snr_importance",
-    # SEDD and MDLM losses (2024)
+    # SEDD (Lou et al. 2024) and MDLM (Sahoo et al. 2024)
+    "SEDD",
+    "MDLM",
+    "AbsorbingGraph",
+    "UniformGraph",
+    "LogLinearNoise",
+    "GeometricNoise",
     "SEDDLoss",
     "MDLMLoss",
     "ContinuousTimeMDLM",

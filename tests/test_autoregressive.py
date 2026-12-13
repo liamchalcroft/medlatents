@@ -381,3 +381,71 @@ class TestKVCache:
         assert torch.allclose(logits1_prefix, logits2_prefix, atol=1e-5), (
             "Cached logits before changed position should be identical"
         )
+
+    def test_multi_token_chunk_with_cache_matches_full_forward(self, model, base_model_config):
+        """A multi-token chunk appended to a cache must stay causal within the chunk."""
+        torch.manual_seed(333)
+        x = torch.randint(0, base_model_config["vocab_size"], (2, 10))
+        model.eval()
+        with torch.no_grad():
+            full = model(x)
+            prefix_logits, cache = model.forward_with_cache(x[:, :4])
+            chunk_logits, _ = model.forward_with_cache(x[:, 4:], cache)
+        torch.testing.assert_close(
+            torch.cat([prefix_logits, chunk_logits], 1), full, atol=1e-4, rtol=1e-4
+        )
+
+
+class TestAnomalyScoring:
+    """Autoregressive logits at position i predict token i + 1."""
+
+    @pytest.fixture
+    def model(self, base_model_config):
+        torch.manual_seed(0)
+        return AutoregressiveTransformer(**{**base_model_config, "allow_dynamic_seq_length": True})
+
+    def test_detect_anomalies_scores_next_token_prediction(self, model, base_model_config):
+        x = torch.randint(0, base_model_config["vocab_size"], (2, 16))
+        with torch.no_grad():
+            probs = torch.softmax(model(x), dim=-1)
+        # p(x_i | x_<i) comes from the logits at i - 1
+        token_probs = probs[:, :-1].gather(-1, x[:, 1:, None]).squeeze(-1)
+        threshold = token_probs.median().item()
+
+        flagged = model.detect_anomalies(x, likelihood_threshold=threshold)
+
+        assert not flagged[:, 0].any()
+        assert torch.equal(flagged[:, 1:], token_probs < threshold)
+
+    def test_inpaint_anomalies_only_changes_flagged_tokens(self, model, base_model_config):
+        x = torch.randint(0, base_model_config["vocab_size"], (2, 16))
+        flagged = model.detect_anomalies(x, likelihood_threshold=0.01)
+        assert flagged.any()
+
+        out = model.inpaint_anomalies(x, likelihood_threshold=0.01)
+
+        assert out.shape == x.shape
+        assert torch.equal(out[~flagged], x[~flagged])
+
+
+def test_import_does_not_touch_cuda():
+    """Importing the package must not allocate on (or initialise) a GPU."""
+    import subprocess
+    import sys
+
+    code = (
+        "import torch\n"
+        "calls = []\n"
+        "torch.cuda.is_available = lambda: True\n"
+        "real_empty = torch.empty\n"
+        "def spy(*a, **k):\n"
+        "    if 'cuda' in str(k.get('device', '')):\n"
+        "        calls.append(k)\n"
+        "        raise RuntimeError('no gpu in test')\n"
+        "    return real_empty(*a, **k)\n"
+        "torch.empty = spy\n"
+        "import medlatents.autoregressive.transformer\n"
+        "assert not calls, calls\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr[-2000:]

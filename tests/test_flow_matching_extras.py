@@ -227,3 +227,13 @@ class TestDiscreteFlowEnhancements:
         near_1 = (t > 0.8).sum().item()
         middle = ((t >= 0.4) & (t <= 0.6)).sum().item()
         assert near_0 + near_1 > middle
+
+
+def test_apply_timestep_shift_matches_sd3_and_moves_towards_noise():
+    from medlatents.flow_matching.schedulers import apply_timestep_shift
+
+    t = torch.linspace(0.05, 0.95, 10)
+    shifted = apply_timestep_shift(t, 3.0)
+    s = 1 - t
+    torch.testing.assert_close(1 - shifted, 3.0 * s / (1 + 2.0 * s))
+    assert (shifted < t).all()

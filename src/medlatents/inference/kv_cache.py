@@ -284,7 +284,9 @@ class PagedKVCache:
 
         # Per-sequence block tables: maps sequence -> list of block indices
         self.block_tables: dict[int, list[int]] = {}
+        # tokens stored per sequence (max over layers) and per (sequence, layer)
         self.sequence_lengths: dict[int, int] = {}
+        self._layer_lengths: dict[int, list[int]] = {}
 
     def allocate_sequence(self, seq_id: int, initial_length: int = 0) -> None:
         """Allocate blocks for a new sequence.
@@ -306,6 +308,7 @@ class PagedKVCache:
         allocated = [self.free_blocks.popleft() for _ in range(num_blocks_needed)]
         self.block_tables[seq_id] = allocated
         self.sequence_lengths[seq_id] = initial_length
+        self._layer_lengths[seq_id] = [initial_length] * self.num_layers
 
     def free_sequence(self, seq_id: int) -> None:
         """Free all blocks for a sequence.
@@ -319,6 +322,7 @@ class PagedKVCache:
         self.free_blocks.extend(self.block_tables[seq_id])
         del self.block_tables[seq_id]
         del self.sequence_lengths[seq_id]
+        del self._layer_lengths[seq_id]
 
     def append(
         self,
@@ -338,7 +342,9 @@ class PagedKVCache:
         if seq_id not in self.block_tables:
             self.allocate_sequence(seq_id)
 
-        current_len = self.sequence_lengths[seq_id]
+        # each layer advances independently, so appending one token to every
+        # layer stores it in the same slot
+        current_len = self._layer_lengths[seq_id][layer_idx]
         block_idx = current_len // self.block_size
         slot_idx = current_len % self.block_size
 
@@ -354,7 +360,8 @@ class PagedKVCache:
         self.block_pool[physical_block, 0, layer_idx, :, slot_idx, :] = key.squeeze(0).squeeze(1)
         self.block_pool[physical_block, 1, layer_idx, :, slot_idx, :] = value.squeeze(0).squeeze(1)
 
-        self.sequence_lengths[seq_id] = current_len + 1
+        self._layer_lengths[seq_id][layer_idx] = current_len + 1
+        self.sequence_lengths[seq_id] = max(self._layer_lengths[seq_id])
 
     def get(
         self,
@@ -373,7 +380,7 @@ class PagedKVCache:
         if seq_id not in self.block_tables:
             return None
 
-        seq_len = self.sequence_lengths[seq_id]
+        seq_len = self._layer_lengths[seq_id][layer_idx]
         if seq_len == 0:
             return None
 

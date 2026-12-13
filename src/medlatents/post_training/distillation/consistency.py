@@ -1,13 +1,10 @@
-"""Consistency Model Training for fast sampling.
+"""Consistency training and distillation.
 
-Consistency models learn to map any point on a diffusion trajectory directly
-to the clean data, enabling single-step or few-step generation. This module
-implements consistency training and consistency distillation.
-
-Key concepts:
-1. Consistency function: f(x_t, t) → x_0 for any t
-2. Self-consistency: f(x_t, t) = f(x_{t'}, t') for t, t' on same trajectory
-3. Boundary condition: f(x_0, 0) = x_0
+A consistency model f(x, sigma) maps any point of a probability-flow ODE
+trajectory to its origin, enabling one- or few-step sampling. It is trained so
+that f at adjacent noise levels sigma_{i+1} > sigma_i agree (the lower one given
+by an EMA target network), with f(x, sigma_min) = x built into the
+parameterisation.
 
 References:
 - "Consistency Models" (Song et al., 2023)
@@ -30,6 +27,7 @@ from torch import Tensor
 from torch_ema import ExponentialMovingAverage
 from tqdm import tqdm
 
+from .._common import build_accelerator
 from ..configs import PostTrainingConfig
 
 
@@ -56,24 +54,22 @@ def get_discretization_schedule(
     s1: int = 1280,
     rho: float = 7.0,
 ) -> Callable[[int], int]:
-    """Get the discretization schedule N(k) for consistency training.
+    """Number of discretization intervals N(k) at training step k (iCT curriculum).
 
-    N(k) increases from s0 to s1 over training according to a schedule.
+    N(k) = min(s0 * 2^floor(k / K'), s1) + 1 with K' = floor(K / (log2(floor(s1/s0)) + 1))
+    (Song & Dhariwal, 2023, "Improved Techniques for Training Consistency Models").
 
     Args:
-        total_steps: Total training steps
-        s0: Initial discretization steps
-        s1: Final discretization steps
-        rho: Schedule power parameter
-
-    Returns:
-        Function that maps training step to discretization N
+        total_steps: Total training steps K
+        s0: Initial number of intervals
+        s1: Maximum number of intervals
+        rho: Unused; kept for backwards compatibility (the Karras rho of the noise
+            levels themselves is fixed at 7 in ``ConsistencyTrainer``).
     """
+    k_prime = max(1, math.floor(total_steps / (math.log2(max(s1 // s0, 1)) + 1)))
 
     def schedule(step: int) -> int:
-        progress = step / max(total_steps, 1)
-        n = s0 + (s1 - s0) * (progress**rho)
-        return int(math.ceil(n))
+        return min(s0 * 2 ** (step // k_prime), s1) + 1
 
     return schedule
 
@@ -84,25 +80,12 @@ def get_ema_decay_schedule(
     s1: int = 1280,
     mu0: float = 0.95,
 ) -> Callable[[int], float]:
-    """Get EMA decay schedule for consistency training.
-
-    The EMA decay increases with N to maintain consistency.
-
-    Args:
-        total_steps: Total training steps
-        s0: Initial discretization
-        s1: Final discretization
-        mu0: Initial EMA decay
-
-    Returns:
-        Function that maps training step to EMA decay
-    """
+    """Target-network EMA decay mu(k) = exp(s0 * log(mu0) / N(k)) (Song et al., 2023),
+    with N(k) from :func:`get_discretization_schedule`."""
+    n_schedule = get_discretization_schedule(total_steps, s0, s1)
 
     def schedule(step: int) -> float:
-        progress = step / max(total_steps, 1)
-        n = s0 + (s1 - s0) * progress
-        # mu = exp(s0 * log(mu0) / n)
-        return math.exp(s0 * math.log(mu0) / max(n, 1))
+        return math.exp(s0 * math.log(mu0) / n_schedule(step))
 
     return schedule
 
@@ -179,33 +162,9 @@ class ConsistencyTrainer:
         self.sigma_data = sigma_data
         self.s0 = s0
         self.s1 = s1
-        self.huber_c = huber_c or config.huber_c
+        self.huber_c = huber_c if huber_c is not None else config.huber_c
 
-        # Setup accelerator
-        if accelerator is None:
-            fsdp_plugin = None
-            if config.use_fsdp:
-                from accelerate import FullyShardedDataParallelPlugin
-                from torch.distributed.fsdp.fully_sharded_data_parallel import (
-                    FullOptimStateDictConfig,
-                    FullStateDictConfig,
-                )
-
-                fsdp_plugin = FullyShardedDataParallelPlugin(
-                    state_dict_config=FullStateDictConfig(offload_to_cpu=True, rank0_only=False),
-                    optim_state_dict_config=FullOptimStateDictConfig(
-                        offload_to_cpu=True, rank0_only=False
-                    ),
-                )
-
-            self.accelerator = Accelerator(
-                gradient_accumulation_steps=config.gradient_accumulation_steps,
-                log_with="wandb" if config.wandb_project else None,
-                mixed_precision=config.mixed_precision,
-                fsdp_plugin=fsdp_plugin,
-            )
-        else:
-            self.accelerator = accelerator
+        self.accelerator = accelerator or build_accelerator(config)
 
         if config.seed is not None:
             set_seed(config.seed)
@@ -244,33 +203,37 @@ class ConsistencyTrainer:
         self.global_step = 0
 
     def _get_sigma_schedule(self, n: int) -> Tensor:
-        """Get noise levels for discretization with N steps."""
-        device = self.accelerator.device
-        # Karras schedule: sigma_i = (sigma_max^(1/rho) + i/(N-1) * (sigma_min^(1/rho) - sigma_max^(1/rho)))^rho
+        """Karras noise levels sigma_1 = sigma_min < ... < sigma_n = sigma_max (rho = 7)."""
         rho = 7.0
-        indices = torch.arange(n, device=device)
-        sigmas = (
-            self.sigma_max ** (1 / rho)
-            + indices / (n - 1) * (self.sigma_min ** (1 / rho) - self.sigma_max ** (1 / rho))
-        ) ** rho
-        return sigmas
+        i = torch.arange(n, device=self.accelerator.device) / (n - 1)
+        lo, hi = self.sigma_min ** (1 / rho), self.sigma_max ** (1 / rho)
+        return (lo + i * (hi - lo)) ** rho
 
     def _c_skip(self, sigma: Tensor) -> Tensor:
-        """Skip connection scaling."""
-        return self.sigma_data**2 / (sigma**2 + self.sigma_data**2)
+        """Skip scaling; equals 1 at sigma_min so that f(x, sigma_min) = x."""
+        return self.sigma_data**2 / ((sigma - self.sigma_min) ** 2 + self.sigma_data**2)
 
     def _c_out(self, sigma: Tensor) -> Tensor:
-        """Output scaling."""
-        return sigma * self.sigma_data / (sigma**2 + self.sigma_data**2).sqrt()
+        """Output scaling; equals 0 at sigma_min."""
+        return (sigma - self.sigma_min) * self.sigma_data / (sigma**2 + self.sigma_data**2).sqrt()
 
     def _c_in(self, sigma: Tensor) -> Tensor:
         """Input scaling."""
         return 1 / (sigma**2 + self.sigma_data**2).sqrt()
 
+    @staticmethod
+    def _bcast(v: Tensor, x: Tensor) -> Tensor:
+        """Reshape per-sample ``v`` [B] to broadcast against ``x`` [B, ...]."""
+        return v.view(-1, *([1] * (x.dim() - 1)))
+
     def _add_noise(self, x: Tensor, sigma: Tensor) -> Tensor:
         """Add Gaussian noise to continuous data."""
-        noise = torch.randn_like(x.float()) * sigma.view(-1, *([1] * (x.dim() - 1)))
-        return x.float() + noise
+        return x.float() + torch.randn_like(x.float()) * self._bcast(sigma, x)
+
+    def _sigma_to_timestep(self, sigma: Tensor) -> Tensor:
+        """Map a noise level to a D3PM timestep (linear in sigma / sigma_max)."""
+        t = (sigma / self.sigma_max * self.diffusion.num_timesteps).long()
+        return t.clamp(0, self.diffusion.num_timesteps - 1)
 
     def _consistency_function(
         self,
@@ -279,200 +242,104 @@ class ConsistencyTrainer:
         sigma: Tensor,
         t: Tensor | None = None,
     ) -> Tensor:
-        """Apply consistency model with proper scaling.
+        """Consistency function f(x, sigma).
 
-        For discrete models, this returns token predictions.
-        For continuous models, it returns denoised samples.
+        Continuous: c_skip * x + c_out * model(c_in * x, t), so f(x, sigma_min) = x.
+        Discrete (``diffusion`` set): the model's x_0 logits [B, L, C].
         """
         if self.diffusion is not None:
-            # Discrete model: use timestep-based interface
             if t is None:
-                # Convert sigma to timestep
-                t = (
-                    (sigma / self.sigma_max * self.diffusion.num_timesteps)
-                    .long()
-                    .clamp(0, self.diffusion.num_timesteps - 1)
-                )
-            logits = model(x=x, t=t)
-            return logits.argmax(dim=-1)
-        else:
-            # Continuous model with preconditioning
-            c_skip = self._c_skip(sigma)
-            c_out = self._c_out(sigma)
-            c_in = self._c_in(sigma)
+                t = self._sigma_to_timestep(sigma)
+            return model(x=x, t=t)
 
-            # Scale input and get model output
-            if t is None:
-                t = sigma
-            model_out = model(x=x * c_in.view(-1, 1, 1), t=t)
+        if t is None:
+            t = sigma
+        model_out = model(x=x * self._bcast(self._c_in(sigma), x), t=t)
+        return (
+            self._bcast(self._c_skip(sigma), x) * x + self._bcast(self._c_out(sigma), x) * model_out
+        )
 
-            # Apply preconditioning
-            return c_skip.view(-1, 1, 1) * x + c_out.view(-1, 1, 1) * model_out
+    def _sample_adjacent_sigmas(self, batch_size: int) -> tuple[int, Tensor, Tensor]:
+        """Current N and a pair of adjacent noise levels sigma_{i+1} > sigma_i per sample."""
+        n = self.discretization_schedule(self.global_step)
+        sigmas = self._get_sigma_schedule(n)
+        idx = torch.randint(1, n, (batch_size,), device=self.accelerator.device)
+        return n, sigmas[idx], sigmas[idx - 1]
+
+    def _consistency_loss(self, pred: Tensor, target: Tensor) -> Tensor:
+        if self.diffusion is not None:
+            return F.cross_entropy(pred.reshape(-1, pred.shape[-1]), target.argmax(-1).reshape(-1))
+        return pseudo_huber_loss(pred, target, c=self.huber_c)
+
+    def _optimizer_step(self, loss: Tensor, n: int) -> dict[str, float]:
+        self.accelerator.backward(loss)
+        if self.accelerator.sync_gradients:
+            self.accelerator.clip_grad_norm_(self.student.parameters(), self.config.grad_clip)
+        self.optimizer.step()
+        self.optimizer.zero_grad()
+
+        ema_decay = self.ema_schedule(self.global_step)
+        self.ema.decay = ema_decay
+        self.ema.update()
+        return {"loss": loss.item(), "n": n, "ema_decay": ema_decay}
 
     def train_step_distillation(
         self,
         batch: Tensor,
     ) -> dict[str, float]:
-        """One step of consistency distillation.
+        """One consistency-distillation step.
 
-        Uses teacher to generate targets for student.
+        x_{i+1} ~ data + sigma_{i+1} noise; the frozen teacher takes one Euler step
+        to sigma_i; the loss matches f_student(x_{i+1}, sigma_{i+1}) to the EMA
+        target f_ema(x_i, sigma_i). Continuous teachers must predict the noise eps
+        (so dx/dsigma = eps). For discrete models the teacher step is approximated by
+        the teacher's argmax x_0 prediction.
         """
-        device = self.accelerator.device
-        batch_size = batch.shape[0]
+        n, sigma, sigma_prev = self._sample_adjacent_sigmas(batch.shape[0])
 
-        # Get current discretization
-        n = self.discretization_schedule(self.global_step)
-        sigmas = self._get_sigma_schedule(n)
-
-        # Sample timestep index
-        idx = torch.randint(1, n, (batch_size,), device=device)
-        sigma = sigmas[idx]
-        sigma_prev = sigmas[idx - 1]
-
-        # Add noise
         if self.diffusion is not None:
-            # Discrete: use diffusion forward process
-            t = (
-                (sigma / self.sigma_max * self.diffusion.num_timesteps)
-                .long()
-                .clamp(0, self.diffusion.num_timesteps - 1)
-            )
-            t_prev = (
-                (sigma_prev / self.sigma_max * self.diffusion.num_timesteps)
-                .long()
-                .clamp(0, self.diffusion.num_timesteps - 1)
-            )
+            t, t_prev = self._sigma_to_timestep(sigma), self._sigma_to_timestep(sigma_prev)
             x_t = self.diffusion.q_sample(batch, t)
         else:
             x_t = self._add_noise(batch, sigma)
-            t = sigma
-            t_prev = sigma_prev
+            t, t_prev = sigma, sigma_prev
 
-        # Teacher prediction (one step of DDIM/DPM)
         with torch.no_grad():
             if self.diffusion is not None:
-                # For discrete, get teacher's denoised prediction
-                teacher_logits = self.teacher(x=x_t, t=t)
-                x_teacher = teacher_logits.argmax(dim=-1)
+                x_teacher = self.teacher(x=x_t, t=t).argmax(dim=-1)
             else:
-                # For continuous, use teacher for denoising step
-                teacher_out = self.teacher(x=x_t, t=t)
-                # Simple denoising step
-                x_teacher = x_t - sigma.view(-1, 1, 1) * teacher_out
-
-            # Target: student consistency function at (x_teacher, sigma_prev)
+                eps = self.teacher(x=x_t, t=t)
+                x_teacher = x_t + self._bcast(sigma_prev - sigma, x_t) * eps
             with self.ema.average_parameters():
                 target = self._consistency_function(self.student, x_teacher, sigma_prev, t_prev)
 
-        # Student prediction
         pred = self._consistency_function(self.student, x_t, sigma, t)
-
-        # Consistency loss
-        if self.diffusion is not None:
-            # Cross-entropy for discrete
-            loss = F.cross_entropy(
-                pred.view(-1, self.diffusion.effective_num_classes) if pred.dim() > 2 else pred,
-                target.view(-1),
-            )
-        else:
-            loss = pseudo_huber_loss(pred, target, c=self.huber_c)
-
-        # Backward
-        self.accelerator.backward(loss)
-
-        if self.accelerator.sync_gradients:
-            self.accelerator.clip_grad_norm_(self.student.parameters(), self.config.grad_clip)
-
-        self.optimizer.step()
-        self.optimizer.zero_grad()
-
-        # Update EMA with scheduled decay
-        ema_decay = self.ema_schedule(self.global_step)
-        self.ema.decay = ema_decay
-        self.ema.update()
-
-        return {
-            "loss": loss.item(),
-            "n": n,
-            "ema_decay": ema_decay,
-        }
+        return self._optimizer_step(self._consistency_loss(pred, target), n)
 
     def train_step_training(
         self,
         batch: Tensor,
     ) -> dict[str, float]:
-        """One step of consistency training (no teacher).
+        """One consistency-training step (no teacher): the same noise draw at two
+        adjacent levels; f_student(x + sigma_{i+1} z) is matched to the EMA target
+        f_ema(x + sigma_i z)."""
+        n, sigma, sigma_prev = self._sample_adjacent_sigmas(batch.shape[0])
 
-        Uses self-consistency constraint.
-        """
-        device = self.accelerator.device
-        batch_size = batch.shape[0]
-
-        # Get current discretization
-        n = self.discretization_schedule(self.global_step)
-        sigmas = self._get_sigma_schedule(n)
-
-        # Sample timestep index
-        idx = torch.randint(1, n, (batch_size,), device=device)
-        sigma = sigmas[idx]
-        sigma_prev = sigmas[idx - 1]
-
-        # Add noise
         if self.diffusion is not None:
-            t = (
-                (sigma / self.sigma_max * self.diffusion.num_timesteps)
-                .long()
-                .clamp(0, self.diffusion.num_timesteps - 1)
-            )
-            t_prev = (
-                (sigma_prev / self.sigma_max * self.diffusion.num_timesteps)
-                .long()
-                .clamp(0, self.diffusion.num_timesteps - 1)
-            )
+            t, t_prev = self._sigma_to_timestep(sigma), self._sigma_to_timestep(sigma_prev)
             x_t = self.diffusion.q_sample(batch, t)
             x_t_prev = self.diffusion.q_sample(batch, t_prev)
         else:
             noise = torch.randn_like(batch.float())
-            x_t = batch.float() + sigma.view(-1, 1, 1) * noise
-            x_t_prev = batch.float() + sigma_prev.view(-1, 1, 1) * noise
-            t = sigma
-            t_prev = sigma_prev
+            x_t = batch.float() + self._bcast(sigma, batch) * noise
+            x_t_prev = batch.float() + self._bcast(sigma_prev, batch) * noise
+            t, t_prev = sigma, sigma_prev
 
-        # Target: EMA model at (x_t_prev, sigma_prev)
         with torch.no_grad(), self.ema.average_parameters():
             target = self._consistency_function(self.student, x_t_prev, sigma_prev, t_prev)
 
-        # Student prediction at (x_t, sigma)
         pred = self._consistency_function(self.student, x_t, sigma, t)
-
-        # Self-consistency loss
-        if self.diffusion is not None:
-            loss = F.cross_entropy(
-                pred.view(-1, self.diffusion.effective_num_classes) if pred.dim() > 2 else pred,
-                target.view(-1),
-            )
-        else:
-            loss = pseudo_huber_loss(pred, target, c=self.huber_c)
-
-        # Backward
-        self.accelerator.backward(loss)
-
-        if self.accelerator.sync_gradients:
-            self.accelerator.clip_grad_norm_(self.student.parameters(), self.config.grad_clip)
-
-        self.optimizer.step()
-        self.optimizer.zero_grad()
-
-        # Update EMA
-        ema_decay = self.ema_schedule(self.global_step)
-        self.ema.decay = ema_decay
-        self.ema.update()
-
-        return {
-            "loss": loss.item(),
-            "n": n,
-            "ema_decay": ema_decay,
-        }
+        return self._optimizer_step(self._consistency_loss(pred, target), n)
 
     def train(
         self,

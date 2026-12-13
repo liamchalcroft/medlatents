@@ -127,25 +127,13 @@ class RasterScan:
         Returns:
             spatial: [batch, channels, D, H, W] or [batch, D, H, W]
         """
-        if sequence.dim() == 3:
-            batch, channels, seq_len = sequence.shape
-            spatial = sequence.view(batch, channels, depth, height, width)
-        else:
-            batch, seq_len = sequence.shape
-            spatial = sequence.view(batch, depth, height, width)
-
-        # Reverse permutation
+        # The sequence was flattened from the permuted volume, so un-flatten to that
+        # layout first and then invert the permutation of the last three axes.
+        dims = {"D": depth, "H": height, "W": width}
+        scan_shape = tuple(dims[axis] for axis in order)
+        spatial = sequence.reshape(*sequence.shape[:-1], *scan_shape)
         if order == "WHD":
-            spatial = (
-                spatial.permute(0, 1, 4, 3, 2)
-                if spatial.dim() == 5
-                else spatial.permute(0, 3, 2, 1)
-            )
+            spatial = spatial.permute(*range(spatial.dim() - 3), -1, -2, -3)
         elif order == "HWD":
-            spatial = (
-                spatial.permute(0, 1, 4, 2, 3)
-                if spatial.dim() == 5
-                else spatial.permute(0, 3, 1, 2)
-            )
-
+            spatial = spatial.permute(*range(spatial.dim() - 3), -1, -3, -2)
         return spatial

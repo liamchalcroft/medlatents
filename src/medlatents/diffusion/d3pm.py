@@ -18,13 +18,6 @@ from ..utils.numerics import EPS_PROB
 from .schedules import compute_transition_matrices, get_beta_schedule
 
 
-def _get_torch_compile() -> Callable | None:
-    """Get torch.compile if available (PyTorch 2.0+), else return None."""
-    if hasattr(torch, "compile"):
-        return torch.compile
-    return None
-
-
 class D3PM:
     """
     Discrete Denoising Diffusion Probabilistic Model.
@@ -102,71 +95,16 @@ class D3PM:
         fullgraph: bool = False,
         dynamic: bool = True,
     ) -> bool:
+        """Compile the matrix-based reverse step with ``torch.compile``.
+
+        Absorbing transitions use a cheap closed-form step and are not compiled.
+        Returns True if a compiled step is now in use.
         """
-        Compile the sampling step using torch.compile for faster inference.
-
-        Requires PyTorch 2.0+. On older versions, this is a no-op.
-
-        Args:
-            mode: Compilation mode. Options:
-                - "default": Good balance of compile time and runtime
-                - "reduce-overhead": Minimize overhead, best for small models
-                - "max-autotune": Maximum optimization, longer compile time
-            fullgraph: If True, require the entire function to be captured as a single graph
-            dynamic: If True, enable dynamic shape support (recommended for variable batch/seq)
-
-        Returns:
-            True if compilation was successful, False if torch.compile unavailable
-        """
-        torch_compile = _get_torch_compile()
-        if torch_compile is None:
+        if self._matrix_free:
             return False
-
-        # Create a compiled version of the inner sampling computation
-        @torch_compile(mode=mode, fullgraph=fullgraph, dynamic=dynamic)
-        def _compiled_step(
-            logits: torch.Tensor,
-            x_t: torch.Tensor,
-            Q_t: torch.Tensor,
-            Q_bar_t_minus_1: torch.Tensor,
-            temperature: float,
-            effective_num_classes: int,
-        ) -> torch.Tensor:
-            """Compiled inner loop of p_sample - the heavy computation."""
-            batch_size, seq_len = x_t.shape
-
-            # Predict clean tokens distribution
-            logits = logits / temperature
-            p_x0 = F.softmax(logits, dim=-1)  # [B, L, C]
-
-            # Vectorized marginalization over all x_0 values
-            Q_t_expanded = Q_t.unsqueeze(1).expand(-1, seq_len, -1, -1)  # [B, L, C, C]
-            x_t_indices = x_t.view(batch_size, seq_len, 1, 1).expand(
-                -1, -1, effective_num_classes, 1
-            )
-            q_t_given_tm1 = torch.gather(Q_t_expanded, dim=3, index=x_t_indices).squeeze(-1)
-
-            # Compute unnormalized posterior
-            unnorm_posterior = q_t_given_tm1.unsqueeze(2) * Q_bar_t_minus_1.unsqueeze(1)
-
-            # Normalize over x_{t-1} for each x_0
-            Z = unnorm_posterior.sum(dim=-1, keepdim=True).clamp_min(EPS_PROB)
-            q_posterior_all = unnorm_posterior / Z
-
-            # Marginalize
-            p_tm1 = torch.einsum("bli,blij->blj", p_x0, q_posterior_all)
-
-            # Apply temperature scaling if needed
-            if temperature != 1.0:
-                p_tm1 = p_tm1.clamp_min(EPS_PROB).pow(1.0 / temperature)
-                p_tm1 = p_tm1 / p_tm1.sum(dim=-1, keepdim=True).clamp_min(EPS_PROB)
-
-            # Sample from the marginalized distribution
-            p_tm1_flat = p_tm1.reshape(-1, effective_num_classes)
-            x_tm1 = torch.multinomial(p_tm1_flat.clamp_min(EPS_PROB), num_samples=1).squeeze(-1)
-            return x_tm1.view(batch_size, seq_len)
-
-        self._compiled_p_sample_step = _compiled_step
+        self._compiled_p_sample_step = torch.compile(
+            self._p_sample_step, mode=mode, fullgraph=fullgraph, dynamic=dynamic
+        )
         return True
 
     def _validate_model_vocab(self, model: nn.Module) -> None:
@@ -344,42 +282,65 @@ class D3PM:
         temperature: float = 1.0,
         **model_kwargs,
     ) -> Int[torch.Tensor, "batch seq"]:
-        """
-        Sample from p(x_{t-1} | x_t) - the learned reverse process.
+        """Sample x_{t-1} ~ p(x_{t-1} | x_t) = sum_x0 p(x0 | x_t) q(x_{t-1} | x_t, x0).
 
-        Uses vectorized marginalization over all x_0 values simultaneously.
-        If compile_sampling() was called, uses the compiled computation graph.
-
-        Args:
-            model: Denoising model that predicts p(x_0 | x_t) or p(x_{t-1} | x_t)
-            x_t: Noisy data at timestep t
-            t: Timesteps
-            temperature: Sampling temperature
-            **model_kwargs: Additional arguments for model
-
-        Returns:
-            x_{t-1}: Sample at timestep t-1
+        ``model(x=x_t, t=t)`` returns logits of p(x0 | x_t); ``temperature`` scales them.
         """
         self._validate_model_vocab(model)
-
-        # Get model logits
         logits = model(x=x_t, t=t, **model_kwargs)  # [B, L, C]
 
         if self._matrix_free:
             return self._p_sample_step_absorbing(logits, x_t, t, temperature)
 
-        # Get transition matrices for this timestep
-        Q_t = self.Q_t[t]  # [B, C, C] - single step transitions
-        Q_bar_t_minus_1 = self.Q_bar_t_minus_1[t]  # [B, C, C] - cumulative transitions
+        step = self._compiled_p_sample_step or self._p_sample_step
+        return step(logits, x_t, self.Q_t[t], self.Q_bar_t_minus_1[t], temperature)
 
-        # Use compiled step if available
-        if self._compiled_p_sample_step is not None:
-            return self._compiled_p_sample_step(
-                logits, x_t, Q_t, Q_bar_t_minus_1, temperature, self.effective_num_classes
-            )
+    def _p_tm1_probs_matrix(
+        self,
+        logits: torch.Tensor,
+        x_t: torch.Tensor,
+        Q_t: torch.Tensor,
+        Q_bar_t_minus_1: torch.Tensor,
+    ) -> torch.Tensor:
+        """p(x_{t-1} | x_t) for general transition matrices. O(B·L·C²) memory."""
+        batch_size, seq_len = x_t.shape
+        p_x0 = F.softmax(logits, dim=-1)  # [B, L, C]
 
-        # Fallback to uncompiled implementation
-        return self._p_sample_step(logits, x_t, Q_t, Q_bar_t_minus_1, temperature)
+        # q(x_t | x_{t-1}=j) for the observed x_t: column x_t of Q_t, Q_t[b, j, k] = P(k | j).
+        index = x_t.view(batch_size, seq_len, 1, 1).expand(-1, -1, self.effective_num_classes, 1)
+        q_t_given_tm1 = torch.gather(
+            Q_t.unsqueeze(1).expand(-1, seq_len, -1, -1), dim=3, index=index
+        ).squeeze(-1)  # [B, L, C_tm1]
+
+        # q(x_{t-1}=j | x_t, x0=i) ∝ q(x_t | x_{t-1}=j) q(x_{t-1}=j | x0=i), normalised over j.
+        unnorm = q_t_given_tm1.unsqueeze(2) * Q_bar_t_minus_1.unsqueeze(1)  # [B, L, C_x0, C_tm1]
+        q_posterior_all = unnorm / unnorm.sum(dim=-1, keepdim=True).clamp_min(EPS_PROB)
+        return torch.einsum("bli,blij->blj", p_x0, q_posterior_all)
+
+    def _p_tm1_probs_absorbing(
+        self, logits: torch.Tensor, x_t: torch.Tensor, t: torch.Tensor
+    ) -> torch.Tensor:
+        """p(x_{t-1} | x_t) for absorbing transitions. O(B·L·K) memory.
+
+        Unmasked tokens stay. A masked token unmasks to j with probability
+        p(x0=j | x_t) β_t ᾱ_{t-1} / (1 - ᾱ_t) and stays masked with probability
+        (1 - ᾱ_{t-1}) / (1 - ᾱ_t). The model's mask-token logit is ignored.
+        """
+        beta_t = self.betas[t][:, None, None]
+        alpha_bar_t = self.alphas_cumprod[t][:, None, None]
+        alpha_bar_tm1 = self.alphas_cumprod_prev[t][:, None, None]
+
+        logits = logits.clone()
+        logits[..., self.mask_token] = float("-inf")
+        p_x0 = F.softmax(logits, dim=-1)
+
+        denom = (1 - alpha_bar_t).clamp_min(EPS_PROB)
+        p_masked = p_x0 * (beta_t * alpha_bar_tm1 / denom)
+        p_masked[..., self.mask_token] = ((1 - alpha_bar_tm1) / denom).squeeze(-1)
+
+        x_t_onehot = F.one_hot(x_t, self.effective_num_classes).to(p_masked.dtype)
+        is_masked = (x_t == self.mask_token).unsqueeze(-1)
+        return torch.where(is_masked, p_masked, x_t_onehot)
 
     def _p_sample_step(
         self,
@@ -389,45 +350,11 @@ class D3PM:
         Q_bar_t_minus_1: torch.Tensor,
         temperature: float,
     ) -> torch.Tensor:
-        """Inner computation for p_sample - can be compiled via compile_sampling()."""
-        batch_size, seq_len = x_t.shape
-
-        # Predict clean tokens distribution
-        logits = logits / temperature
-        p_x0 = F.softmax(logits, dim=-1)  # [B, L, C]
-
-        # Vectorized marginalization over all x_0 values
-        # p(x_{t-1}=j | x_t) = sum_i p(x_0=i | x_t) * q(x_{t-1}=j | x_t, x_0=i)
-        # where q(x_{t-1}=j | x_t, x_0=i) ∝ q(x_t | x_{t-1}=j) * q(x_{t-1}=j | x_0=i)
-
-        # q(x_t | x_{t-1}=j) for observed x_t: extract column x_t from Q_t
-        # Q_t[b, j, k] = P(x_t=k | x_{t-1}=j), we want Q_t[b, :, x_t[b,l]] for each l
-        Q_t_expanded = Q_t.unsqueeze(1).expand(-1, seq_len, -1, -1)  # [B, L, C, C]
-        x_t_indices = x_t.view(batch_size, seq_len, 1, 1).expand(
-            -1, -1, self.effective_num_classes, 1
+        p_tm1 = self._p_tm1_probs_matrix(logits / temperature, x_t, Q_t, Q_bar_t_minus_1)
+        x_tm1 = torch.multinomial(
+            p_tm1.reshape(-1, self.effective_num_classes).clamp_min(EPS_PROB), num_samples=1
         )
-        q_t_given_tm1 = torch.gather(Q_t_expanded, dim=3, index=x_t_indices).squeeze(
-            -1
-        )  # [B, L, C]
-
-        # Compute unnormalized posterior for all x_0 and x_{t-1} combinations:
-        # unnorm[i, j] = q(x_t | x_{t-1}=j) * q(x_{t-1}=j | x_0=i)
-        # Shape: [B, L, C_x0, C_tm1]
-        unnorm_posterior = q_t_given_tm1.unsqueeze(2) * Q_bar_t_minus_1.unsqueeze(1)  # [B, L, C, C]
-
-        # Normalize over x_{t-1} for each x_0
-        Z = unnorm_posterior.sum(dim=-1, keepdim=True).clamp_min(EPS_PROB)  # [B, L, C, 1]
-        q_posterior_all = unnorm_posterior / Z  # [B, L, C_x0, C_tm1]
-
-        # Marginalize: p(x_{t-1}=j) = sum_i p(x_0=i) * q(x_{t-1}=j | x_t, x_0=i)
-        # = einsum('bli,blij->blj', p_x0, q_posterior_all)
-        p_tm1 = torch.einsum("bli,blij->blj", p_x0, q_posterior_all)
-
-        # Sample from the marginalized distribution
-        # (temperature already applied to logits before softmax — do NOT apply again)
-        p_tm1_flat = p_tm1.reshape(-1, self.effective_num_classes)
-        x_tm1 = torch.multinomial(p_tm1_flat.clamp_min(EPS_PROB), num_samples=1).squeeze(-1)
-        return x_tm1.view(batch_size, seq_len)
+        return x_tm1.view_as(x_t)
 
     def _p_sample_step_absorbing(
         self,
@@ -436,48 +363,30 @@ class D3PM:
         t: torch.Tensor,
         temperature: float,
     ) -> torch.Tensor:
-        """Reverse sampling step for absorbing transitions (matrix-free).
+        p_tm1 = self._p_tm1_probs_absorbing(logits / temperature, x_t, t)
+        x_tm1 = torch.multinomial(
+            p_tm1.reshape(-1, self.effective_num_classes).clamp_min(EPS_PROB), num_samples=1
+        ).view_as(x_t)
+        return torch.where(x_t == self.mask_token, x_tm1, x_t)
 
-        For unmasked positions x_{t-1} = x_t deterministically.
-        For masked positions:
-          p(x_{t-1}=j | x_t=MASK) = p(x_0=j) · β_t·ᾱ_{t-1} / (1-ᾱ_t)  for j < K
-          p(x_{t-1}=MASK | x_t=MASK) = (1-ᾱ_{t-1}) / (1-ᾱ_t)
+    def _vb_term(
+        self,
+        logits: torch.Tensor,
+        x_0: torch.Tensor,
+        x_t: torch.Tensor,
+        t: torch.Tensor,
+    ) -> torch.Tensor:
+        """Mean per-token KL(q(x_{t-1} | x_t, x0) || p(x_{t-1} | x_t)).
 
-        Memory: O(B·L·K) instead of O(B·L·K²).
+        At t=0 (Q̄_{-1} = I) this reduces to -log p(x0 | x_1), the D3PM decoder term.
         """
-        B, L = x_t.shape
-
-        beta_t = self.betas[t][:, None]  # [B, 1]
-        alpha_bar_t = self.alphas_cumprod[t][:, None]  # [B, 1]
-        alpha_bar_tm1 = self.alphas_cumprod_prev[t][:, None]  # [B, 1]
-
-        is_masked = x_t == self.mask_token  # [B, L]
-
-        # p(x_0 | x_t) from model
-        p_x0 = F.softmax(logits / temperature, dim=-1)  # [B, L, C]
-
-        # Build p(x_{t-1} | x_t=MASK): scale non-mask probs, set mask prob
-        denom = (1 - alpha_bar_t).clamp_min(EPS_PROB)  # [B, 1]
-        coeff = beta_t * alpha_bar_tm1 / denom  # [B, 1]
-        p_tm1 = p_x0 * coeff.unsqueeze(-1)  # [B, L, C]
-        p_tm1[:, :, self.mask_token] = ((1 - alpha_bar_tm1) / denom).expand(B, L)
-
-        # Normalize
-        # (temperature already applied to logits before softmax — do NOT apply again)
-        p_tm1 = p_tm1 / p_tm1.sum(dim=-1, keepdim=True).clamp_min(EPS_PROB)
-
-        # Sample
-        x_tm1_sampled = (
-            torch.multinomial(
-                p_tm1.reshape(-1, self.effective_num_classes).clamp_min(EPS_PROB),
-                num_samples=1,
-            )
-            .squeeze(-1)
-            .view(B, L)
-        )
-
-        # Unmasked positions keep their value
-        return torch.where(is_masked, x_tm1_sampled, x_t)
+        q = self.q_posterior(x_0, x_t, t)
+        if self._matrix_free:
+            p = self._p_tm1_probs_absorbing(logits, x_t, t)
+        else:
+            p = self._p_tm1_probs_matrix(logits, x_t, self.Q_t[t], self.Q_bar_t_minus_1[t])
+        kl = q * (q.clamp_min(EPS_PROB).log() - p.clamp_min(EPS_PROB).log())
+        return kl.sum(dim=-1).mean()
 
     def compute_loss(
         self,
@@ -487,58 +396,31 @@ class D3PM:
         loss_type: Literal["vb", "hybrid", "cross_entropy"] = "hybrid",
         **model_kwargs,
     ) -> torch.Tensor:
-        """
-        Compute training loss.
+        """Training loss, averaged over tokens.
 
-        Args:
-            model: Denoising model
-            x_0: Clean data
-            t: Timesteps (randomly sampled if None)
-            loss_type: Type of loss to compute
-            **model_kwargs: Additional model arguments
-
-        Returns:
-            loss: Scalar loss
+        - ``cross_entropy``: -log p(x0 | x_t).
+        - ``vb``: KL(q(x_{t-1} | x_t, x0) || p(x_{t-1} | x_t)) (the L_{t-1} terms of the ELBO).
+        - ``hybrid``: ``cross_entropy + hybrid_loss_coeff * vb``. Note that this weights the
+          VB term, whereas D3PM's L_λ = L_vb + λ·CE weights the cross-entropy.
         """
         self._validate_model_vocab(model)
         batch_size = x_0.shape[0]
-
-        # Sample timesteps
         if t is None:
             t = torch.randint(0, self.num_timesteps, (batch_size,), device=x_0.device)
 
-        # Sample x_t
         x_t = self.q_sample(x_0, t)
-
-        # Get model prediction
         logits = model(x=x_t, t=t, **model_kwargs)  # [B, L, C]
 
         if loss_type == "cross_entropy":
-            # Simple cross-entropy loss predicting x_0
-            loss = F.cross_entropy(logits.reshape(-1, self.effective_num_classes), x_0.reshape(-1))
-
-        elif loss_type == "vb":
-            # Variational bound: KL(q(x_{t-1}|x_t,x_0) || p(x_{t-1}|x_t))
-            q_posterior = self.q_posterior(x_0, x_t, t)  # [B, L, C]
-            loss = F.kl_div(F.log_softmax(logits, dim=-1), q_posterior, reduction="batchmean")
-
-        elif loss_type == "hybrid":
-            # Hybrid loss: weighted combination of VB and simple prediction
-            # Cross-entropy component
+            return F.cross_entropy(logits.reshape(-1, self.effective_num_classes), x_0.reshape(-1))
+        if loss_type == "vb":
+            return self._vb_term(logits, x_0, x_t, t)
+        if loss_type == "hybrid":
             ce_loss = F.cross_entropy(
                 logits.reshape(-1, self.effective_num_classes), x_0.reshape(-1)
             )
-
-            # VB component (simplified)
-            q_posterior = self.q_posterior(x_0, x_t, t)
-            vb_loss = F.kl_div(F.log_softmax(logits, dim=-1), q_posterior, reduction="batchmean")
-
-            loss = ce_loss + self.hybrid_loss_coeff * vb_loss
-
-        else:
-            raise ValueError(f"Unknown loss type: {loss_type}")
-
-        return loss
+            return ce_loss + self.hybrid_loss_coeff * self._vb_term(logits, x_0, x_t, t)
+        raise ValueError(f"Unknown loss type: {loss_type}")
 
     @torch.no_grad()
     def sample(
@@ -585,19 +467,14 @@ class D3PM:
 
 
 class D3PMKLASS:
-    """
-    KL-Adaptive Stability Sampling (KLASS) for D3PM/discrete diffusion.
+    """D3PM sampling with KL-based early stopping.
 
-    Dynamically stops sampling when predictions stabilize, rather than using
-    all timesteps. Can significantly speed up inference.
+    Runs the D3PM reverse chain and stops once the mean KL between consecutive
+    p(x0 | x_t) predictions stays below ``kl_threshold`` for ``window_size`` steps
+    (after at least ``min_steps`` steps). On stopping, the remaining noisy/masked
+    tokens are set to the argmax of the current prediction.
 
-    Reference: "KL-Guided Fast Inference in Masked Diffusion Models" (arXiv:2511.05664)
-
-    Args:
-        d3pm: Base D3PM instance
-        kl_threshold: Stop when KL divergence falls below this threshold
-        min_steps: Minimum number of steps before early stopping
-        window_size: Number of steps to average KL over
+    Inspired by "KL-Guided Fast Inference in Masked Diffusion Models" (arXiv:2511.05664).
     """
 
     def __init__(
@@ -611,7 +488,6 @@ class D3PMKLASS:
         self.kl_threshold = kl_threshold
         self.min_steps = min_steps
         self.window_size = window_size
-        # Store KL history as tensors to avoid GPU->CPU sync in hot loop
         self._kl_history_tensors: list[torch.Tensor] = []
 
     def reset(self) -> None:
@@ -619,39 +495,28 @@ class D3PMKLASS:
         self._kl_history_tensors = []
 
     def should_stop(self, step: int, max_steps: int, kl_divergence: torch.Tensor) -> bool:
-        """
-        Determine if generation should stop based on KL divergence.
+        """Whether the windowed mean KL has dropped below the threshold.
 
-        Uses tensor operations to avoid GPU->CPU sync in the hot sampling loop.
-
-        Args:
-            step: Current step number (from 0, counting down)
-            max_steps: Maximum number of steps
-            kl_divergence: KL divergence tensor (scalar) between consecutive predictions
-
-        Returns:
-            True if generation should stop, False otherwise
+        ``step`` is the current timestep index (counting down from ``max_steps - 1``).
         """
         steps_taken = max_steps - step
         if steps_taken < self.min_steps:
             return False
 
         self._kl_history_tensors.append(kl_divergence)
+        self._kl_history_tensors = self._kl_history_tensors[-self.window_size :]
+        if len(self._kl_history_tensors) < self.window_size:
+            return False
+        return bool(torch.stack(self._kl_history_tensors).mean() < self.kl_threshold)
 
-        # Trim history to avoid memory growth (keep only what's needed for window)
-        if len(self._kl_history_tensors) > self.window_size * 2:
-            self._kl_history_tensors = self._kl_history_tensors[-self.window_size :]
-
-        # Average over window using tensor operations (no .item() sync)
-        if len(self._kl_history_tensors) >= self.window_size:
-            # Stack recent tensors and compute mean on GPU
-            recent_kl = torch.stack(self._kl_history_tensors[-self.window_size :])
-            avg_kl = recent_kl.mean()
-            # Tensor comparison - only syncs when Python needs the bool result
-            if avg_kl < self.kl_threshold:
-                return True
-
-        return step == 0
+    def _finalize(self, x_t: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+        """Replace still-noisy tokens with the argmax of p(x0 | x_t)."""
+        d3pm = self.d3pm
+        if d3pm.transition_type == "absorbing":
+            logits = logits.clone()
+            logits[..., d3pm.mask_token] = float("-inf")
+            return torch.where(x_t == d3pm.mask_token, logits.argmax(-1), x_t)
+        return logits.argmax(-1)
 
     @torch.no_grad()
     def sample(
@@ -661,97 +526,70 @@ class D3PMKLASS:
         temperature: float = 1.0,
         **model_kwargs,
     ) -> tuple[torch.Tensor, dict]:
-        """
-        Generate samples with KL-guided early stopping.
+        """Generate samples; returns ``(x_0, metrics)``.
 
-        Args:
-            model: Trained denoising model
-            shape: Shape of samples (batch_size, seq_len)
-            temperature: Sampling temperature
-            **model_kwargs: Additional model arguments
-
-        Returns:
-            x_0: Generated samples
-            metrics: Dict with generation statistics
+        ``metrics`` has ``steps_taken``, ``early_stopped``, ``final_kl`` and
+        ``kl_history`` (KL(current || previous prediction) per step).
         """
-        # Reset state for new sampling run
         self.reset()
-
+        d3pm = self.d3pm
+        d3pm._validate_model_vocab(model)
         batch_size, seq_len = shape
-        device = self.d3pm.device
-        max_steps = self.d3pm.num_timesteps
+        device = d3pm.device
+        max_steps = d3pm.num_timesteps
 
         metrics: dict = {
-            "steps_taken": 0,
+            "steps_taken": max_steps,
             "final_kl": 0.0,
             "kl_history": [],
             "early_stopped": False,
         }
+        kl_tensors: list[torch.Tensor] = []
 
-        # Ensure model is in eval mode during sampling
         was_training = model.training
         model.eval()
-
-        # Track KL tensors for deferred .item() conversion (avoids GPU->CPU sync in loop)
-        kl_tensors: list[torch.Tensor] = []
-        final_kl_tensor: torch.Tensor | None = None
-
         try:
-            # Start from pure noise
-            if self.d3pm.transition_type == "absorbing":
-                # mask_token is guaranteed set when transition_type == absorbing
-                mask_token: int = self.d3pm.mask_token  # type: ignore[assignment]
-                x_t = torch.full((batch_size, seq_len), mask_token, dtype=torch.long, device=device)
+            if d3pm.transition_type == "absorbing":
+                x_t = torch.full(
+                    (batch_size, seq_len), d3pm.mask_token, dtype=torch.long, device=device
+                )
             else:
-                x_t = torch.randint(0, self.d3pm.num_classes, (batch_size, seq_len), device=device)
+                x_t = torch.randint(0, d3pm.num_classes, (batch_size, seq_len), device=device)
 
-            # Previous predictions for KL computation
             prev_logits = None
-
-            # Reverse diffusion with early stopping
             for t_idx in reversed(range(max_steps)):
                 t = torch.full((batch_size,), t_idx, dtype=torch.long, device=device)
-
-                # Get current predictions
                 logits = model(x=x_t, t=t, **model_kwargs)
 
-                # Compute KL divergence if we have previous predictions
-                # Keep as tensor to avoid GPU->CPU sync in hot loop
-                kl_div: torch.Tensor
                 if prev_logits is not None:
-                    # KL(prev || curr) - measures how much predictions changed
-                    kl_div = F.kl_div(
-                        F.log_softmax(prev_logits, dim=-1),
-                        F.softmax(logits, dim=-1),
-                        reduction="batchmean",
+                    kl_div = (
+                        F.kl_div(
+                            F.log_softmax(prev_logits, dim=-1),
+                            F.log_softmax(logits, dim=-1),
+                            reduction="none",
+                            log_target=True,
+                        )
+                        .sum(-1)
+                        .mean()
                     )
+                    kl_tensors.append(kl_div)
+                    if t_idx > 0 and self.should_stop(t_idx, max_steps, kl_div):
+                        x_t = self._finalize(x_t, logits)
+                        metrics["early_stopped"] = True
+                        metrics["steps_taken"] = max_steps - t_idx
+                        break
+
+                if d3pm._matrix_free:
+                    x_t = d3pm._p_sample_step_absorbing(logits, x_t, t, temperature)
                 else:
-                    # Use tensor infinity to stay on device
-                    kl_div = torch.tensor(float("inf"), device=device)
-
-                # Check if we should stop (uses tensor comparison internally)
-                if self.should_stop(t_idx, max_steps, kl_div):
-                    metrics["early_stopped"] = True
-                    metrics["steps_taken"] = max_steps - t_idx
-                    final_kl_tensor = kl_div
-                    break
-
-                # Sample x_{t-1}
-                x_t = self.d3pm.p_sample(model, x_t, t, temperature=temperature, **model_kwargs)
-
-                # Store logits for next iteration
-                prev_logits = logits.detach().clone()
-                kl_tensors.append(kl_div)
-
-            if not metrics["early_stopped"]:
-                metrics["steps_taken"] = max_steps
+                    step = d3pm._compiled_p_sample_step or d3pm._p_sample_step
+                    x_t = step(logits, x_t, d3pm.Q_t[t], d3pm.Q_bar_t_minus_1[t], temperature)
+                prev_logits = logits
         finally:
             if was_training:
                 model.train()
 
-        # Convert KL history to Python floats AFTER loop completes (single sync point)
         metrics["kl_history"] = [kl.item() for kl in kl_tensors]
-        if final_kl_tensor is not None:
-            metrics["final_kl"] = final_kl_tensor.item()
-
+        if kl_tensors:
+            metrics["final_kl"] = metrics["kl_history"][-1]
         return x_t, metrics

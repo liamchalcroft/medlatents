@@ -2,50 +2,13 @@
 
 import pytest
 import torch
-import torch.nn as nn
+import torch.nn.functional as F
 
 from conftest import assert_valid_samples
 from medlatents.bayesian_flow import (
     BayesianFlowTransformer,
     BFN_models,
 )
-
-
-class SimpleBFNModel(nn.Module):
-    """Simple model for testing BFN."""
-
-    def __init__(self, num_classes: int, hidden_size: int = 64):
-        super().__init__()
-        self.embed = nn.Embedding(num_classes, hidden_size)
-        self.mlp = nn.Sequential(
-            nn.Linear(hidden_size + 1, hidden_size),  # +1 for time
-            nn.ReLU(),
-            nn.Linear(hidden_size, num_classes),
-        )
-        self.num_classes = num_classes
-
-    def forward(self, x, t, **kwargs):
-        """Forward pass with time conditioning."""
-        # x: [B, L] token indices
-        # t: [B] time values
-        B, L = x.shape
-        x_emb = self.embed(x)  # [B, L, H]
-        t_expanded = t.view(B, 1, 1).expand(B, L, 1)  # [B, L, 1]
-        x_cat = torch.cat([x_emb, t_expanded], dim=-1)  # [B, L, H+1]
-        logits = self.mlp(x_cat)  # [B, L, K]
-        return logits
-
-
-class RecordingBFNModel(SimpleBFNModel):
-    """Records last input tokens passed during forward calls."""
-
-    def __init__(self, num_classes: int, hidden_size: int = 64):
-        super().__init__(num_classes, hidden_size)
-        self.last_x = None
-
-    def forward(self, x, t, **kwargs):
-        self.last_x = x.detach().clone()
-        return super().forward(x, t, **kwargs)
 
 
 class TestBayesianFlowTransformer:
@@ -87,8 +50,8 @@ class TestBayesianFlowTransformer:
 
         assert alpha.shape == (batch_size,)
         assert (alpha >= 0).all()
-        # α(t) = β² · t
-        expected = (bfn.beta**2) * t
+        # alpha(t) = d/dt (beta t)^2 = 2 beta^2 t
+        expected = 2 * (bfn.beta**2) * t
         assert torch.allclose(alpha, expected)
 
     def test_get_accuracy_discrete(self, bfn):
@@ -334,30 +297,20 @@ class TestBayesianFlowMethods:
         prob_sums = probs.sum(dim=-1)
         assert torch.allclose(prob_sums, torch.ones_like(prob_sums), atol=1e-5)
 
-    def test_iterative_refinement(self, bfn, bfn_config):
-        """Test that iterative refinement improves predictions."""
-        batch_size = 1
-        seq_len = bfn_config["seq_length"]
-
-        # Create a simple target
-        x_target = torch.zeros((batch_size, seq_len), dtype=torch.long)
-
-        # Train model briefly
+    def test_training_on_constant_target_concentrates_samples(self):
+        torch.manual_seed(0)
+        bfn = _small_bfn(beta=2.0)
+        x_target = torch.full((8, 16), 3, dtype=torch.long)
         optimizer = torch.optim.Adam(bfn.parameters(), lr=1e-2)
-        for _ in range(10):
-            loss = bfn.continuous_time_loss(x_target, temperature=1.0)
+        for _ in range(30):
+            loss = bfn.continuous_time_loss(x_target)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
 
-        # Generate samples
-        samples = bfn.sample(
-            shape=(batch_size, seq_len),
-            num_steps=10,
-            temperature=0.1,  # Low temp for more deterministic
-        )
-
-        assert_valid_samples(samples, bfn.num_classes)
+        bfn.eval()
+        samples = bfn.sample(shape=(4, 16), num_steps=10)
+        assert (samples == 3).float().mean() > 0.9
 
     def test_different_beta_values(self):
         """Test BFN with different beta values."""
@@ -376,7 +329,7 @@ class TestBayesianFlowMethods:
             # Test accuracy scaling
             t = torch.tensor([0.5])
             alpha = bfn_model.get_accuracy(t, continuous_time=True)
-            expected = beta**2 * 0.5
+            expected = 2 * beta**2 * 0.5
             assert torch.allclose(alpha, torch.tensor([expected]))
 
 
@@ -429,34 +382,6 @@ class TestBFNDeterminism:
             "Different seeds should produce different samples"
         )
 
-    def test_sender_distribution_determinism(self, bfn):
-        """Test that sender distribution sampling is deterministic."""
-        x = torch.randint(0, bfn.base_vocab_size, (2, 16))
-        alpha = torch.tensor([0.5, 0.5])
-
-        torch.manual_seed(42)
-        y1 = bfn.sample_sender_distribution(x, alpha)
-
-        torch.manual_seed(42)
-        y2 = bfn.sample_sender_distribution(x, alpha)
-
-        assert torch.equal(y1, y2), "Sender distribution should be deterministic with same seed"
-
-    def test_receiver_distribution_determinism(self, bfn):
-        """Test that receiver distribution sampling is deterministic."""
-        bfn.eval()
-        x = torch.randint(0, bfn.base_vocab_size, (2, 16))
-        t = torch.tensor([0.5, 0.5])
-        alpha = bfn.get_accuracy(t, continuous_time=True)
-
-        torch.manual_seed(42)
-        y1 = bfn.sample_receiver_distribution(x, t, alpha)
-
-        torch.manual_seed(42)
-        y2 = bfn.sample_receiver_distribution(x, t, alpha)
-
-        assert torch.equal(y1, y2), "Receiver distribution should be deterministic with same seed"
-
     def test_loss_determinism(self, bfn):
         """Test that loss computation is deterministic with fixed seed."""
         x_0 = torch.randint(0, bfn.base_vocab_size, (4, 16))
@@ -468,3 +393,160 @@ class TestBFNDeterminism:
         loss2 = bfn.discrete_time_loss(x_0, temperature=1.0)
 
         assert torch.equal(loss1, loss2), "Loss should be deterministic with same seed"
+
+
+# ---------------------------------------------------------------------------
+# Regression tests against Graves et al. (2023), "Bayesian Flow Networks",
+# discrete-data case: beta(t) = beta_1 t^2, alpha(t) = 2 beta_1 t,
+# alpha_i = beta_1 (2i - 1) / n^2. Here beta_1 = model.beta ** 2.
+# ---------------------------------------------------------------------------
+
+
+def _small_bfn(**overrides):
+    cfg = {
+        "seq_length": 16,
+        "vocab_size": 16,
+        "hidden_size": 32,
+        "depth": 1,
+        "num_heads": 2,
+        "num_steps": 10,
+        "beta": 1.0,
+        "allow_dynamic_seq_length": False,
+        "gradient_checkpointing": False,
+    }
+    cfg.update(overrides)
+    return BayesianFlowTransformer(**cfg)
+
+
+def _install_forward(model, fn):
+    """Replace the network forward on one instance; record (x, t) of each call."""
+    calls = []
+
+    def forward(x, t, y=None, **kwargs):
+        calls.append((x.detach().clone(), t.detach().clone()))
+        return fn(x, t)
+
+    model.forward = forward
+    return calls
+
+
+class TestBFNPaperConsistency:
+    def test_continuous_accuracy_is_derivative_of_beta(self):
+        bfn = _small_bfn(beta=1.5)
+        t = torch.tensor([0.0, 0.25, 0.5, 1.0])
+        alpha = bfn.get_accuracy(t, continuous_time=True)
+        assert torch.allclose(alpha, 2 * 1.5**2 * t)
+
+    def test_discrete_accuracies_sum_to_beta_one_for_any_step_count(self):
+        bfn = _small_bfn(beta=1.5, num_steps=1000)
+        for n in (5, 50, 1000):
+            i = torch.arange(n).float()
+            alpha = bfn.get_accuracy(i, continuous_time=False, num_steps=n)
+            assert torch.allclose(alpha.sum(), torch.tensor(1.5**2), rtol=1e-5)
+
+    def test_sampling_with_fewer_steps_accumulates_full_accuracy(self):
+        """Sampling with n != model.num_steps must still reach beta(1)."""
+        bfn = _small_bfn(beta=2.0, num_steps=1000)
+        _install_forward(bfn, lambda x, t: torch.zeros(*x.shape, bfn.num_classes))
+        seen = []
+        original = bfn.sample_receiver_distribution
+
+        def recording(x, t, alpha, **kw):
+            seen.append(alpha[0].item())
+            return original(x, t, alpha, **kw)
+
+        bfn.sample_receiver_distribution = recording
+        bfn.sample((2, 16), num_steps=10)
+        assert len(seen) == 10
+        assert abs(sum(seen) - 4.0) < 1e-4
+
+    def test_receiver_samples_the_output_mixture(self):
+        """y ~ sum_k p(k) N(alpha(K e_k - 1), alpha K), not N(alpha(K p - 1), alpha K)."""
+        bfn = _small_bfn()
+        K = bfn.num_classes
+        logits = torch.full((K,), -1e4)
+        logits[:2] = 0.0  # output distribution: 50/50 on classes 0 and 1
+        _install_forward(bfn, lambda x, t: logits.expand(*x.shape, K).clone())
+        alpha = torch.full((64,), 50.0)
+        x = torch.zeros(64, 16, dtype=torch.long)
+        y = bfn.sample_receiver_distribution(x, torch.zeros(64), alpha)
+        winner = y.max(dim=-1).values
+        # Mixture component means sit at alpha (K - 1); the Gaussian approximation
+        # puts the mean at alpha (K / 2 - 1), ~alpha K / 2 lower.
+        assert (winner - 50.0 * (K - 1)).abs().mean() < 4 * (50.0 * K) ** 0.5
+        frac_class0 = (y.argmax(-1) == 0).float().mean()
+        assert 0.4 < frac_class0 < 0.6
+
+    @pytest.mark.parametrize("loss_type", ["discrete", "continuous"])
+    def test_perfect_predictor_has_near_zero_loss(self, loss_type):
+        bfn = _small_bfn(num_steps=100)
+        K = bfn.num_classes
+        x_0 = torch.randint(0, bfn.base_vocab_size, (8, 16))
+        _install_forward(bfn, lambda x, t: 1e4 * F.one_hot(x_0, K).float())
+        loss = bfn.compute_loss(x_0, loss_type=loss_type)
+        assert loss.item() < 1e-3
+
+    def test_discrete_loss_input_follows_flow_distribution(self):
+        """Network input at step i must carry beta(t_{i-1}) of information, not alpha_i."""
+        torch.manual_seed(0)
+        bfn = _small_bfn(beta=3.0, num_steps=1000)
+        K = bfn.num_classes
+        x_0 = torch.randint(0, bfn.base_vocab_size, (256, 16))
+        calls = _install_forward(bfn, lambda x, t: torch.zeros(*x.shape, K))
+        bfn.discrete_time_loss(x_0)
+        x_in, t = calls[0]
+        late = t > 0.5  # beta(t) K >= 9 * 0.25 * 20 = 45: input is essentially x_0
+        assert late.any()
+        agree = (x_in[late] == x_0[late]).float().mean()
+        assert agree > 0.95
+
+    def test_continuous_loss_does_not_feed_clean_data(self):
+        torch.manual_seed(0)
+        bfn = _small_bfn()
+        K = bfn.num_classes
+        x_0 = torch.randint(0, bfn.base_vocab_size, (64, 16))
+        calls = _install_forward(bfn, lambda x, t: torch.zeros(*x.shape, K))
+        bfn.continuous_time_loss(x_0)
+        x_in, t = calls[0]
+        early = t < 0.2  # beta(t) K < 0.8: input is close to uniform
+        assert early.any()
+        assert (x_in[early] == x_0[early]).float().mean() < 0.5
+
+
+class TestBFNSchedules:
+    @pytest.mark.parametrize("name", ["exponential", "linear_entropy", "cosine"])
+    def test_alpha_is_derivative_of_beta(self, name):
+        from medlatents.bayesian_flow import get_bfn_schedule
+
+        schedule = get_bfn_schedule(name)
+        t = torch.linspace(0.05, 0.95, 19, dtype=torch.float64)
+        h = 1e-5
+        alpha, _ = schedule(t)
+        _, beta_hi = schedule(t + h)
+        _, beta_lo = schedule(t - h)
+        assert torch.allclose(alpha, (beta_hi - beta_lo) / (2 * h), rtol=1e-4)
+
+    def test_beta_endpoints(self):
+        from medlatents.bayesian_flow import exponential_schedule, linear_entropy_schedule
+
+        t = torch.tensor([0.0, 1.0], dtype=torch.float64)
+        assert torch.allclose(
+            exponential_schedule(t, beta_final=3.0)[1],
+            torch.tensor([0.0, 3.0], dtype=torch.float64),
+        )
+        sigma = 0.02
+        assert torch.allclose(
+            linear_entropy_schedule(t, sigma_final=sigma)[1],
+            torch.tensor([0.0, sigma**-2 - 1], dtype=torch.float64),
+        )
+
+
+def test_early_stopping_respects_min_steps():
+    from medlatents.sampling.bayesian_flow import sample_with_early_stopping
+
+    bfn = _small_bfn(num_steps=50)
+    _install_forward(bfn, lambda x, t: torch.zeros(*x.shape, bfn.num_classes))
+    _, steps_taken = sample_with_early_stopping(
+        bfn, batch_size=2, seq_len=16, confidence_threshold=1e-6, min_steps=4
+    )
+    assert steps_taken == 4

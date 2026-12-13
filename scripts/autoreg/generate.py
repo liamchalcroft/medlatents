@@ -66,16 +66,14 @@ def main():
     print(f"Generating {args.num_samples} samples...")
     with torch.no_grad():
         for i in tqdm(range(args.num_samples)):
-            # Start with empty sequence
-            x = torch.zeros((1, args.seq_length), dtype=torch.long, device=device)
-
-            # Generate sequence
+            # Sample seq_length tokens after a BOS prompt, then drop the BOS.
+            bos = torch.full((1, 1), autoreg.special_tokens.bos, dtype=torch.long, device=device)
             x = autoreg.generate(
-                prompt=x,
-                max_length=args.seq_length,
+                prompt=bos,
+                max_length=args.seq_length + 1,
                 temperature=args.temperature,
                 top_k=args.top_k,
-            )
+            )[:, 1:]
 
             # Decode to volume
             volume = tokenizer.detokenize(x)

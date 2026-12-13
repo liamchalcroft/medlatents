@@ -81,14 +81,13 @@ def sample_nucleus(logits: torch.Tensor, p: float = 0.9) -> torch.Tensor:
     if p >= 1.0:
         return logits
 
-    # Sort logits in descending order
     sorted_logits, sorted_indices = torch.sort(logits, descending=True, dim=-1)
-    cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+    sorted_probs = F.softmax(sorted_logits, dim=-1)
+    cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
 
-    # Remove tokens with cumulative probability above threshold
-    sorted_indices_to_remove = cumulative_probs > p
-    # Keep at least one token
-    sorted_indices_to_remove[:, 0] = False
+    # Drop a token once the tokens ranked above it already reach p, so the kept
+    # set is the smallest one whose mass is >= p (the top token is always kept).
+    sorted_indices_to_remove = (cumulative_probs - sorted_probs) >= p
 
     # Scatter back to original indexing
     indices_to_remove = sorted_indices_to_remove.scatter(

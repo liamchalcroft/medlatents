@@ -1,8 +1,4 @@
-"""Loss computation utilities for Bayesian Flow Networks.
-
-Provides training wrappers that modify loss computation strategies
-for improved training dynamics.
-"""
+"""Loss wrappers for Bayesian Flow Networks."""
 
 from __future__ import annotations
 
@@ -11,16 +7,15 @@ import torch.nn as nn
 
 
 class ResidualLossWrapper(nn.Module):
-    """
-    Training wrapper with residual/reconstruction loss weighting.
+    """Stochastic mix of the discrete-time and continuous-time BFN losses.
 
-    Instead of 50/50 residual/reconstruction loss, uses a configurable
-    split (default 95/5) which recovers the same objective while focusing
-    compute on the more informative residual loss.
+    Each call evaluates one of the two losses, chosen with probability ``residual_ratio``
+    for the discrete-time loss, and divides by that probability. The expectation is the
+    sum ``discrete_time_loss + continuous_time_loss`` at the cost of one loss per call.
 
     Args:
         model: BayesianFlowTransformer
-        residual_ratio: Fraction of samples using residual loss (default 0.95)
+        residual_ratio: Probability of evaluating the discrete-time loss.
     """
 
     def __init__(
@@ -37,33 +32,9 @@ class ResidualLossWrapper(nn.Module):
         x_0: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
-        """
-        Compute weighted loss with residual/reconstruction split.
-
-        Args:
-            x_0: Input data
-            **kwargs: Additional arguments passed to model loss methods
-
-        Returns:
-            loss: Reweighted loss value
-        """
-        # Randomly choose loss type
-        use_residual = torch.rand(1, device=x_0.device).item() < self.residual_ratio
-
-        if use_residual:
-            # Residual loss (discrete time)
-            loss = self.model.discrete_time_loss(x_0, **kwargs)
-        else:
-            # Reconstruction loss at t=1
-            loss = self.model.continuous_time_loss(x_0, **kwargs)
-
-        # Reweight to recover original objective
-        if use_residual:
-            loss = loss / self.residual_ratio
-        else:
-            loss = loss / (1 - self.residual_ratio)
-
-        return loss
+        if torch.rand(1, device=x_0.device).item() < self.residual_ratio:
+            return self.model.discrete_time_loss(x_0, **kwargs) / self.residual_ratio
+        return self.model.continuous_time_loss(x_0, **kwargs) / (1 - self.residual_ratio)
 
 
 __all__ = [

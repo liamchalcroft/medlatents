@@ -1,13 +1,11 @@
-"""Model quantization and pruning for efficient inference.
+"""Weight quantization, pruning and ONNX export.
 
-Provides tools for reducing model size and improving inference speed:
-- Dynamic and static quantization (INT8, INT4)
-- Weight pruning (magnitude, structured)
-- Quantization-aware training (QAT) utilities
-- ONNX/TensorRT export helpers
+Everything here is simulated ("fake") quantization: weights are stored as
+int8 (int4 values also use an int8 container) and dequantized in the forward
+pass, so it reduces checkpoint size but not compute. Activations are never
+quantized. Pruning zeroes weights through a mask; storage stays dense.
 
-These complement the KV-cache quantization in kv_cache.py, which focuses on
-runtime memory reduction during generation.
+These complement the KV-cache quantization in kv_cache.py.
 
 References:
 - "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers"
@@ -20,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import Enum
@@ -38,22 +37,33 @@ logger = logging.getLogger(__name__)
 
 
 class QuantizationMethod(str, Enum):
-    """Quantization method selection."""
+    """Quantization method selection.
 
-    DYNAMIC = "dynamic"  # Dynamic quantization (weights static, activations dynamic)
-    STATIC = "static"  # Static quantization (calibrated activation ranges)
-    QAT = "qat"  # Quantization-aware training
-    GPTQ = "gptq"  # GPTQ-style weight quantization
-    SMOOTHQUANT = "smoothquant"  # SmoothQuant for LLM-friendly quantization
+    DYNAMIC and STATIC both quantize Linear weights only (STATIC ignores its
+    calibration data). SMOOTHQUANT uses calibration data to move activation
+    outliers into the weights before quantizing them. QAT and GPTQ are not
+    implemented and raise.
+    """
+
+    DYNAMIC = "dynamic"
+    STATIC = "static"
+    QAT = "qat"
+    GPTQ = "gptq"
+    SMOOTHQUANT = "smoothquant"
 
 
 class PruningMethod(str, Enum):
-    """Pruning method selection."""
+    """Pruning importance score.
 
-    MAGNITUDE = "magnitude"  # Prune smallest magnitude weights
-    STRUCTURED = "structured"  # Prune entire channels/heads
-    MOVEMENT = "movement"  # Movement pruning (gradient-based)
-    WANDA = "wanda"  # Weights and Activations (WANDA) pruning
+    MAGNITUDE and STRUCTURED both score by |W| (use ``PruningConfig.granularity``
+    for row/column pruning); WANDA scores by |W| times the input activation norm;
+    MOVEMENT is not implemented and raises.
+    """
+
+    MAGNITUDE = "magnitude"
+    STRUCTURED = "structured"
+    MOVEMENT = "movement"
+    WANDA = "wanda"
 
 
 @dataclass
@@ -144,6 +154,11 @@ def compute_scale_zero_point(
         min_val = tensor.min()
         max_val = tensor.max()
 
+    # The representable range must contain 0, otherwise an all-positive (or
+    # all-negative) tensor gets a zero point outside [qmin, qmax].
+    min_val = min_val.clamp(max=0)
+    max_val = max_val.clamp(min=0)
+
     if symmetric:
         abs_max = torch.maximum(min_val.abs(), max_val.abs())
         scale = abs_max / ((qmax - qmin) / 2)
@@ -176,14 +191,9 @@ def quantize_tensor(
         Quantized tensor
     """
     qmin, qmax = (-128, 127) if dtype == "int8" else (-8, 7)
-    quantized = torch.round(tensor / scale + zero_point)
-    quantized = quantized.clamp(qmin, qmax)
-
-    if dtype == "int8":
-        return quantized.to(torch.int8)
-    else:
-        # INT4 stored in INT8 container
-        return quantized.to(torch.int8)
+    quantized = torch.round(tensor / scale + zero_point).clamp(qmin, qmax)
+    # int4 values are stored unpacked in an int8 container
+    return quantized.to(torch.int8)
 
 
 def dequantize_tensor(
@@ -205,17 +215,17 @@ def dequantize_tensor(
 
 
 class QuantizedLinear(nn.Module):
-    """Quantized linear layer with INT8 weights.
+    """Linear layer with int8-stored weights, dequantized in every forward.
 
-    Stores weights in INT8 format and dequantizes during forward pass.
-    For true INT8 computation, use hardware-specific backends (cuBLAS, TensorRT).
+    ``input_scale`` (set by SmoothQuant) divides the input per feature; the
+    weights were multiplied by the same factors, so the product is unchanged.
     """
 
-    # Type hints for buffers
     weight_quantized: torch.Tensor
     weight_scale: torch.Tensor
     weight_zero_point: torch.Tensor
     bias: torch.Tensor | None
+    input_scale: torch.Tensor | None
 
     def __init__(
         self,
@@ -249,6 +259,7 @@ class QuantizedLinear(nn.Module):
             self.register_buffer("bias", torch.zeros(out_features))
         else:
             self.register_buffer("bias", None)
+        self.register_buffer("input_scale", None)
 
     @classmethod
     def from_float(
@@ -287,19 +298,10 @@ class QuantizedLinear(nn.Module):
             channel_dim=0,
         )
 
-        # Quantize weights
-        if per_channel:
-            scale = scale.squeeze()
-            zero_point = zero_point.squeeze()
-
-        q_linear.weight_scale = scale
-        q_linear.weight_zero_point = zero_point
-        q_linear.weight_quantized = quantize_tensor(
-            weight,
-            scale.unsqueeze(1) if per_channel else scale,
-            zero_point.unsqueeze(1) if per_channel else zero_point,
-            dtype,
-        )
+        # keep the buffer shapes from __init__ so state dicts round-trip
+        q_linear.weight_scale = scale.reshape(q_linear.weight_scale.shape)
+        q_linear.weight_zero_point = zero_point.reshape(q_linear.weight_zero_point.shape)
+        q_linear.weight_quantized = quantize_tensor(weight, scale, zero_point, dtype)
 
         if linear.bias is not None:
             q_linear.bias = linear.bias.data.clone()
@@ -307,26 +309,13 @@ class QuantizedLinear(nn.Module):
         return q_linear
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass with weight dequantization.
-
-        Note: This performs dequantize-then-compute, which doesn't give
-        speedup on most hardware. For actual INT8 speedup, export to
-        ONNX/TensorRT or use torch.ao.quantization.
-        """
-        # Dequantize weights
-        if self.per_channel:
-            weight = dequantize_tensor(
-                self.weight_quantized,
-                self.weight_scale.unsqueeze(1),
-                self.weight_zero_point.unsqueeze(1),
-            )
-        else:
-            weight = dequantize_tensor(
-                self.weight_quantized,
-                self.weight_scale,
-                self.weight_zero_point,
-            )
-
+        weight = dequantize_tensor(
+            self.weight_quantized,
+            self.weight_scale.unsqueeze(1),
+            self.weight_zero_point.unsqueeze(1),
+        )
+        if self.input_scale is not None:
+            x = x / self.input_scale
         return F.linear(x, weight, self.bias)
 
     def extra_repr(self) -> str:
@@ -417,72 +406,9 @@ class ModelQuantizer:
         model: nn.Module,
         calibration_data: Iterator[torch.Tensor],
     ) -> nn.Module:
-        """Apply static quantization with calibration.
-
-        Static quantization uses calibration data to determine optimal
-        activation quantization ranges. More accurate than dynamic but
-        requires representative data.
-        """
-        model = copy.deepcopy(model)
-
-        # Collect activation statistics
-        activation_stats: dict[str, dict[str, torch.Tensor]] = {}
-        hooks = []
-
-        def make_hook(name: str):
-            def hook(module, input, output):
-                if isinstance(output, torch.Tensor):
-                    if name not in activation_stats:
-                        activation_stats[name] = {"min": output.min(), "max": output.max()}
-                    else:
-                        activation_stats[name]["min"] = torch.minimum(
-                            activation_stats[name]["min"], output.min()
-                        )
-                        activation_stats[name]["max"] = torch.maximum(
-                            activation_stats[name]["max"], output.max()
-                        )
-
-            return hook
-
-        # Register hooks
-        for name, module in model.named_modules():
-            if self._should_quantize(name, module):
-                hooks.append(module.register_forward_hook(make_hook(name)))
-
-        # Run calibration
-        model.eval()
-        num_batches = 0
-        with torch.no_grad():
-            for i, batch in enumerate(calibration_data):
-                if i >= self.config.calibration_batches:
-                    break
-                if isinstance(batch, dict):
-                    model(**batch)
-                else:
-                    model(batch)
-                num_batches = i + 1
-
-        # Remove hooks
-        for hook in hooks:
-            hook.remove()
-
-        # Apply quantization with calibrated ranges
-        for name, module in model.named_modules():
-            if self._should_quantize(name, module):
-                if isinstance(module, nn.Linear):
-                    q_linear = QuantizedLinear.from_float(
-                        module,
-                        dtype=self.config.get_quant_dtype(),
-                        per_channel=self.config.per_channel,
-                        symmetric=self.config.symmetric,
-                    )
-                    self._replace_module(model, name, q_linear)
-
-        logger.info(
-            f"Applied static {self.config.get_quant_dtype()} quantization "
-            f"with {num_batches} calibration batches"
-        )
-        return model
+        """Weight-only quantization; identical to DYNAMIC (activations are not quantized)."""
+        logger.warning("STATIC quantization is weight-only; calibration_data is not used")
+        return self._dynamic_quantize(model)
 
     def _smoothquant(
         self,
@@ -549,17 +475,18 @@ class ModelQuantizer:
                         min=1e-5
                     )
 
-                    # Apply smoothing: W' = W * s, X' = X / s
-                    # We only modify weights here; activations are scaled at runtime
+                    # W' = W * s here; X' = X / s is applied by QuantizedLinear.input_scale
                     module.weight.data.mul_(smooth_scale.unsqueeze(0))
+                else:
+                    smooth_scale = None
 
-                # Now quantize the smoothed weights
                 q_linear = QuantizedLinear.from_float(
                     module,
                     dtype=self.config.get_quant_dtype(),
                     per_channel=self.config.per_channel,
                     symmetric=self.config.symmetric,
                 )
+                q_linear.input_scale = smooth_scale
                 self._replace_module(model, name, q_linear)
 
         logger.info(f"Applied SmoothQuant with alpha={alpha}")
@@ -601,9 +528,9 @@ def compute_importance_scores(
     """Compute importance scores for weights.
 
     Args:
-        module: Module to compute scores for
+        module: Linear layer to score
         method: Pruning method
-        calibration_data: Calibration data for activation-based methods
+        calibration_data: inputs *of this layer* (not of the whole model), used by WANDA
 
     Returns:
         Importance scores with same shape as module weights
@@ -613,49 +540,50 @@ def compute_importance_scores(
 
     weight = module.weight.data
 
-    if method == PruningMethod.MAGNITUDE:
-        # Simple magnitude-based importance
-        return weight.abs()
-
-    elif method == PruningMethod.WANDA:
-        # WANDA: Weight magnitude * activation magnitude
+    if method == PruningMethod.WANDA:
         if calibration_data is None:
             logger.warning("WANDA requires calibration data, falling back to magnitude")
             return weight.abs()
+        norms = _collect_input_norms(module, calibration_data).get("")
+        return weight.abs() if norms is None else weight.abs() * norms.unsqueeze(0)
 
-        # Collect activation norms
-        act_norms = []
+    if method == PruningMethod.MOVEMENT:
+        raise NotImplementedError("Movement pruning needs gradients and is not implemented")
 
-        def hook(module, input, output):
-            if isinstance(input, tuple) and len(input) > 0:
-                x = input[0]
-                if isinstance(x, torch.Tensor):
-                    # L2 norm per input feature
-                    act_norms.append(x.pow(2).mean(dim=tuple(range(x.ndim - 1))).sqrt())
+    return weight.abs()
 
-        handle = module.register_forward_hook(hook)
 
+def _collect_input_norms(
+    model: nn.Module,
+    calibration_data: Iterator[torch.Tensor],
+    max_batches: int = 100,
+) -> dict[str, torch.Tensor]:
+    """RMS of each Linear layer's input features over a few model forwards (for WANDA)."""
+    sums: dict[str, torch.Tensor] = {}
+    counts: dict[str, int] = {}
+    hooks = []
+
+    def make_hook(name: str):
+        def hook(module, inputs, output):
+            x = inputs[0].detach().reshape(-1, inputs[0].shape[-1]).float()
+            sums[name] = sums.get(name, 0) + x.pow(2).sum(0)
+            counts[name] = counts.get(name, 0) + x.shape[0]
+
+        return hook
+
+    for name, module in model.named_modules():
+        if isinstance(module, nn.Linear):
+            hooks.append(module.register_forward_hook(make_hook(name)))
+    try:
         with torch.no_grad():
-            for batch in calibration_data:
-                if isinstance(batch, dict):
-                    # Can't easily forward through just this module
+            for i, batch in enumerate(calibration_data):
+                if i >= max_batches:
                     break
-                module(batch)
-                if len(act_norms) >= 100:  # Limit samples
-                    break
-
-        handle.remove()
-
-        if act_norms:
-            mean_act_norm = torch.stack(act_norms).mean(dim=0)
-            # Importance = |W| * ||X||
-            return weight.abs() * mean_act_norm.unsqueeze(0)
-        else:
-            return weight.abs()
-
-    else:
-        # Default to magnitude
-        return weight.abs()
+                model(**batch) if isinstance(batch, dict) else model(batch)
+    finally:
+        for h in hooks:
+            h.remove()
+    return {name: (sums[name] / counts[name]).sqrt() for name in sums}
 
 
 def create_pruning_mask(
@@ -674,9 +602,13 @@ def create_pruning_mask(
         Binary mask (1 = keep, 0 = prune)
     """
     if granularity == "element":
-        # Unstructured: prune individual elements
-        threshold = torch.quantile(importance.flatten(), sparsity)
-        return (importance > threshold).float()
+        # keep exactly the top (1 - sparsity) fraction; a quantile threshold
+        # would also prune every weight tied with it
+        flat = importance.flatten()
+        num_keep = flat.numel() - round(sparsity * flat.numel())
+        mask = torch.zeros_like(flat)
+        mask[torch.topk(flat, num_keep).indices] = 1.0
+        return mask.view_as(importance)
 
     elif granularity == "row":
         # Row-wise: prune entire output neurons
@@ -701,14 +633,8 @@ def create_pruning_mask(
 
 
 class PrunedLinear(nn.Module):
-    """Linear layer with sparse weight mask.
+    """Linear layer whose weight was multiplied by a binary mask (dense storage, frozen)."""
 
-    Stores a binary mask and applies it during forward pass.
-    For actual sparse computation speedup, convert to sparse format
-    or use hardware-specific sparse kernels.
-    """
-
-    # Type hints for buffers
     weight: torch.Tensor
     mask: torch.Tensor
     bias: torch.Tensor | None
@@ -718,7 +644,6 @@ class PrunedLinear(nn.Module):
         self.in_features = linear.in_features
         self.out_features = linear.out_features
 
-        # Store original weight and mask
         self.register_buffer("weight", linear.weight.data * mask)
         self.register_buffer("mask", mask)
         if linear.bias is not None:
@@ -788,70 +713,62 @@ class ModelPruner:
         else:
             return self._one_shot_prune(model, calibration_data)
 
+    def _importance(
+        self,
+        name: str,
+        module: nn.Linear,
+        input_norms: dict[str, torch.Tensor] | None,
+    ) -> torch.Tensor:
+        if self.config.importance_scores and name in self.config.importance_scores:
+            return self.config.importance_scores[name]
+        if self.config.method == PruningMethod.WANDA and input_norms and name in input_norms:
+            return module.weight.data.abs() * input_norms[name].unsqueeze(0)
+        return compute_importance_scores(module, self.config.method)
+
     def _one_shot_prune(
         self,
         model: nn.Module,
         calibration_data: Iterator[torch.Tensor] | None = None,
     ) -> nn.Module:
-        """Apply one-shot pruning."""
-        for name, module in list(model.named_modules()):
-            if isinstance(module, nn.Linear):
-                # Compute importance scores
-                if self.config.importance_scores and name in self.config.importance_scores:
-                    importance = self.config.importance_scores[name]
-                else:
-                    importance = compute_importance_scores(
-                        module, self.config.method, calibration_data
-                    )
-
-                # Create mask
-                mask = create_pruning_mask(
-                    importance,
-                    self.config.sparsity,
-                    self.config.granularity,
-                )
-
-                # Replace with pruned module
-                pruned = PrunedLinear(module, mask)
-                self._replace_module(model, name, pruned)
-
-        total_params, pruned_params = self._count_parameters(model)
-        actual_sparsity = pruned_params / total_params if total_params > 0 else 0
-        logger.info(
-            f"Pruned model: {pruned_params:,}/{total_params:,} params "
-            f"({actual_sparsity:.1%} sparsity)"
-        )
-
-        return model
+        return self._iterative_prune(model, calibration_data, steps=1)
 
     def _iterative_prune(
         self,
         model: nn.Module,
         calibration_data: Iterator[torch.Tensor] | None = None,
+        steps: int | None = None,
     ) -> nn.Module:
-        """Apply iterative pruning with gradual sparsity increase."""
-        current_sparsity = 0.0
-        target_sparsity = self.config.sparsity
-        sparsity_step = target_sparsity / self.config.iterative_steps
+        """Raise sparsity to the target over ``steps`` mask updates.
 
-        for step in range(self.config.iterative_steps):
-            current_sparsity = min(current_sparsity + sparsity_step, target_sparsity)
+        Masks only ever shrink. Without fine-tuning between steps (which this
+        class does not do) the result equals one-shot pruning.
+        """
+        steps = steps or self.config.iterative_steps
+        input_norms = None
+        if self.config.method == PruningMethod.WANDA:
+            if calibration_data is None:
+                logger.warning("WANDA requires calibration data, falling back to magnitude")
+            else:
+                input_norms = _collect_input_norms(model, calibration_data)
 
-            for name, module in list(model.named_modules()):
-                if isinstance(module, nn.Linear):
-                    importance = compute_importance_scores(
-                        module, self.config.method, calibration_data
-                    )
-                    mask = create_pruning_mask(
-                        importance, current_sparsity, self.config.granularity
-                    )
-                    pruned = PrunedLinear(module, mask)
-                    self._replace_module(model, name, pruned)
+        linears = [(n, m) for n, m in model.named_modules() if isinstance(m, nn.Linear)]
+        masks = {name: torch.ones_like(m.weight) for name, m in linears}
+        for step in range(1, steps + 1):
+            sparsity = self.config.sparsity * step / steps
+            for name, module in linears:
+                importance = self._importance(name, module, input_norms) * masks[name]
+                masks[name] = masks[name] * create_pruning_mask(
+                    importance, sparsity, self.config.granularity
+                )
 
-            logger.info(
-                f"Iterative pruning step {step + 1}/{self.config.iterative_steps}: {current_sparsity:.1%}"
-            )
+        for name, module in linears:
+            self._replace_module(model, name, PrunedLinear(module, masks[name]))
 
+        total_params, pruned_params = self._count_parameters(model)
+        logger.info(
+            f"Pruned model: {pruned_params:,}/{total_params:,} params "
+            f"({pruned_params / max(total_params, 1):.1%} sparsity)"
+        )
         return model
 
     def _replace_module(self, model: nn.Module, name: str, new_module: nn.Module) -> None:
@@ -904,7 +821,7 @@ def prune_attention_heads(
     for layer_idx, heads in heads_to_prune.items():
         # Find attention module for this layer
         for name, module in model.named_modules():
-            if f"blocks.{layer_idx}" in name or f"layers.{layer_idx}" in name:
+            if name.endswith((f"blocks.{layer_idx}", f"layers.{layer_idx}")):
                 attn: Any = getattr(module, "attn", None) or getattr(module, "self_attn", None)
                 if attn is None:
                     continue
@@ -934,6 +851,12 @@ def prune_attention_heads(
                         if v_proj is not None:
                             v_proj.weight.data[start:end, :] = 0
 
+                    # zeroing the head's output-projection columns removes its
+                    # contribution even when the projections have biases
+                    out_proj = getattr(attn, "proj", None) or getattr(attn, "out_proj", None)
+                    if out_proj is not None:
+                        out_proj.weight.data[:, start:end] = 0
+
                 logger.info(f"Pruned heads {heads} from layer {layer_idx}")
                 break
 
@@ -946,49 +869,23 @@ def compute_head_importance(
     num_layers: int,
     num_heads: int,
 ) -> torch.Tensor:
-    """Compute importance scores for attention heads.
+    """Score attention heads by the norm of their output-projection columns.
 
-    Uses gradient-based importance: heads with larger gradients are more important.
-
-    Args:
-        model: Model to analyze
-        calibration_data: Calibration data
-        num_layers: Number of transformer layers
-        num_heads: Number of attention heads per layer
+    A weight-only proxy: ``calibration_data`` is not used. Layers are found as
+    modules named ``...blocks.<i>`` or ``...layers.<i>`` with an ``attn``
+    submodule that has a ``proj`` Linear.
 
     Returns:
         Importance scores [num_layers, num_heads]
     """
     importance = torch.zeros(num_layers, num_heads)
-
-    # This is a simplified version - full implementation would track
-    # attention patterns and output contributions
-    logger.warning(
-        "Head importance computation is approximate. "
-        "For best results, use task-specific importance metrics."
-    )
-
-    # Use attention output norms as a proxy for importance
     for name, module in model.named_modules():
-        attn: Any = getattr(module, "attn", None)
-        if attn is None:
+        match = re.search(r"(?:blocks|layers)\.(\d+)$", name)
+        proj = getattr(getattr(module, "attn", None), "proj", None)
+        if match is None or proj is None or int(match.group(1)) >= num_layers:
             continue
-        proj = getattr(attn, "proj", None)
-        if proj is None:
-            continue
-
-        # Get layer index from name
-        for i in range(num_layers):
-            if f".{i}." in name or f"[{i}]" in name:
-                # Use projection weight norms per head
-                weight = proj.weight
-                head_dim_calc = weight.size(1) // num_heads
-                for h in range(num_heads):
-                    start = h * head_dim_calc
-                    end = (h + 1) * head_dim_calc
-                    importance[i, h] = weight[:, start:end].norm()
-                break
-
+        per_head = proj.weight.detach().reshape(proj.weight.shape[0], num_heads, -1)
+        importance[int(match.group(1))] = per_head.norm(dim=(0, 2))
     return importance
 
 

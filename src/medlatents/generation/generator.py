@@ -14,7 +14,8 @@ from ..data.tokenizers import ContinuousTokenizer, DiscreteTokenizer
 from ..diffusion import D3PM
 from ..diffusion.continuous import ContinuousGaussianDiffusion
 from ..flow_matching.continuous import RectifiedFlow
-from ..flow_matching.discrete import get_source_distribution
+from ..flow_matching.core import MixtureDiscreteEulerSolver
+from ..flow_matching.discrete import get_path, get_source_distribution
 from ..maskgit import MaskGIT_models
 from ..networks.diffusion_transformer import DiscreteDiT_models
 
@@ -198,21 +199,28 @@ class DiscreteLatentGenerator:
         temperature: float,
         top_k: int | None,
     ) -> torch.Tensor:
-        """Generate using autoregressive sampling."""
-        if self.special_tokens is not None:
-            prompt_token = self.special_tokens.bos
-            eos_token = self.special_tokens.eos
-        else:
-            prompt_token = 0
-            eos_token = None
-        prompt = torch.full((num_samples, 1), prompt_token, dtype=torch.long, device=self.device)
-        return self.model.generate(
+        """Autoregressive sampling of ``seq_length`` tokens.
+
+        With special tokens the model is primed with BOS (as in training) and BOS is
+        stripped from the output. Without them, token 0 is used as the first token and
+        kept, so the output is ``seq_length`` long including it.
+        """
+        if self.special_tokens is None:
+            prompt = torch.zeros((num_samples, 1), dtype=torch.long, device=self.device)
+            return self.model.generate(
+                prompt=prompt, max_length=seq_length, temperature=temperature, top_k=top_k
+            )
+        prompt = torch.full(
+            (num_samples, 1), self.special_tokens.bos, dtype=torch.long, device=self.device
+        )
+        out = self.model.generate(
             prompt=prompt,
-            max_length=seq_length,
+            max_length=seq_length + 1,
             temperature=temperature,
             top_k=top_k,
-            eos_token=eos_token,
+            eos_token=self.special_tokens.eos,
         )
+        return out[:, 1:]
 
     def _generate_maskgit(
         self,
@@ -242,10 +250,9 @@ class DiscreteLatentGenerator:
         source_dist: str = "uniform",
         vocab_size: int | None = None,
     ) -> torch.Tensor:
-        """Generate using discrete flow matching.
+        """Sample with the mixture-path Euler solver.
 
-        Uses iterative sampling: at each step, the model predicts logits
-        which are converted to probabilities and sampled from.
+        The model's logits beyond ``vocab_size`` (e.g. a mask token) are never sampled.
         """
         _ensure_int_ge(num_steps, "num_steps", 1)
         if vocab_size is None:
@@ -255,23 +262,14 @@ class DiscreteLatentGenerator:
         source_distribution = get_source_distribution(
             source_dist, vocab_size, mask_token=mask_token
         )
-        x = source_distribution.sample((num_samples, seq_length)).to(self.device)
+        x_init = source_distribution.sample((num_samples, seq_length), self.device)
+        path = get_path(scheduler_type, scheduler_power)
 
-        time_steps = torch.linspace(0.0, 1.0, num_steps + 1, device=self.device)
+        def posterior_logits(x, t):
+            return self.model(x, t)[..., :vocab_size]
 
-        for t in time_steps[:-1]:
-            t_batch = t.expand(num_samples)
-            logits = self.model(x, t_batch)
-
-            if temperature != 1.0:
-                logits = logits / temperature
-
-            probs = torch.softmax(logits, dim=-1)
-            x = torch.multinomial(probs.view(-1, probs.size(-1)), num_samples=1).view(
-                num_samples, seq_length
-            )
-
-        return x
+        solver = MixtureDiscreteEulerSolver(posterior_logits, path, vocab_size)
+        return solver.sample(x_init, step_size=1.0 / num_steps, temperature=temperature)
 
     def _generate_diffusion(
         self, num_samples: int, seq_length: int, temperature: float

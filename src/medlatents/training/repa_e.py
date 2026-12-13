@@ -1,27 +1,15 @@
-"""REPA-E: End-to-end VAE + DiT training with representation alignment.
+"""REPA-E: end-to-end VAE + DiT training with representation alignment.
 
-Implements end-to-end training of VAE tokenizers alongside diffusion transformers
-using REPA loss instead of standard diffusion loss for VAE gradient updates.
-
-Key insight: Standard diffusion loss is ineffective for E2E VAE training, but
-REPA alignment loss enables joint optimization, achieving 45x training speedup.
-
-Reference:
-    Leng et al., "REPA-E: Unlocking VAE for End-to-End Tuning with Latent Diffusion Transformers"
-    arXiv:2504.10483
-
-Usage:
-    >>> trainer = REPAETrainer(
-    ...     dit=dit_model,
-    ...     vae=vae_model,
-    ...     frozen_encoder=dino_encoder,
-    ...     repa_projection=projection_head,
-    ... )
-    >>> loss = trainer.compute_loss(images)
+Leng et al., "REPA-E: Unlocking VAE for End-to-End Tuning with Latent Diffusion
+Transformers", arXiv:2504.10483. The diffusion loss trains the DiT only (the
+latents are stop-gradiented); the REPA alignment loss trains the DiT, the
+projector and, through a second pass with the DiT frozen, the VAE encoder.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -37,31 +25,38 @@ class REPAEConfig:
     """Configuration for REPA-E end-to-end training.
 
     Attributes:
-        repa_weight: Weight for REPA alignment loss
-        diffusion_weight: Weight for diffusion denoising loss
-        vae_recon_weight: Weight for VAE reconstruction loss (optional)
-        kl_weight: Weight for VAE KL divergence loss
-        timestep_threshold: Only apply REPA at t > threshold
-        vae_grad_scale: Scale factor for gradients flowing to VAE
-        freeze_vae_encoder: Whether to freeze VAE encoder (only train decoder)
-        freeze_vae_decoder: Whether to freeze VAE decoder (only train encoder)
-        vae_warmup_steps: Steps to warmup VAE learning rate
-        alignment_layers: Which DiT layers to use for alignment (list of indices)
+        repa_weight: Weight of the REPA alignment loss.
+        diffusion_weight: Weight of the denoising loss.
+        vae_recon_weight: Weight of an optional VAE reconstruction (MSE) loss.
+        kl_weight: Weight of an optional VAE KL loss.
+        timestep_threshold: REPA is applied to samples with ``t > threshold``
+            (``t = 1`` is pure noise). REPA-E aligns at every timestep, hence 0.
+        freeze_vae_encoder: Freeze ``vae.encoder`` (only the decoder is trained).
+        freeze_vae_decoder: Freeze ``vae.decoder``.
     """
 
     repa_weight: float = 1.0
     diffusion_weight: float = 1.0
-    vae_recon_weight: float = 0.0  # Optional reconstruction loss
-    kl_weight: float = 0.0  # Optional KL loss for VAE
+    vae_recon_weight: float = 0.0
+    kl_weight: float = 0.0
 
-    timestep_threshold: float = 0.5
-    vae_grad_scale: float = 1.0
+    timestep_threshold: float = 0.0
 
     freeze_vae_encoder: bool = False
     freeze_vae_decoder: bool = False
 
-    vae_warmup_steps: int = 0
-    alignment_layers: list[int] | None = None  # None = use all layers
+
+@contextmanager
+def _no_param_grads(*modules: nn.Module) -> Iterator[None]:
+    """Temporarily stop gradients from accumulating in the modules' parameters."""
+    params = [p for m in modules for p in m.parameters() if p.requires_grad]
+    for p in params:
+        p.requires_grad_(False)
+    try:
+        yield
+    finally:
+        for p in params:
+            p.requires_grad_(True)
 
 
 class VAEWrapper(nn.Module):
@@ -136,13 +131,10 @@ class VAEWrapper(nn.Module):
 
 
 class REPAELoss(nn.Module):
-    """Combined loss for REPA-E end-to-end training.
+    """Weighted sum of the REPA-E loss terms.
 
-    Combines:
-    1. REPA alignment loss (for both DiT and VAE gradients)
-    2. Diffusion denoising loss (for DiT gradients only)
-    3. Optional VAE reconstruction loss
-    4. Optional VAE KL divergence loss
+    Terms: REPA alignment, denoising MSE, and optional VAE reconstruction and KL.
+    Each term is returned unweighted; ``"total"`` applies the config weights.
     """
 
     def __init__(
@@ -151,17 +143,17 @@ class REPAELoss(nn.Module):
         hidden_dim: int,
         target_dim: int,
         proj_dim: int = 256,
+        projection: REPAProjection | None = None,
     ):
         super().__init__()
         self.config = config
-
-        # REPA loss for alignment
         self.repa_loss = REPALoss(
             hidden_dim=hidden_dim,
             target_dim=target_dim,
             proj_dim=proj_dim,
             timestep_threshold=config.timestep_threshold,
-            weight=config.repa_weight,
+            weight=1.0,
+            projection=projection,
         )
 
     def forward(
@@ -183,7 +175,7 @@ class REPAELoss(nn.Module):
         """Compute combined REPA-E loss.
 
         Args:
-            dit_hidden: DiT hidden states for alignment [batch, seq, hidden]
+            dit_hidden: DiT hidden states (before projection) [batch, seq, hidden]
             dit_pred: DiT prediction (noise/velocity) [batch, seq, channels]
             encoder_features: Frozen encoder features [batch, seq, target_dim]
             diffusion_target: Target for diffusion loss [batch, seq, channels]
@@ -196,23 +188,14 @@ class REPAELoss(nn.Module):
         Returns:
             Dict with individual losses and total
         """
-        losses = {}
+        if timesteps is None:
+            timesteps = torch.ones(dit_hidden.shape[0], device=dit_hidden.device)
 
-        # 1. REPA alignment loss (main loss for E2E training)
-        # This provides gradients to both DiT AND VAE
-        repa_loss = self.repa_loss(
-            dit_hidden,
-            encoder_features,
-            timesteps=timesteps,
-        )
-        losses["repa"] = repa_loss
+        losses = {
+            "repa": self.repa_loss(dit_hidden, encoder_features, timesteps=timesteps),
+            "diffusion": F.mse_loss(dit_pred, diffusion_target.detach()),
+        }
 
-        # 2. Diffusion denoising loss (DiT only, stop grad to VAE)
-        # We detach the target to prevent diffusion loss from updating VAE
-        diffusion_loss = F.mse_loss(dit_pred, diffusion_target.detach())
-        losses["diffusion"] = diffusion_loss
-
-        # 3. Optional VAE reconstruction loss
         if (
             self.config.vae_recon_weight > 0
             and vae_recon is not None
@@ -223,14 +206,12 @@ class REPAELoss(nn.Module):
         else:
             losses["vae_recon"] = torch.tensor(0.0, device=dit_hidden.device)
 
-        # 4. Optional VAE KL loss
         if self.config.kl_weight > 0 and vae_mu is not None and vae_logvar is not None:
             kl_loss = -0.5 * torch.mean(1 + vae_logvar - vae_mu.pow(2) - vae_logvar.exp())
             losses["vae_kl"] = kl_loss
         else:
             losses["vae_kl"] = torch.tensor(0.0, device=dit_hidden.device)
 
-        # Total loss
         total = (
             self.config.repa_weight * losses["repa"]
             + self.config.diffusion_weight * losses["diffusion"]
@@ -245,24 +226,23 @@ class REPAELoss(nn.Module):
 class REPAETrainer:
     """End-to-end trainer for VAE + DiT using REPA alignment.
 
-    This trainer enables joint optimization of VAE tokenizer and DiT by using
-    REPA alignment loss instead of standard diffusion loss for VAE gradients.
+    ``compute_loss`` runs the DiT twice on the same noisy sample:
 
-    The key insight is that diffusion loss is ineffective for E2E VAE training,
-    but REPA loss provides meaningful gradients for both components.
+    1. on stop-gradiented latents, giving the denoising and REPA losses for the
+       DiT and the projector;
+    2. on latents that carry gradient, with the DiT and projector frozen, giving
+       a REPA loss (``"repa_vae"``) whose gradient reaches only the VAE.
+
+    The DiT must implement ``forward_with_hidden(x, t)`` returning
+    ``{"prediction", "hidden_states"}``. Without a ``noise_scheduler`` the
+    noisy latent is ``(1 - t) * z + t * noise`` (``t = 1`` is noise) and the
+    target is the velocity ``noise - z``.
 
     Example:
-        >>> trainer = REPAETrainer(
-        ...     dit=dit_model,
-        ...     vae=vae_model,
-        ...     frozen_encoder=dino_encoder,
-        ...     config=REPAEConfig(repa_weight=1.0),
-        ... )
-        >>>
-        >>> for images in dataloader:
-        ...     loss_dict = trainer.compute_loss(images, timesteps)
-        ...     loss_dict["total"].backward()
-        ...     optimizer.step()
+        >>> trainer = REPAETrainer(dit, vae, frozen_encoder, projection)
+        >>> opt = torch.optim.AdamW(trainer.create_optimizer_groups())
+        >>> loss = trainer.compute_loss(images)["total"]
+        >>> loss.backward(); opt.step()
     """
 
     def __init__(
@@ -277,13 +257,14 @@ class REPAETrainer:
     ):
         """
         Args:
-            dit: Diffusion transformer model
-            vae: VAE or discrete tokenizer
-            frozen_encoder: Pretrained encoder (DINOv2, SigLIP, etc.)
-            repa_projection: Projection head for alignment
-            config: Training configuration
-            vae_type: Type of VAE ('continuous' or 'discrete')
-            noise_scheduler: Diffusion noise scheduler (for adding noise)
+            dit: Diffusion transformer exposing ``forward_with_hidden``.
+            vae: VAE or discrete tokenizer.
+            frozen_encoder: Pretrained encoder (DINOv2, SigLIP, ...); frozen here.
+            repa_projection: Projector from DiT hidden states to encoder features.
+            config: Training configuration.
+            vae_type: ``"continuous"`` or ``"discrete"``.
+            noise_scheduler: Optional object with ``add_noise(latents, noise, t)``;
+                the target is then the noise (epsilon prediction).
         """
         self.dit = dit
         self.vae = VAEWrapper(vae, vae_type)
@@ -292,28 +273,23 @@ class REPAETrainer:
         self.config = config or REPAEConfig()
         self.noise_scheduler = noise_scheduler
 
-        # Freeze encoder
         self.frozen_encoder.eval()
         for param in self.frozen_encoder.parameters():
             param.requires_grad = False
 
-        # Optionally freeze parts of VAE
-        if self.config.freeze_vae_encoder:
-            if hasattr(self.vae.vae, "encoder"):
-                for param in self.vae.vae.encoder.parameters():  # type: ignore[union-attr]
-                    param.requires_grad = False
+        if self.config.freeze_vae_encoder and hasattr(self.vae.vae, "encoder"):
+            for param in self.vae.vae.encoder.parameters():  # type: ignore[union-attr]
+                param.requires_grad = False
+        if self.config.freeze_vae_decoder and hasattr(self.vae.vae, "decoder"):
+            for param in self.vae.vae.decoder.parameters():  # type: ignore[union-attr]
+                param.requires_grad = False
 
-        if self.config.freeze_vae_decoder:
-            if hasattr(self.vae.vae, "decoder"):
-                for param in self.vae.vae.decoder.parameters():  # type: ignore[union-attr]
-                    param.requires_grad = False
-
-        # Create loss module
         self.loss_fn = REPAELoss(
             config=self.config,
             hidden_dim=repa_projection.hidden_dim,
             target_dim=repa_projection.target_dim,
             proj_dim=repa_projection.proj_dim,
+            projection=repa_projection,
         )
 
         self.step = 0
@@ -321,25 +297,15 @@ class REPAETrainer:
     def _add_noise(
         self,
         latents: torch.Tensor,
+        noise: torch.Tensor,
         timesteps: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Add noise to latents for diffusion training.
-
-        Returns:
-            Tuple of (noisy_latents, noise/target)
-        """
+        """Return ``(noisy_latents, regression_target)``."""
         if self.noise_scheduler is not None:
-            # Use provided scheduler
-            noise = torch.randn_like(latents)
-            noisy_latents = self.noise_scheduler.add_noise(latents, noise, timesteps)  # type: ignore[operator]
-            return noisy_latents, noise
-        else:
-            # Simple linear interpolation (flow matching style)
-            noise = torch.randn_like(latents)
-            t = timesteps.view(-1, *([1] * (latents.ndim - 1)))
-            noisy_latents = t * latents + (1 - t) * noise
-            target = latents - noise  # velocity
-            return noisy_latents, target
+            noisy = self.noise_scheduler.add_noise(latents, noise, timesteps)  # type: ignore[operator]
+            return noisy, noise
+        t = timesteps.view(-1, *([1] * (latents.ndim - 1)))
+        return (1 - t) * latents + t * noise, noise - latents
 
     def compute_loss(
         self,
@@ -347,77 +313,74 @@ class REPAETrainer:
         timesteps: torch.Tensor | None = None,
         return_intermediates: bool = False,
     ) -> dict[str, torch.Tensor]:
-        """Compute REPA-E loss for a batch of images.
+        """Compute REPA-E losses for a batch of images.
 
         Args:
             images: Input images [batch, channels, H, W]
-            timesteps: Diffusion timesteps [batch]. If None, sampled uniformly.
-            return_intermediates: Whether to return intermediate tensors
+            timesteps: [batch] in [0, 1] (1 = noise). Sampled uniformly if None.
+            return_intermediates: Also return intermediate tensors.
 
         Returns:
-            Dict with loss components and optionally intermediates
+            Dict with ``"repa"``, ``"repa_vae"``, ``"diffusion"``, ``"vae_recon"``,
+            ``"vae_kl"`` (unweighted) and the weighted ``"total"``.
         """
-        batch_size = images.shape[0]
-        device = images.device
-
-        # Sample timesteps if not provided
         if timesteps is None:
-            timesteps = torch.rand(batch_size, device=device)
+            timesteps = torch.rand(images.shape[0], device=images.device)
 
-        # 1. Encode images with VAE (with gradients for E2E training)
         vae_output = self.vae.encode(images)
         latents = vae_output["latent"]
-
-        # Flatten spatial dims to sequence if needed
-        if latents.ndim == 4:
-            # [B, C, H, W] -> [B, H*W, C]
+        if latents.ndim == 4:  # [B, C, H, W] -> [B, H*W, C]
             B, C, H, W = latents.shape
             latents_seq = latents.permute(0, 2, 3, 1).reshape(B, H * W, C)
         else:
             latents_seq = latents
+        noise = torch.randn_like(latents_seq)
 
-        # 2. Add noise for diffusion
-        noisy_latents, target = self._add_noise(latents_seq, timesteps)
-
-        # 3. Get frozen encoder features (no gradients)
         with torch.no_grad():
             encoder_features = self.frozen_encoder(images)
-            # Handle different encoder output formats
             if isinstance(encoder_features, dict):
                 encoder_features = encoder_features.get(
                     "last_hidden_state", encoder_features.get("features")
                 )
+        encoder_features = cast(torch.Tensor, encoder_features)
 
-        # 4. DiT forward pass with hidden state extraction
-        # We need hidden states from intermediate layers for REPA
+        # Pass 1 (DiT + projector): stop-gradient on the latents.
+        noisy_latents, target = self._add_noise(latents_seq.detach(), noise, timesteps)
         dit_output = self._forward_dit_with_hidden(noisy_latents, timesteps)
-        dit_pred = dit_output["prediction"]
-        dit_hidden = dit_output["hidden_states"]
 
-        # 5. Project hidden states for alignment
-        proj_hidden = self.repa_projection(dit_hidden)
-        proj_target = self.repa_projection.project_target(cast(torch.Tensor, encoder_features))
+        # Pass 2 (VAE only): REPA gradient through the frozen DiT into the latents.
+        noisy_latents_vae, _ = self._add_noise(latents_seq, noise, timesteps)
+        with _no_param_grads(self.dit, self.repa_projection):
+            hidden_vae = self._forward_dit_with_hidden(noisy_latents_vae, timesteps)[
+                "hidden_states"
+            ]
+            repa_vae = self.loss_fn.repa_loss(hidden_vae, encoder_features, timesteps)
 
-        # 6. Compute combined loss
+        vae_recon = None
+        if self.config.vae_recon_weight > 0:
+            vae_recon = self.vae.decode(latents)
+
         losses = self.loss_fn(
-            dit_hidden=proj_hidden,
-            dit_pred=dit_pred,
-            encoder_features=proj_target,
+            dit_hidden=dit_output["hidden_states"],
+            dit_pred=dit_output["prediction"],
+            encoder_features=encoder_features,
             diffusion_target=target,
             vae_mu=vae_output.get("mu"),
             vae_logvar=vae_output.get("logvar"),
-            vae_recon=None,  # Skip reconstruction during main training
+            vae_recon=vae_recon,
             original_images=images,
             timesteps=timesteps,
         )
+        losses["repa_vae"] = repa_vae
+        losses["total"] = losses["total"] + self.config.repa_weight * repa_vae
 
         self.step += 1
 
         if return_intermediates:
-            losses["intermediates"] = {
+            losses["intermediates"] = {  # type: ignore[assignment]
                 "latents": latents_seq,
                 "noisy_latents": noisy_latents,
-                "dit_hidden": dit_hidden,
+                "dit_hidden": dit_output["hidden_states"],
                 "encoder_features": encoder_features,
             }
 
@@ -446,17 +409,11 @@ class REPAETrainer:
 
     def get_vae_parameters(self) -> list[nn.Parameter]:
         """Get VAE parameters for separate optimizer group."""
-        params = []
-        for name, param in self.vae.named_parameters():
-            if param.requires_grad:
-                params.append(param)
-        return params
+        return [p for p in self.vae.parameters() if p.requires_grad]
 
     def get_dit_parameters(self) -> list[nn.Parameter]:
         """Get DiT parameters for separate optimizer group."""
-        params = list(self.dit.parameters())
-        params.extend(self.repa_projection.parameters())
-        return params
+        return [*self.dit.parameters(), *self.repa_projection.parameters()]
 
     def create_optimizer_groups(
         self,

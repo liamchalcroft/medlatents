@@ -154,14 +154,14 @@ class ScheduledSampling:
             else:
                 prob = self.start_prob * (self.end_prob / self.start_prob) ** progress
         elif self.mode == "inverse_sigmoid":
-            # Handle edge case where start_prob or end_prob is 0
-            if self.start_prob == 0 or self.end_prob == 0:
-                prob = self.start_prob + (self.end_prob - self.start_prob) * progress
-            else:
-                k = 10  # Steepness
-                prob = self.end_prob / (
-                    self.end_prob + (self.start_prob / self.end_prob) * math.exp(-k * progress)
-                )
+            # Sigmoid ramp centred at progress 0.5, rescaled to hit start/end exactly.
+            k = 10.0  # Steepness
+
+            def sig(p: float) -> float:
+                return 1.0 / (1.0 + math.exp(-k * (p - 0.5)))
+
+            frac = (sig(progress) - sig(0.0)) / (sig(1.0) - sig(0.0))
+            prob = self.start_prob + (self.end_prob - self.start_prob) * frac
         else:
             raise ValueError(f"Unknown mode: {self.mode}")
 
@@ -329,12 +329,11 @@ class MaskingSchedule:
 
 
 class GradientNoiseInjection:
-    """
-    Add noise to gradients for better generalization.
+    """Annealed Gaussian gradient noise (Neelakantan et al., 2015,
+    "Adding Gradient Noise Improves Learning for Very Deep Networks").
 
-    Annealed Langevin dynamics - add noise that decreases over time.
-
-    Reference: "Adding Gradient Noise Improves Learning for Very Deep Networks"
+    Each call to :meth:`add_noise` adds ``N(0, sigma_t^2)`` to every gradient with
+    variance ``sigma_t^2 = eta / (1 + t)^gamma``.
     """
 
     def __init__(
@@ -344,8 +343,8 @@ class GradientNoiseInjection:
     ):
         """
         Args:
-            eta: noise scale
-            gamma: annealing rate (noise ~ 1/t^gamma)
+            eta: noise *variance* scale (the paper uses 0.01, 0.3 or 1.0)
+            gamma: annealing exponent
         """
         self.eta = eta
         self.gamma = gamma
@@ -357,7 +356,7 @@ class GradientNoiseInjection:
             return
 
         self.t += 1
-        std = self.eta / (1 + self.t) ** self.gamma
+        std = math.sqrt(self.eta / (1 + self.t) ** self.gamma)
 
         for param in model.parameters():
             if param.grad is not None:
@@ -388,12 +387,15 @@ class AdaptiveLossWeighting:
         self.mode = mode
 
         if mode == "uncertainty":
-            # Learnable log variance parameters
+            # Learnable log variances; add them to the optimizer (and move them to
+            # the training device) yourself, since this class is not an nn.Module.
             self.log_vars = torch.nn.Parameter(torch.zeros(num_losses))
         elif mode == "grad_norm":
-            # Track gradient norms
+            # Exponential moving average of each loss's global gradient L2 norm.
             self.grad_norms = [1.0] * num_losses
             self.momentum = 0.9
+        else:
+            raise ValueError(f"mode must be 'uncertainty' or 'grad_norm', got {mode}")
 
     def compute_weighted_loss(
         self,
@@ -429,12 +431,11 @@ class AdaptiveLossWeighting:
         if self.mode != "grad_norm":
             return
 
+        params = [p for p in model.parameters() if p.requires_grad]
         for i, loss in enumerate(losses):
-            # Compute gradient of this loss
-            grads = torch.autograd.grad(
-                loss, model.parameters(), retain_graph=True, allow_unused=True
-            )
-            grad_norm = sum(g.norm().item() for g in grads if g is not None)
+            grads = torch.autograd.grad(loss, params, retain_graph=True, allow_unused=True)
+            norms = [g.norm() for g in grads if g is not None]
+            grad_norm = torch.stack(norms).norm().item() if norms else 0.0
 
             # Update moving average
             self.grad_norms[i] = (

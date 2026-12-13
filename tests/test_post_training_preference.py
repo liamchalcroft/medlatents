@@ -806,3 +806,44 @@ def test_reward_model_forward_cuda():  # pragma: no cover - needs GPU
     scores = model(x)
     assert scores.is_cuda
     assert scores.shape == (3, 1)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for bugs found in the post-training sweep
+# ---------------------------------------------------------------------------
+
+
+def test_ranked_margin_grows_with_score_gap():
+    """A larger score gap is a stronger preference (Bradley-Terry sigmoid(s_i - s_j))."""
+    samples = [torch.zeros(2), torch.ones(2), torch.full((2,), 2.0)]
+    ranked = RankedSamples(samples=samples, scores=[5.0, 4.9, -5.0])
+    close, far = ranked._compute_margin(0, 1), ranked._compute_margin(0, 2)
+    assert far > close
+    assert far == pytest.approx(torch.sigmoid(torch.tensor(10.0)).item(), abs=1e-6)
+
+
+def test_reward_model_rope_cache_keeps_rope_theta():
+    model = _tiny_discrete_reward_model(seq_length=SEQ, rope_theta=500.0)
+    model(torch.randint(0, VOCAB, (1, SEQ + 4)))
+    from medlatents.networks.transformer import precompute_freqs_cis
+
+    expected = precompute_freqs_cis(HIDDEN // HEADS, SEQ + 5, theta=500.0)
+    assert torch.allclose(model.freqs_cis, expected)
+
+
+def test_discriminator_scorer_batch_of_one_keeps_batch_dim():
+    scorer = DiscriminatorScorer(StubDiscriminatorLogits())
+    assert scorer(torch.randint(0, 10, (1, SEQ))).shape == (1,)
+
+
+def test_preference_dataset_shuffle_does_not_reseed_global_rng():
+    import random
+
+    ds = PreferenceDataset(
+        pairs=[PreferencePair(chosen=torch.zeros(2) + i, rejected=torch.ones(2)) for i in range(4)]
+    )
+    random.seed(0)
+    expected = random.random()
+    random.seed(0)
+    ds.shuffle(seed=123)
+    assert random.random() == expected

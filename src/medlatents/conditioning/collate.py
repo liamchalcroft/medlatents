@@ -56,7 +56,9 @@ def collate_conditional_batch(
     """Collate function for conditional training data.
 
     Handles variable-length sequences with padding and stacks all
-    conditioning modalities into a single batch dict.
+    conditioning modalities into a single batch dict. When token sequences
+    have different lengths, ``"tokens_mask"`` (``True`` = real token) is
+    added, since ``pad_token_id`` may coincide with a real codebook index.
 
     Args:
         batch: List of sample dicts from dataset
@@ -74,6 +76,10 @@ def collate_conditional_batch(
     if config.tokens_key in batch[0]:
         tokens = [b[config.tokens_key] for b in batch]
         result["tokens"] = _stack_or_pad(tokens, config.pad_token_id, config.max_seq_length)
+        lengths = torch.tensor([min(len(t), result["tokens"].shape[1]) for t in tokens])
+        if (lengths != result["tokens"].shape[1]).any():
+            positions = torch.arange(result["tokens"].shape[1])
+            result["tokens_mask"] = positions.unsqueeze(0) < lengths.unsqueeze(1)
 
     # Stack class labels if present
     if config.class_key and config.class_key in batch[0]:

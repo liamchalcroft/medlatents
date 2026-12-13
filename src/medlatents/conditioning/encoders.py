@@ -59,6 +59,10 @@ class FrozenEncoder(ABC, nn.Module):
         for param in self.parameters():
             param.requires_grad = False
 
+    def train(self, mode: bool = True) -> FrozenEncoder:
+        """Stay in eval mode: a parent module's ``.train()`` must not re-enable dropout etc."""
+        return super().train(False)
+
     @abstractmethod
     def forward_features(self, x: torch.Tensor) -> torch.Tensor:
         """Extract patch-level features from images.
@@ -145,16 +149,17 @@ class FrozenDINOv2(FrozenEncoder):
         except Exception:
             # Fallback to HuggingFace transformers
             try:
-                from transformers import ViTModel
+                from transformers import Dinov2Model
 
-                hf_name = f"facebook/dinov2-{full_name.replace('dinov2_', '')}"
-                self.encoder = ViTModel.from_pretrained(
-                    hf_name, trust_remote_code=trust_remote_code
-                )
+                hf_sizes = {"s": "small", "b": "base", "l": "large", "g": "giant"}
+                hf_name = f"facebook/dinov2-{hf_sizes[full_name.removeprefix('dinov2_vit')[0]]}"
+                hf_model = Dinov2Model.from_pretrained(hf_name, trust_remote_code=trust_remote_code)
+                self.encoder = hf_model
+                self.encoder.embed_dim = hf_model.config.hidden_size  # type: ignore[assignment]
 
-                # Use custom forward for HF models - remove CLS token
+                # Full token sequence (CLS first); forward_features strips the CLS token.
                 def forward_features(x: torch.Tensor) -> torch.Tensor:
-                    return self.encoder(x, output_hidden_states=True).last_hidden_state[:, 1:]  # type: ignore[attr-defined]
+                    return hf_model(pixel_values=x).last_hidden_state
 
                 self.encoder.forward_features = forward_features  # type: ignore[assignment]
             except Exception as e:
@@ -216,13 +221,10 @@ class FrozenDINOv2(FrozenEncoder):
             Patch tokens [batch, num_patches, embed_dim]
         """
         features = self.encoder.forward_features(x)  # type: ignore[attr-defined,operator]
-        # DINOv2 returns dict with 'x_norm_patchtokens'
+        # torch.hub DINOv2 returns a dict with the normalized patch tokens.
         if isinstance(features, dict):
             return features["x_norm_patchtokens"]  # type: ignore[return-value]
-        # Older versions return tuple (cls, patches)
-        if isinstance(features, tuple):
-            return features[0][:, 1:]  # type: ignore[index,return-value]
-        # Transformers ViT returns tensor with CLS at position 0
+        # HuggingFace fallback returns the full sequence with CLS at position 0.
         return features[:, 1:]  # type: ignore[return-value]
 
 
@@ -242,9 +244,9 @@ class FrozenSigLIP(FrozenEncoder):
         trust_remote_code: Whether to trust remote code for custom models
     """
 
-    # CLIP/SigLIP normalization
-    MEAN = (0.48145466, 0.4578275, 0.40821073)
-    STD = (0.26862954, 0.26130258, 0.27577711)
+    # SigLIP normalizes to [-1, 1] (its processor uses mean = std = 0.5), not CLIP's stats.
+    MEAN = (0.5, 0.5, 0.5)
+    STD = (0.5, 0.5, 0.5)
 
     def __init__(
         self,
@@ -430,8 +432,9 @@ class FrozenMedSigLIP(FrozenEncoder):
         trust_remote_code: Whether to trust remote code
     """
 
-    MEAN = (0.48145466, 0.4578275, 0.40821073)
-    STD = (0.26862954, 0.26130258, 0.27577711)
+    # SigLIP-family normalization (mean = std = 0.5).
+    MEAN = (0.5, 0.5, 0.5)
+    STD = (0.5, 0.5, 0.5)
 
     def __init__(
         self,
@@ -507,66 +510,6 @@ class FrozenMedSigLIP(FrozenEncoder):
         hidden_states = outputs.last_hidden_state
         # MedSigLIP typically doesn't have CLS token
         return hidden_states
-
-
-class FrozenMedicalEncoder(FrozenEncoder):
-    """Base class for frozen medical imaging encoders.
-
-    Provides common functionality for medical domain-specific encoders
-    like NeuroVFM, MedSigLIP, or custom pretrained models.
-
-    Subclasses should implement _load_encoder() and forward_features().
-    """
-
-    def __init__(
-        self,
-        model_path: str | None = None,
-        device: torch.device | str = "cpu",
-    ) -> None:
-        super().__init__()
-        self.model_path = model_path
-        self._device = torch.device(device)
-
-    def adapt_2d_to_3d(
-        self,
-        x: torch.Tensor,
-        mode: Literal["slice_wise", "projection", "central_slices"] = "slice_wise",
-    ) -> torch.Tensor:
-        """Adapt 3D volume for 2D encoder.
-
-        Args:
-            x: 3D volume [batch, C, D, H, W]
-            mode: Adaptation strategy
-                - 'slice_wise': Process each slice independently
-                - 'projection': Max/mean projection along depth
-                - 'central_slices': Use central N slices as RGB
-
-        Returns:
-            2D images [batch*D, C, H, W] or [batch, 3, H, W]
-        """
-        if x.dim() != 5:
-            raise ValueError(f"Expected 5D input for 3D adaptation, got {x.dim()}D")
-
-        batch, c, d, h, w = x.shape
-
-        if mode == "slice_wise":
-            # Reshape to [batch*D, C, H, W]
-            x = x.permute(0, 2, 1, 3, 4).reshape(batch * d, c, h, w)
-
-        elif mode == "projection":
-            # Max projection along depth
-            x = x.max(dim=2)[0]  # [batch, C, H, W]
-
-        elif mode == "central_slices":
-            # Take central 3 slices as RGB channels
-            center = d // 2
-            if c == 1:
-                slices = x[:, 0, center - 1 : center + 2, :, :]  # [batch, 3, H, W]
-                x = slices
-            else:
-                x = x[:, :, center, :, :]  # Just take center slice
-
-        return x
 
 
 class SliceWiseEncoder(nn.Module):
@@ -694,7 +637,6 @@ __all__ = [
     "FrozenSigLIP",
     "FrozenNeuroVFM",
     "FrozenMedSigLIP",
-    "FrozenMedicalEncoder",
     "SliceWiseEncoder",
     "create_encoder",
 ]

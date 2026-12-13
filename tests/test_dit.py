@@ -134,3 +134,33 @@ def test_masked_model_rejects_out_of_range_tokens(base_kwargs: dict) -> None:
 
     with pytest.raises(ValueError, match="Token values must be in"):
         model(x, t)
+
+
+def test_dit_attention_qk_norm_keeps_rope_relative():
+    """With QK-norm, attention logits for a constant input must depend only on m - n."""
+    from medlatents.networks.diffusion_transformer import DiTAttention
+    from medlatents.networks.transformer import precompute_freqs_cis
+
+    torch.manual_seed(0)
+    attn = DiTAttention(32, num_heads=2, qk_norm=True)
+    torch.nn.init.normal_(attn.q_norm.bias)
+    torch.nn.init.normal_(attn.k_norm.bias)
+    captured = {}
+
+    def fake_sdpa(q, k, v, **kwargs):
+        captured["logits"] = q @ k.transpose(-1, -2)
+        return v
+
+    x = torch.randn(1, 1, 32).expand(1, 8, 32)
+    freqs = precompute_freqs_cis(16, 8)
+    orig = torch.nn.functional.scaled_dot_product_attention
+    torch.nn.functional.scaled_dot_product_attention = fake_sdpa
+    try:
+        attn(x, freqs)
+    finally:
+        torch.nn.functional.scaled_dot_product_attention = orig
+
+    logits = captured["logits"][0, 0]
+    for offset in range(-3, 4):
+        diag = torch.diagonal(logits, offset)
+        torch.testing.assert_close(diag, diag[0].expand_as(diag), atol=1e-4, rtol=1e-4)

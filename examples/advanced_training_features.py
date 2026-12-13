@@ -1,36 +1,11 @@
-"""Advanced training features demonstration.
+"""API tour of the auxiliary training features, on synthetic tensors.
 
-This example demonstrates the cutting-edge diffusion training techniques
-implemented in medlatents:
-
-1. ConditioningBundle - Unified conditioning interface for multi-modal inputs
-2. REPA - Representation Alignment for 17x faster training (ICLR'25 Oral)
-3. HASTE - Optimal termination of alignment loss (28x speedup)
-4. VeCoR - Velocity Contrastive Regularization (22-35% FID reduction)
-5. REG - Rectified Gradient Guidance (ICML'25)
-6. REPA-E - End-to-end VAE + DiT training (45x speedup)
-7. SPRINT - Token dropping for efficient training (9.8x savings)
-8. Cross-attention DiT - Text/image conditioning
-9. RMSNorm & Value Residual - Modern architectural improvements
+Covers ConditioningBundle, REPA + HASTE, VeCoR, REG guidance, SPRINT token
+dropping, REPA-E, and cross-attention DiT blocks. Nothing is trained.
 
 Usage:
-    # Demo mode (synthetic data)
-    python examples/advanced_training_features.py --demo
-
-    # Full training with REPA
-    python examples/advanced_training_features.py \
-        --data_path /path/to/data \
-        --use_repa --use_haste
-
-    # Training with SPRINT token dropping
-    python examples/advanced_training_features.py \
-        --data_path /path/to/data \
-        --use_sprint --drop_ratio 0.5
-
-    # Inference with REG guidance
-    python examples/advanced_training_features.py \
-        --checkpoint /path/to/checkpoint.pt \
-        --use_reg --guidance_scale 2.0
+    python examples/advanced_training_features.py            # all demos
+    python examples/advanced_training_features.py --repa     # one demo
 """
 
 from __future__ import annotations
@@ -107,6 +82,7 @@ def demo_conditioning_bundle():
         text_embeddings=torch.randn(batch_size, 77, 768),
         text_pooled=torch.randn(batch_size, 768),
         spatial_condition=torch.randn(batch_size, 64, 4),  # e.g., inpainting mask
+        null_class=10,  # label used for CFG-dropped samples (= num_classes)
     )
     print("\nOriginal bundle:")
     print(f"  - timesteps: {bundle.timesteps.shape}")
@@ -147,29 +123,28 @@ def demo_conditioning_bundle():
 def demo_repa_training():
     """Demonstrate REPA alignment loss for faster training."""
     print("\n" + "=" * 60)
-    print("Demo: REPA - Representation Alignment (17x Speedup)")
+    print("Demo: REPA - Representation Alignment")
     print("=" * 60)
 
-    # Create REPA projection head
     hidden_dim = 256  # DiT hidden dimension
     target_dim = 768  # DINOv2-B dimension
-    proj_dim = 128  # Projection dimension
+    proj_dim = 128  # projector MLP width
 
+    # Projector from DiT hidden states into the encoder feature space
     projection = REPAProjection(
         hidden_dim=hidden_dim,
         target_dim=target_dim,
         proj_dim=proj_dim,
         num_layers=2,
     )
-    print(f"\nREPA Projection: {hidden_dim} -> {proj_dim} (target: {target_dim})")
+    print(f"\nREPA Projection: {hidden_dim} -> {proj_dim} -> {target_dim}")
 
-    # Create REPA loss
     repa_loss = REPALoss(
         hidden_dim=hidden_dim,
         target_dim=target_dim,
-        proj_dim=proj_dim,
-        timestep_threshold=0.5,  # Only apply at t > 0.5 (high noise)
+        timestep_threshold=0.5,  # only t > 0.5 (larger t = noisier); 0.0 = every t
         weight=0.5,
+        projection=projection,
     )
     print(f"REPA Loss: threshold={repa_loss.timestep_threshold}, weight={repa_loss.weight}")
 
@@ -179,14 +154,10 @@ def demo_repa_training():
     encoder_features = torch.randn(batch_size, seq_len, target_dim)
     timesteps = torch.rand(batch_size)
 
-    # Compute REPA loss directly (it handles projection internally)
+    # The loss projects the hidden states; encoder features are used as-is.
     loss = repa_loss(dit_hidden, encoder_features, timesteps=timesteps)
     print(f"\nREPA loss: {loss.item():.4f}")
-
-    # Or manually project and compute similarity
-    proj_hidden = projection(dit_hidden)
-    proj_target = projection.project_target(encoder_features)
-    print(f"Projected hidden: {proj_hidden.shape}, target: {proj_target.shape}")
+    print(f"Projected hidden: {projection(dit_hidden).shape}")
 
     # HASTE: Schedule alignment termination
     haste = HASTEScheduler(
@@ -317,7 +288,7 @@ def demo_reg_guidance():
 def demo_sprint():
     """Demonstrate SPRINT token dropping for efficient training."""
     print("\n" + "=" * 60)
-    print("Demo: SPRINT - Sparse-Dense Residual Fusion (9.8x Savings)")
+    print("Demo: SPRINT - Sparse-Dense Residual Fusion")
     print("=" * 60)
 
     # Create base DiT
@@ -385,7 +356,7 @@ def demo_sprint():
 def demo_repa_e():
     """Demonstrate REPA-E for end-to-end VAE + DiT training."""
     print("\n" + "=" * 60)
-    print("Demo: REPA-E - End-to-End VAE + DiT Training (45x Speedup)")
+    print("Demo: REPA-E - End-to-End VAE + DiT Training")
     print("=" * 60)
 
     # Create simple VAE
@@ -411,11 +382,11 @@ def demo_repa_e():
         def decode(self, z):
             return self.decoder(z)
 
-    # Create simple frozen encoder
+    # Create simple frozen encoder: [B, 3, 32, 32] -> [B, 64, out_dim]
     class SimpleEncoder(nn.Module):
         def __init__(self, out_dim=768):
             super().__init__()
-            self.proj = nn.Linear(32 * 8 * 8, out_dim)
+            self.proj = nn.Linear(3 * 32 * 32, out_dim)
 
         def forward(self, x):
             # Flatten and project
@@ -442,12 +413,7 @@ def demo_repa_e():
     )
 
     # REPA-E config
-    config = REPAEConfig(
-        repa_weight=1.0,
-        diffusion_weight=1.0,
-        timestep_threshold=0.5,
-        vae_grad_scale=0.1,  # Lower LR for VAE
-    )
+    config = REPAEConfig(repa_weight=1.0, diffusion_weight=1.0)
     print(
         f"\nREPA-E config: repa_weight={config.repa_weight}, "
         f"diffusion_weight={config.diffusion_weight}"
@@ -467,8 +433,8 @@ def demo_repa_e():
     images = torch.randn(4, 3, 32, 32)  # Batch of images
     timesteps = torch.rand(4)
 
-    # Note: In real usage, you'd have proper data and longer training
-    # This is just to demonstrate the API
+    # trainer.compute_loss(images, timesteps) additionally needs a DiT exposing
+    # forward_with_hidden(x, t) -> {"prediction", "hidden_states"}.
     print(f"\nInput images: {images.shape}")
     print(f"Timesteps: {timesteps.shape}")
 
@@ -584,11 +550,10 @@ def demo_full_pipeline():
     print("3. Configured conditioning (10 classes, 10% CFG dropout)")
 
     # 4. Setup REPA
-    _repa_proj = REPAProjection(hidden_size, target_dim=768, proj_dim=128)
     _repa_loss = REPALoss(hidden_size, target_dim=768, proj_dim=128)
     _haste = HASTEScheduler(termination_step=10000)
     print("4. Setup REPA + HASTE")
-    del _repa_proj, _repa_loss, _haste
+    del _repa_loss, _haste
 
     # 5. Setup VeCoR
     vecor = VelocityContrastiveRegularization(temperature=0.1, weight=0.1)

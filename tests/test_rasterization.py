@@ -341,3 +341,36 @@ class TestCaching:
         ZOrderCurve._z_order_curve_2d(3)
         info = ZOrderCurve._z_order_curve_2d.cache_info()
         assert info.hits == 1
+
+
+class TestRegressions:
+    @pytest.mark.parametrize("order", ["DHW", "WHD", "HWD"])
+    @pytest.mark.parametrize("channels", [None, 2])
+    def test_raster_3d_round_trip_non_cubic(self, order, channels):
+        """Regression: WHD/HWD inverses assumed a cubic volume."""
+        d, h, w = 3, 4, 5
+        shape = (2, d, h, w) if channels is None else (2, channels, d, h, w)
+        spatial = torch.arange(int(np.prod(shape))).reshape(shape)
+        sequence = RasterScan.spatial_to_sequence_3d(spatial, order=order)
+        recovered = RasterScan.sequence_to_spatial_3d(sequence, d, h, w, order=order)
+        assert torch.equal(recovered, spatial)
+
+    def test_scurve_inverse_does_not_mutate_input(self):
+        """Regression: sequence_to_spatial_{2,3}d un-flipped rows in place on a view of the input."""
+        seq2 = SCurve.spatial_to_sequence_2d(torch.arange(2 * 4 * 5).reshape(2, 4, 5))
+        before = seq2.clone()
+        SCurve.sequence_to_spatial_2d(seq2, 4, 5)
+        assert torch.equal(seq2, before)
+
+        seq3 = SCurve.spatial_to_sequence_3d(torch.arange(2 * 3 * 4 * 5).reshape(2, 3, 4, 5))
+        before = seq3.clone()
+        SCurve.sequence_to_spatial_3d(seq3, 3, 4, 5)
+        assert torch.equal(seq3, before)
+
+    @pytest.mark.parametrize("order", [1, 2, 3])
+    def test_hilbert_3d_steps_are_unit(self, order):
+        """Regression: the old 3D 'Hilbert' curve jumped up to 7 voxels between consecutive indices."""
+        curve = HilbertCurve._hilbert_curve_3d(order)
+        assert sorted(curve.flatten().tolist()) == list(range(curve.size))
+        coords = np.stack(np.unravel_index(np.argsort(curve, axis=None), curve.shape), axis=1)
+        assert np.all(np.abs(np.diff(coords, axis=0)).sum(axis=1) == 1)

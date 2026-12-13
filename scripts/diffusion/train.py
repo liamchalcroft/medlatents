@@ -3,7 +3,6 @@
 import argparse
 import glob
 import os
-import random
 import sys
 
 import numpy as np
@@ -21,11 +20,9 @@ from medlatents.diffusion.continuous import ContinuousGaussianDiffusion  # noqa:
 from medlatents.networks.diffusion_transformer import ContinuousDiT  # noqa: E402
 from training_utils import (  # noqa: E402
     MODEL_CONFIGS,
-    Epoch,
-    Metric,
-    WandBID,
     get_lr,
     get_wandb_init_kwargs,
+    seed_worker,
 )
 
 
@@ -81,21 +78,11 @@ def get_loaders(args) -> tuple[DataLoader, DataLoader]:
         train_dataset = ContinuousLatentDataset(args.train_pattern)
         val_dataset = ContinuousLatentDataset(args.val_pattern)
 
-    generator = None
-    worker_init_fn = None
-    if args.seed is not None:
-        if not isinstance(args.seed, int):
-            raise TypeError(f"seed must be an int, got {type(args.seed)}")
-        generator = torch.Generator()
-        generator.manual_seed(args.seed)
-
-        def _seed_worker(worker_id: int) -> None:
-            worker_seed = (args.seed + worker_id) % 2**32
-            random.seed(worker_seed)
-            np.random.seed(worker_seed)
-            torch.manual_seed(worker_seed)
-
-        worker_init_fn = _seed_worker
+    if args.seed is not None and not isinstance(args.seed, int):
+        raise TypeError(f"seed must be an int, got {type(args.seed)}")
+    seeded = args.seed is not None
+    train_gen = torch.Generator().manual_seed(args.seed) if seeded else None
+    val_gen = torch.Generator().manual_seed(args.seed + 1) if seeded else None
 
     train_loader = DataLoader(
         train_dataset,
@@ -103,8 +90,8 @@ def get_loaders(args) -> tuple[DataLoader, DataLoader]:
         shuffle=True,
         num_workers=4,
         pin_memory=True,
-        generator=generator,
-        worker_init_fn=worker_init_fn,
+        generator=train_gen,
+        worker_init_fn=seed_worker,
     )
     val_loader = DataLoader(
         val_dataset,
@@ -112,8 +99,8 @@ def get_loaders(args) -> tuple[DataLoader, DataLoader]:
         shuffle=False,
         num_workers=4,
         pin_memory=True,
-        generator=generator,
-        worker_init_fn=worker_init_fn,
+        generator=val_gen,
+        worker_init_fn=seed_worker,
     )
     return train_loader, val_loader
 
@@ -272,15 +259,15 @@ def run_model(args, train_loader, val_loader):
             ckpt_data = {
                 "net": model.state_dict(),
                 "opt": opt.state_dict(),
-                "wandb": WandBID(wandb.run.id).state_dict(),
-                "epoch": Epoch(epoch).state_dict(),
-                "metric": Metric(metric_best).state_dict(),
+                "wandb": wandb.run.id,
+                "epoch": epoch,
+                "metric": metric_best,
                 "hparams": model_kwargs,
             }
 
             if val_loss < metric_best:
                 metric_best = val_loss
-                ckpt_data["metric"] = Metric(metric_best).state_dict()
+                ckpt_data["metric"] = metric_best
                 torch.save(
                     ckpt_data,
                     os.path.join(args.logdir, args.name, "checkpoint_best.pt"),

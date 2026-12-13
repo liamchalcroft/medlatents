@@ -82,7 +82,8 @@ class SCurve:
         Returns:
             spatial: [batch, channels, height, width] or [batch, height, width]
         """
-        # Reverse serpentine by flipping every other row
+        # Work on a copy: the un-flip below is in place and must not touch the caller's tensor.
+        sequence = sequence.clone()
         if order == "row":
             # Reshape to spatial
             if sequence.dim() == 3:
@@ -171,7 +172,8 @@ class SCurve:
         Returns:
             spatial: [batch, channels, D, H, W] or [batch, D, H, W]
         """
-        # Reshape
+        # Work on a copy: the un-flip below is in place and must not touch the caller's tensor.
+        sequence = sequence.clone()
         if sequence.dim() == 3:
             batch, channels, seq_len = sequence.shape
             spatial = sequence.view(batch, channels, depth, height, width)

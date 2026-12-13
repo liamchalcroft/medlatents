@@ -1,10 +1,15 @@
-"""Evaluate generated MedMNIST samples.
+"""Latent-space sanity statistics for generated MedMNIST samples.
 
-Computes:
-- Reconstruction quality (MSE, PSNR, SSIM) vs ground truth
-- Vocabulary usage for discrete (unique tokens / total vocabulary)
-- Latent distribution statistics for continuous (mean, std)
-- Generation quality metrics
+Generated samples are unconditional, so they are compared with the reference
+split as *distributions*, never element by element:
+
+- discrete: codebook usage and entropy, and the total-variation distance
+  between generated and reference token frequencies
+- continuous: summary statistics and the 1-D Wasserstein distance between the
+  pooled generated and reference latent values
+
+Image-space quality (FID-192) is computed by
+``scripts/evaluate_chestmnist_generation.py``.
 
 Usage:
     # Evaluate discrete generation
@@ -18,8 +23,7 @@ Usage:
     python examples/evaluate_medmnist.py \
         --generated generated_latents.npz \
         --ground_truth test_latents.npz \
-        --token_type continuous \
-        --latent_shape 4 8 8
+        --token_type continuous
 """
 
 from __future__ import annotations
@@ -44,9 +48,6 @@ def parse_args():
     parser.add_argument(
         "--vocab_size", type=int, default=512, help="Vocabulary size for discrete tokens"
     )
-    parser.add_argument(
-        "--latent_shape", type=int, nargs="+", default=[4, 8, 8], help="Shape of latents (C, H, W)"
-    )
 
     parser.add_argument("--output", type=str, default=None, help="Output JSON file for metrics")
 
@@ -54,31 +55,19 @@ def parse_args():
 
 
 def compute_vocabulary_usage(tokens: np.ndarray, vocab_size: int) -> dict:
-    """Compute vocabulary usage statistics for discrete tokens."""
-    unique_tokens = np.unique(tokens)
-    num_unique = len(unique_tokens)
-
-    usage_ratio = num_unique / vocab_size
-    token_counts = np.bincount(tokens.flatten(), minlength=vocab_size)
-    used_mask = token_counts > 0
-    usage_fraction = used_mask.sum() / vocab_size
-
+    """Codebook usage and unigram entropy (nats) of discrete tokens."""
+    counts = np.bincount(tokens.ravel(), minlength=vocab_size)
+    probs = counts[counts > 0] / tokens.size
     return {
-        "unique_tokens": int(num_unique),
+        "unique_tokens": int((counts > 0).sum()),
         "vocab_size": vocab_size,
-        "usage_ratio": float(usage_ratio),
-        "usage_fraction": float(usage_fraction),
-        "entropy": float(
-            -np.sum(
-                (token_counts[used_mask] / tokens.size)
-                * np.log(token_counts[used_mask] / tokens.size + 1e-10)
-            )
-        ),
+        "usage_fraction": float((counts > 0).sum() / vocab_size),
+        "entropy": float(-(probs * np.log(probs)).sum()),
     }
 
 
 def compute_latent_statistics(latents: np.ndarray) -> dict:
-    """Compute distribution statistics for continuous latents."""
+    """Summary statistics of continuous latents."""
     return {
         "mean": float(np.mean(latents)),
         "std": float(np.std(latents)),
@@ -88,102 +77,36 @@ def compute_latent_statistics(latents: np.ndarray) -> dict:
     }
 
 
-def compute_psnr(gt: np.ndarray, pred: np.ndarray, data_range: float | None = None) -> float:
-    """Compute Peak Signal-to-Noise Ratio."""
-    if data_range is None:
-        data_range = max(gt.max(), pred.max()) - min(gt.min(), pred.min())
-
-    mse = np.mean((gt - pred) ** 2)
-    if mse == 0:
-        return float("inf")
-
-    return 10 * np.log10((data_range**2) / mse)
-
-
-def compute_ssim(gt: np.ndarray, pred: np.ndarray, data_range: float | None = None) -> float:
-    """Compute Structural Similarity Index (simplified version)."""
-    if data_range is None:
-        data_range = max(gt.max(), pred.max()) - min(gt.min(), pred.min())
-
-    gt_mean, gt_std = gt.mean(), gt.std() + 1e-10
-    pred_mean, pred_std = pred.mean(), pred.std() + 1e-10
-
-    covariance = np.mean((gt - gt_mean) * (pred - pred_mean))
-
-    c1 = (0.01 * data_range) ** 2
-    c2 = (0.03 * data_range) ** 2
-
-    ssim = ((2 * gt_mean * pred_mean + c1) * (2 * covariance + c2)) / (
-        (gt_mean**2 + pred_mean**2 + c1) * (gt_std**2 + pred_std**2 + c2)
-    )
-
-    return float(ssim)
-
-
-def compute_mse(gt: np.ndarray, pred: np.ndarray) -> float:
-    """Compute Mean Squared Error."""
-    return float(np.mean((gt - pred) ** 2))
-
-
-def compute_mae(gt: np.ndarray, pred: np.ndarray) -> float:
-    """Compute Mean Absolute Error."""
-    return float(np.mean(np.abs(gt - pred)))
-
-
-def normalize_to_01(arr: np.ndarray) -> np.ndarray:
-    """Normalize array to [0, 1] range."""
-    arr_min, arr_max = arr.min(), arr.max()
-    if arr_max - arr_min > 0:
-        return (arr - arr_min) / (arr_max - arr_min)
-    return arr - arr_min
-
-
 def evaluate_discrete(
     generated_tokens: np.ndarray,
-    ground_truth: np.ndarray | None,
+    reference: np.ndarray | None,
     vocab_size: int,
 ) -> dict:
-    """Evaluate discrete token generation."""
-    metrics = {}
-
-    metrics["vocabulary_usage"] = compute_vocabulary_usage(generated_tokens, vocab_size)
-
-    if ground_truth is not None:
-        metrics["reconstruction"] = {
-            "mse": compute_mse(
-                ground_truth.astype(np.float32), generated_tokens.astype(np.float32)
-            ),
-            "psnr": compute_psnr(
-                normalize_to_01(ground_truth.astype(np.float32)),
-                normalize_to_01(generated_tokens.astype(np.float32)),
-            ),
+    metrics = {"vocabulary_usage": compute_vocabulary_usage(generated_tokens, vocab_size)}
+    if reference is not None:
+        gen_p = np.bincount(generated_tokens.ravel(), minlength=vocab_size) / generated_tokens.size
+        ref_p = np.bincount(reference.ravel(), minlength=vocab_size) / reference.size
+        metrics["reference_comparison"] = {
+            "reference_usage": compute_vocabulary_usage(reference, vocab_size),
+            "token_frequency_tv_distance": float(0.5 * np.abs(gen_p - ref_p).sum()),
         }
-
     return metrics
 
 
-def evaluate_continuous(
-    generated_latents: np.ndarray,
-    ground_truth: np.ndarray | None,
-    latent_shape: list,
-) -> dict:
-    """Evaluate continuous latent generation."""
-    metrics = {}
+def evaluate_continuous(generated_latents: np.ndarray, reference: np.ndarray | None) -> dict:
+    from scipy.stats import wasserstein_distance
 
-    metrics["latent_statistics"] = compute_latent_statistics(generated_latents)
-
-    if ground_truth is not None:
-        gt_stats = compute_latent_statistics(ground_truth)
-
-        metrics["distribution_comparison"] = {
-            "mean_diff": float(np.abs(metrics["latent_statistics"]["mean"] - gt_stats["mean"])),
-            "std_diff": float(np.abs(metrics["latent_statistics"]["std"] - gt_stats["std"])),
-            "wasserstein_dist": float(
-                np.abs(metrics["latent_statistics"]["mean"] - gt_stats["mean"])
-                + np.abs(metrics["latent_statistics"]["std"] - gt_stats["std"])
+    metrics = {"latent_statistics": compute_latent_statistics(generated_latents)}
+    if reference is not None:
+        ref_stats = compute_latent_statistics(reference)
+        gen_stats = metrics["latent_statistics"]
+        metrics["reference_comparison"] = {
+            "mean_diff": abs(gen_stats["mean"] - ref_stats["mean"]),
+            "std_diff": abs(gen_stats["std"] - ref_stats["std"]),
+            "value_wasserstein_1d": float(
+                wasserstein_distance(generated_latents.ravel(), reference.ravel())
             ),
         }
-
     return metrics
 
 
@@ -231,7 +154,7 @@ def main():
             elif "latents" in ground_truth_data:
                 ground_truth = ground_truth_data["latents"]
 
-        metrics = evaluate_continuous(generated, ground_truth, args.latent_shape)
+        metrics = evaluate_continuous(generated, ground_truth)
 
     print("\n" + "=" * 60)
     print("EVALUATION RESULTS")

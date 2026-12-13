@@ -1,379 +1,15 @@
-"""Advanced training losses for generative models.
+"""Auxiliary training losses and token-level metrics.
 
-Provides:
-- Consistency distillation losses for faster sampling
-- Min-SNR weighting for diffusion training
-- Velocity parameterization losses
+- Discrete-token objectives: focal loss, label smoothing, logit temperature
+  scaling, token dropout, logit distillation, perplexity / token accuracy.
+- Flow matching: VeCoR velocity contrastive regularisation.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-if TYPE_CHECKING:
-    pass
-
-
-class ConsistencyDistillationLoss(nn.Module):
-    """Consistency distillation loss for training fast samplers.
-
-    Trains a student model to match multi-step teacher predictions
-    with single-step inference. Key for 1-4 step generation.
-
-    Reference:
-    - "Consistency Models" (arXiv:2303.01469)
-    - "Improved Techniques for Training Consistency Models" (arXiv:2310.14189)
-
-    Usage:
-        loss_fn = ConsistencyDistillationLoss(teacher, student)
-
-        # During training
-        x_t, t = sample_noisy_data(x_0)
-        loss = loss_fn(student, x_0, x_t, t)
-    """
-
-    def __init__(
-        self,
-        teacher: nn.Module,
-        target_ema: nn.Module | None = None,
-        sigma_min: float = 0.002,
-        sigma_max: float = 80.0,
-        rho: float = 7.0,
-        num_scales: int = 40,
-        loss_type: str = "cosine",  # 'l2', 'l1', 'cosine', 'huber'
-    ):
-        """Initialize consistency distillation loss.
-
-        Args:
-            teacher: Pre-trained diffusion teacher model
-            target_ema: EMA of student for target (None = use teacher)
-            sigma_min: Minimum noise level
-            sigma_max: Maximum noise level
-            rho: Schedule parameter
-            num_scales: Number of discretization steps
-            loss_type: Type of reconstruction loss
-        """
-        super().__init__()
-        self.teacher = teacher
-        self.target_ema = target_ema
-        self.sigma_min = sigma_min
-        self.sigma_max = sigma_max
-        self.rho = rho
-        self.num_scales = num_scales
-        self.loss_type = loss_type
-
-        # Precompute sigma schedule
-        self.register_buffer(
-            "sigmas", self._compute_karras_sigmas(num_scales, sigma_min, sigma_max, rho)
-        )
-
-    def _compute_karras_sigmas(
-        self,
-        n: int,
-        sigma_min: float,
-        sigma_max: float,
-        rho: float,
-    ) -> torch.Tensor:
-        """Compute Karras et al. noise schedule."""
-        ramp = torch.linspace(0, 1, n)
-        min_inv_rho = sigma_min ** (1 / rho)
-        max_inv_rho = sigma_max ** (1 / rho)
-        sigmas = (max_inv_rho + ramp * (min_inv_rho - max_inv_rho)) ** rho
-        return sigmas
-
-    def forward(
-        self,
-        student: nn.Module,
-        x_0: torch.Tensor,
-        x_t: torch.Tensor | None = None,
-        t: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Compute consistency distillation loss.
-
-        Args:
-            student: Student model to train
-            x_0: Clean data samples [batch, seq_len] or [batch, seq_len, vocab]
-            x_t: Noisy samples (computed if None)
-            t: Timesteps (sampled if None)
-
-        Returns:
-            Scalar loss value
-        """
-        batch_size = x_0.size(0)
-        device = x_0.device
-
-        # Sample timesteps (adjacent pairs)
-        n = torch.randint(1, self.num_scales, (batch_size,), device=device)
-
-        # Get sigmas at timesteps (registered buffer)
-        sigmas: torch.Tensor = self.get_buffer("sigmas")  # type: ignore[assignment]
-        t_n = sigmas[n]
-        t_n_minus_1 = sigmas[n - 1]
-
-        # Get noisy samples at t_n
-        if x_t is None:
-            noise = torch.randn_like(x_0.float())
-            x_t_n = x_0.float() + t_n.view(-1, 1) * noise
-        else:
-            x_t_n = x_t
-
-        # Teacher denoising step: x_t_n -> x_t_{n-1}
-        with torch.no_grad():
-            # Call teacher model
-            if hasattr(self.teacher, "forward"):
-                teacher_pred = self.teacher.forward(x_t_n, t_n)
-            else:
-                teacher_pred = self.teacher(x_t_n, t_n)  # type: ignore
-            # Euler step to t_{n-1}
-            x_t_n_minus_1 = x_t_n + (t_n_minus_1 - t_n).view(-1, 1) * teacher_pred
-
-        # Student predictions at both timesteps
-        student_pred_n = student(x_t_n, t_n)
-
-        # Target: either EMA or teacher at t_{n-1}
-        with torch.no_grad():
-            if self.target_ema is not None:
-                target_pred = self.target_ema(x_t_n_minus_1, t_n_minus_1)
-            else:
-                target_pred = self.teacher(x_t_n_minus_1, t_n_minus_1)
-
-        # Consistency loss: student at t_n should match target at t_{n-1}
-        loss = self._compute_loss(student_pred_n, target_pred)
-
-        return loss
-
-    def _compute_loss(
-        self,
-        pred: torch.Tensor,
-        target: torch.Tensor,
-    ) -> torch.Tensor:
-        """Compute reconstruction loss between predictions."""
-        if self.loss_type == "l2":
-            return F.mse_loss(pred, target)
-        elif self.loss_type == "l1":
-            return F.l1_loss(pred, target)
-        elif self.loss_type == "huber":
-            return F.huber_loss(pred, target, delta=0.5)
-        elif self.loss_type == "cosine":
-            # Cosine distance in feature space (1 - mean cosine similarity).
-            pred_norm = F.normalize(pred.float(), dim=-1)
-            target_norm = F.normalize(target.float(), dim=-1)
-            return 1 - (pred_norm * target_norm).sum(dim=-1).mean()
-        else:
-            raise ValueError(f"Unknown loss type: {self.loss_type}")
-
-
-class MinSNRWeightedLoss(nn.Module):
-    """Min-SNR weighted loss for balanced diffusion training.
-
-    Weights the loss by min(SNR, gamma) / gamma to balance
-    contributions across noise levels.
-
-    Reference:
-    - "Efficient Diffusion Training via Min-SNR Weighting Strategy" (arXiv:2303.09556)
-    """
-
-    def __init__(
-        self,
-        gamma: float = 5.0,
-        base_loss: str = "mse",
-    ):
-        """Initialize min-SNR loss.
-
-        Args:
-            gamma: SNR clipping threshold (default 5.0)
-            base_loss: Base loss function ('mse', 'l1', 'huber')
-        """
-        super().__init__()
-        self.gamma = gamma
-        self.base_loss = base_loss
-
-    def forward(
-        self,
-        pred: torch.Tensor,
-        target: torch.Tensor,
-        timesteps: torch.Tensor,
-        alphas_cumprod: torch.Tensor,
-    ) -> torch.Tensor:
-        """Compute min-SNR weighted loss.
-
-        Args:
-            pred: Model predictions [batch, ...]
-            target: Target values [batch, ...]
-            timesteps: Timestep indices [batch]
-            alphas_cumprod: Cumulative alpha schedule [num_timesteps]
-
-        Returns:
-            Weighted loss
-        """
-        # Compute SNR at each timestep
-        alpha_t = alphas_cumprod[timesteps]
-        snr = alpha_t / (1 - alpha_t)
-
-        # Min-SNR weighting
-        weights = torch.clamp(snr, max=self.gamma) / self.gamma
-
-        # Compute base loss per sample
-        if self.base_loss == "mse":
-            loss = F.mse_loss(pred, target, reduction="none")
-        elif self.base_loss == "l1":
-            loss = F.l1_loss(pred, target, reduction="none")
-        elif self.base_loss == "huber":
-            loss = F.huber_loss(pred, target, reduction="none")
-        else:
-            raise ValueError(f"Unknown base loss: {self.base_loss}")
-
-        # Reduce over non-batch dimensions
-        loss = loss.flatten(start_dim=1).mean(dim=1)
-
-        # Apply weights
-        weighted_loss = (weights * loss).mean()
-
-        return weighted_loss
-
-
-class VelocityPredictionLoss(nn.Module):
-    """V-prediction loss for improved high-noise training.
-
-    Instead of predicting noise (epsilon), predicts the velocity
-    v = alpha * epsilon - sigma * x_0, which has more stable gradients
-    at high noise levels.
-
-    Reference:
-    - "Progressive Distillation for Fast Sampling of Diffusion Models" (arXiv:2202.00512)
-    """
-
-    def __init__(
-        self,
-        loss_type: str = "mse",
-        snr_weighting: bool = True,
-        gamma: float = 5.0,
-    ):
-        """Initialize v-prediction loss.
-
-        Args:
-            loss_type: Base loss type
-            snr_weighting: Apply SNR weighting
-            gamma: SNR clipping threshold
-        """
-        super().__init__()
-        self.loss_type = loss_type
-        self.snr_weighting = snr_weighting
-        self.gamma = gamma
-
-    def forward(
-        self,
-        v_pred: torch.Tensor,
-        x_0: torch.Tensor,
-        noise: torch.Tensor,
-        alpha: torch.Tensor,
-        sigma: torch.Tensor,
-    ) -> torch.Tensor:
-        """Compute v-prediction loss.
-
-        Args:
-            v_pred: Model's velocity prediction [batch, ...]
-            x_0: Clean samples [batch, ...]
-            noise: Noise that was added [batch, ...]
-            alpha: Alpha values at current timesteps [batch, 1, ...]
-            sigma: Sigma values at current timesteps [batch, 1, ...]
-
-        Returns:
-            Scalar loss
-        """
-        # Compute target velocity
-        v_target = alpha * noise - sigma * x_0
-
-        # Compute base loss
-        if self.loss_type == "mse":
-            loss = F.mse_loss(v_pred, v_target, reduction="none")
-        elif self.loss_type == "l1":
-            loss = F.l1_loss(v_pred, v_target, reduction="none")
-        else:
-            raise ValueError(f"Unknown loss type: {self.loss_type}")
-
-        # Reduce over non-batch dimensions
-        loss = loss.flatten(start_dim=1).mean(dim=1)
-
-        # Apply SNR weighting
-        if self.snr_weighting:
-            snr = (alpha.squeeze() ** 2) / (sigma.squeeze() ** 2 + 1e-8)
-            weights = torch.clamp(snr, max=self.gamma) / self.gamma
-            loss = weights * loss
-
-        return loss.mean()
-
-
-class DiscreteFlowMatchingLoss(nn.Module):
-    """Flow matching loss for discrete tokens.
-
-    Trains a model to predict the probability flow from source
-    to target distribution.
-
-    Reference:
-    - "Discrete Flow Matching" (arXiv:2407.15595)
-    """
-
-    def __init__(
-        self,
-        vocab_size: int,
-        interpolation: str = "linear",  # 'linear', 'geodesic'
-        loss_type: str = "ce",  # 'ce', 'kl'
-    ):
-        """Initialize discrete flow matching loss.
-
-        Args:
-            vocab_size: Size of vocabulary
-            interpolation: Type of interpolation between distributions
-            loss_type: Loss function type
-        """
-        super().__init__()
-        self.vocab_size = vocab_size
-        self.interpolation = interpolation
-        self.loss_type = loss_type
-
-    def forward(
-        self,
-        logits: torch.Tensor,
-        x_1: torch.Tensor,
-        x_t: torch.Tensor,
-        t: torch.Tensor,
-    ) -> torch.Tensor:
-        """Compute discrete flow matching loss.
-
-        Args:
-            logits: Model output logits [batch, seq_len, vocab_size]
-            x_1: Target tokens [batch, seq_len]
-            x_t: Interpolated tokens at time t [batch, seq_len]
-            t: Timesteps [batch]
-
-        Returns:
-            Scalar loss
-        """
-        batch_size, seq_len = x_1.shape
-
-        if self.loss_type == "ce":
-            # Cross-entropy: predict target x_1
-            loss = F.cross_entropy(logits.view(-1, self.vocab_size), x_1.view(-1), reduction="mean")
-        elif self.loss_type == "kl":
-            # KL divergence to target one-hot
-            probs = F.softmax(logits, dim=-1)
-            target_probs = F.one_hot(x_1, self.vocab_size).float()
-
-            # Interpolate target based on t
-            t_expanded = t.view(-1, 1, 1)
-            target_probs = t_expanded * target_probs + (1 - t_expanded) / self.vocab_size
-
-            # Use safe log to avoid log(0) = -inf
-            loss = F.kl_div((probs + 1e-10).log(), target_probs, reduction="batchmean")
-        else:
-            raise ValueError(f"Unknown loss type: {self.loss_type}")
-
-        return loss
 
 
 class FocalLoss(nn.Module):
@@ -644,19 +280,13 @@ class VelocityContrastiveRegularization(nn.Module):
         Hong et al., "VeCoR - Velocity Contrastive Regularization for Flow Matching"
         arXiv:2511.18942
 
-    Results:
-        - 22% FID reduction on SiT-XL/2
-        - 35% FID reduction on REPA-SiT-XL/2
-        - 32% FID reduction on text-to-image (MS-COCO)
-
     Args:
         temperature: Temperature for contrastive softmax (lower = harder negatives)
         weight: Weight for VeCoR loss term relative to main loss
-        negative_mode: How to construct negative samples
-            - 'roll': Roll batch dimension (default, simple and effective)
-            - 'shuffle': Random permutation
-            - 'hard': Use semantically hard negatives (requires additional info)
-        margin: Optional margin for contrastive loss (0 = no margin)
+        negative_mode: How to pick each sample's negative target
+            - 'roll': the next sample in the batch
+            - 'shuffle': a random other sample (derangement)
+        margin: Subtracted from the positive cosine similarity (0 = no margin)
 
     Usage:
         vecor = VelocityContrastiveRegularization(temperature=0.1, weight=0.1)
@@ -714,11 +344,12 @@ class VelocityContrastiveRegularization(nn.Module):
         # Create negative targets by rolling/shuffling batch
         if self.negative_mode == "roll":
             v_negative = torch.roll(v_target, shifts=1, dims=0)
-        else:  # shuffle
-            perm = torch.randperm(batch_size, device=v_target.device)
-            # Ensure no sample is paired with itself
-            while (perm == torch.arange(batch_size, device=v_target.device)).any():
-                perm = torch.randperm(batch_size, device=v_target.device)
+        else:  # shuffle: random permutation without fixed points (no host sync)
+            keys = torch.rand(batch_size, device=v_target.device)
+            order = keys.argsort()
+            # Map each sample to the next one in a random cyclic order.
+            perm = torch.empty_like(order)
+            perm[order] = order.roll(-1)
             v_negative = v_target[perm]
 
         # Flatten spatial/sequence dimensions for similarity computation
@@ -817,10 +448,6 @@ class ContrastiveFlowMatchingLoss(nn.Module):
 
 
 __all__ = [
-    "ConsistencyDistillationLoss",
-    "MinSNRWeightedLoss",
-    "VelocityPredictionLoss",
-    "DiscreteFlowMatchingLoss",
     "FocalLoss",
     "LabelSmoothingCrossEntropy",
     "AdaptiveTemperatureScaling",

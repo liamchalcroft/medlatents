@@ -1,16 +1,9 @@
-"""Noise schedules for discrete diffusion models.
-
-Includes improvements from 2024-2025 literature:
-- Zero-Terminal SNR correction (WACV 2024)
-- Min-SNR loss weighting
-- Log-SNR importance sampling
+"""Beta schedules, D3PM transition matrices and SNR utilities.
 
 References:
-- "Common Diffusion Noise Schedules and Sample Steps are Flawed" (WACV 2024)
-- "Efficient Diffusion Training via Min-SNR Weighting Strategy"
-
-Note: Shared SNR utilities (compute_snr, compute_log_snr, min_snr_weighting, enforce_zero_terminal_snr)
-are imported from common/time.py to avoid duplication.
+- Austin et al., "Structured Denoising Diffusion Models in Discrete State-Spaces" (D3PM)
+- Lin et al., "Common Diffusion Noise Schedules and Sample Steps are Flawed" (WACV 2024)
+- Hang et al., "Efficient Diffusion Training via Min-SNR Weighting Strategy" (ICCV 2023)
 """
 
 import math
@@ -210,50 +203,20 @@ def compute_transition_matrices(
     return Q_t, Q_bar_t, Q_bar_t_minus_1
 
 
-# =============================================================================
-# Zero-Terminal SNR and SNR Utilities (2024 improvements)
-# =============================================================================
-# Note: These are diffusion-specific implementations. For general SNR utilities,
-# see medlatents.common.time (compute_snr, compute_log_snr, min_snr_weighting).
-# The diffusion-specific versions here use slightly different formulations
-# optimized for discrete diffusion models.
-
-
 def enforce_zero_terminal_snr(betas: torch.Tensor) -> torch.Tensor:
-    """Enforce zero terminal SNR by rescaling alphas_cumprod.
+    """Rescale a beta schedule to zero terminal SNR (Lin et al., 2024, Algorithm 1).
 
-    Standard schedules have non-zero SNR at the final timestep,
-    causing train/inference mismatch. This correction ensures
-    the schedule ends at pure noise (SNR=0).
-
-    Reference: "Common Diffusion Noise Schedules and Sample Steps are Flawed" (WACV 2024)
-
-    Args:
-        betas: Original beta schedule [timesteps]
-
-    Returns:
-        Corrected betas with zero terminal SNR
+    sqrt(alpha_bar) is shifted so its last value is 0 and rescaled so its first
+    value is unchanged. The last beta becomes 1, so epsilon-prediction is
+    ill-posed at the final step; pair this with v-prediction.
     """
-    alphas = 1.0 - betas
-    alphas_cumprod = torch.cumprod(alphas, dim=0)
+    alphas_bar_sqrt = torch.cumprod(1.0 - betas, dim=0).sqrt()
+    first, last = alphas_bar_sqrt[0].clone(), alphas_bar_sqrt[-1].clone()
+    alphas_bar_sqrt = (alphas_bar_sqrt - last) * first / (first - last)
 
-    # Rescale sqrt(alpha_cumprod) to have zero terminal value
-    alphas_cumprod_sqrt = torch.sqrt(alphas_cumprod)
-
-    # Shift so terminal is zero
-    alphas_cumprod_sqrt_shifted = alphas_cumprod_sqrt - alphas_cumprod_sqrt[-1]
-    alphas_cumprod_sqrt_shifted = alphas_cumprod_sqrt_shifted / alphas_cumprod_sqrt_shifted[0]
-
-    # Convert back to alphas_cumprod and betas
-    alphas_cumprod_new = alphas_cumprod_sqrt_shifted**2
-    alphas_cumprod_new[-1] = 0.0  # Exactly zero terminal
-
-    # Reconstruct alphas from alphas_cumprod
-    alphas_new = alphas_cumprod_new.clone()
-    alphas_new[1:] = alphas_cumprod_new[1:] / alphas_cumprod_new[:-1].clamp(min=1e-8)
-    betas_new = 1.0 - alphas_new
-
-    return betas_new.clamp(1e-5, 0.9999)
+    alphas_bar = alphas_bar_sqrt**2
+    alphas = torch.cat([alphas_bar[:1], alphas_bar[1:] / alphas_bar[:-1]])
+    return 1.0 - alphas
 
 
 def compute_snr(alphas_cumprod: torch.Tensor) -> torch.Tensor:
@@ -283,19 +246,10 @@ def compute_log_snr(alphas_cumprod: torch.Tensor) -> torch.Tensor:
 
 
 def min_snr_weighting(snr: torch.Tensor, gamma: float = 5.0) -> torch.Tensor:
-    """Min-SNR weighting for loss.
+    """Min-SNR-gamma weight ``min(SNR, gamma) / SNR`` for an epsilon-prediction MSE loss.
 
-    Reweights the loss to emphasize timesteps with lower SNR,
-    which are harder to denoise.
-
-    Reference: "Efficient Diffusion Training via Min-SNR Weighting Strategy"
-
-    Args:
-        snr: SNR values at each timestep
-        gamma: Min-SNR gamma value (higher = more uniform weighting)
-
-    Returns:
-        Weight for each timestep
+    Takes the SNR itself, not log-SNR. For x0-prediction use ``min(SNR, gamma)``;
+    for v-prediction ``min(SNR, gamma) / (SNR + 1)``.
     """
     return torch.minimum(snr, torch.full_like(snr, gamma)) / snr
 
@@ -334,10 +288,10 @@ def sample_timesteps_log_snr_importance(
     log_snr: torch.Tensor,
     concentration: float = 1.0,
 ) -> torch.Tensor:
-    """Sample timesteps with importance sampling around log_SNR = 0.
+    """Sample timestep indices with probability proportional to exp(-c * |log SNR|).
 
-    The log_SNR = 0 point (where signal and noise are equal) is often
-    the most important for learning. This samples more timesteps there.
+    This changes the training distribution over timesteps; the loss is not
+    reweighted, so the objective is no longer the uniform-in-t ELBO.
 
     Args:
         batch_size: Number of timesteps to sample

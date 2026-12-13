@@ -1,35 +1,17 @@
-"""Enhanced conditional training support with ConditioningBundle integration.
-
-This module provides utilities for training with rich conditioning information,
-including support for REPA alignment, multiple conditioning modalities, and
-CFG training.
-"""
+"""Conditional-training helpers built on ``ConditioningBundle``: batch
+preparation with CFG dropout, and a loss wrapper adding REPA / VeCoR terms."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, Protocol, TypeVar
+from typing import Literal
 
 import torch
 import torch.nn as nn
 
 from ..conditioning.bundle import ConditioningBundle, ConditioningConfig
-
-# Type variable for model outputs
-T = TypeVar("T")
-
-
-class ConditionalModel(Protocol):
-    """Protocol for models that accept ConditioningBundle."""
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        bundle: ConditioningBundle,
-        **kwargs,
-    ) -> torch.Tensor:
-        """Forward pass with conditioning bundle."""
-        ...
+from .losses import VelocityContrastiveRegularization
+from .repa import HASTEScheduler, REPALoss
 
 
 @dataclass
@@ -37,16 +19,22 @@ class ConditionalTrainingConfig:
     """Configuration for conditional training.
 
     Attributes:
-        conditioning_config: Model conditioning capabilities
-        class_dropout_prob: CFG dropout probability for class labels
+        conditioning_config: Model conditioning capabilities. Class-labelled
+            batches need ``use_class=True`` so the CFG null label
+            (``num_classes``) is defined.
+        class_dropout_prob: CFG dropout probability for class labels. This, not
+            ``conditioning_config.class_dropout_prob``, is what
+            ``prepare_batch_with_conditioning`` applies.
         text_dropout_prob: CFG dropout probability for text
         use_repa: Whether to use REPA alignment loss
         repa_weight: Weight for REPA loss
-        repa_timestep_threshold: Only apply REPA at t > threshold
+        repa_timestep_threshold: Only apply REPA at t > threshold (larger t = noisier)
         use_vecor: Whether to use VeCoR contrastive loss
         vecor_weight: Weight for VeCoR loss
+        vecor_temperature: VeCoR softmax temperature
         use_haste: Whether to use HASTE termination scheduling
-        haste_termination_step: Step to terminate alignment (for HASTE)
+        haste_termination_step: Step to terminate alignment (default 100000)
+        haste_termination_type: HASTE decay shape after ``haste_termination_step``
     """
 
     conditioning_config: ConditioningConfig | None = None
@@ -59,7 +47,6 @@ class ConditionalTrainingConfig:
     use_repa: bool = False
     repa_weight: float = 0.5
     repa_timestep_threshold: float = 0.5
-    repa_encoder_name: str = "dinov2_vitb14"
 
     # VeCoR contrastive loss
     use_vecor: bool = False
@@ -130,21 +117,21 @@ def prepare_batch_with_conditioning(
 
 
 class ConditionalLossWrapper(nn.Module):
-    """Wrapper that adds REPA and VeCoR losses to a base loss.
+    """Adds optional REPA and VeCoR terms to a base denoising loss.
 
-    This wrapper can be added around any diffusion/flow loss to incorporate
-    representation alignment (REPA) and velocity contrastive regularization
-    (VeCoR) losses.
+    The REPA term is ``repa_weight * REPALoss`` (scaled further by the HASTE
+    schedule if enabled; call :meth:`step` once per optimizer step). The VeCoR
+    term is computed on ``pred`` and ``target``.
 
     Example:
-        >>> base_loss = MSELoss()
         >>> wrapper = ConditionalLossWrapper(
-        ...     base_loss_fn=base_loss,
+        ...     base_loss_fn=nn.MSELoss(),
         ...     config=ConditionalTrainingConfig(use_repa=True),
         ...     repa_projection=REPAProjection(1024, 768),
         ...     frozen_encoder=encoder,
         ... )
-        >>> loss = wrapper(pred, target, hidden_states=hidden, original=x, timesteps=t)
+        >>> losses = wrapper(pred, target, hidden_states=h, original_data=x, timesteps=t)
+        >>> losses["total"].backward()
     """
 
     def __init__(
@@ -157,43 +144,33 @@ class ConditionalLossWrapper(nn.Module):
         super().__init__()
         self.base_loss_fn = base_loss_fn
         self.config = config
-
-        # REPA components
         self.repa_projection = repa_projection
         self.frozen_encoder = frozen_encoder
 
         if config.use_repa:
             if repa_projection is None or frozen_encoder is None:
                 raise ValueError("REPA requires repa_projection and frozen_encoder to be provided")
-
-            # Import REPA loss
-            from .repa import REPALoss
-
             self.repa_loss = REPALoss(
-                hidden_dim=int(getattr(repa_projection, "hidden_dim", 1024)),
-                target_dim=int(getattr(repa_projection, "target_dim", 768)),
-                proj_dim=int(getattr(repa_projection, "proj_dim", 256)),
+                hidden_dim=repa_projection.hidden_dim,  # type: ignore[arg-type]
+                target_dim=repa_projection.target_dim,  # type: ignore[arg-type]
                 timestep_threshold=config.repa_timestep_threshold,
                 weight=config.repa_weight,
+                projection=repa_projection,  # type: ignore[arg-type]
             )
 
         if config.use_vecor:
-            # Import VeCoR loss
-            from .losses import VelocityContrastiveRegularization
-
             self.vecor_loss = VelocityContrastiveRegularization(
                 temperature=config.vecor_temperature,
                 weight=config.vecor_weight,
             )
 
-        # HASTE scheduler
+        # HASTE weight is used as a multiplier on repa_weight, hence initial weight 1.
         self.haste_scheduler = None
         if config.use_haste:
-            from .repa import HASTEScheduler
-
             self.haste_scheduler = HASTEScheduler(
                 termination_step=config.haste_termination_step or 100000,
                 termination_mode=config.haste_termination_type,
+                initial_repa_weight=1.0,
             )
 
         self.current_step = 0
@@ -207,63 +184,40 @@ class ConditionalLossWrapper(nn.Module):
         timesteps: torch.Tensor | None = None,
         **base_loss_kwargs,
     ) -> dict[str, torch.Tensor]:
-        """Compute combined loss with optional REPA and VeCoR.
+        """Compute the combined loss.
 
         Args:
             pred: Model prediction (velocity, noise, or x0)
-            target: Target for denoising loss
-            hidden_states: DiT hidden states for REPA (optional)
-            original_data: Clean data for REPA encoder (optional)
-            timesteps: Current timesteps for REPA threshold (optional)
-            **base_loss_kwargs: Additional args for base loss
+            target: Regression target for ``pred``
+            hidden_states: DiT hidden states for REPA (REPA is skipped if None)
+            original_data: Clean data fed to the frozen encoder (REPA skipped if None)
+            timesteps: ``[batch]`` timesteps for the REPA threshold; all samples
+                are used if None
+            **base_loss_kwargs: Extra arguments for ``base_loss_fn``
 
         Returns:
-            Dict with 'total', 'base', and optional 'repa', 'vecor' losses
+            Dict with ``"total"``, ``"base"`` and, when computed, ``"repa"``/``"vecor"``.
         """
-        losses = {}
-
-        # Base denoising loss
         base_loss = self.base_loss_fn(pred, target, **base_loss_kwargs)
-        losses["base"] = base_loss
+        losses = {"base": base_loss}
         total_loss = base_loss
 
-        # REPA alignment loss
-        if (
-            self.config.use_repa
-            and hidden_states is not None
-            and original_data is not None
-            and self.repa_projection is not None
-        ):
-            # Get HASTE weight (1.0 before termination, decays after)
+        if self.config.use_repa and hidden_states is not None and original_data is not None:
             haste_weight = 1.0
             if self.haste_scheduler is not None:
                 haste_weight = self.haste_scheduler.get_repa_weight(self.current_step)
 
-            if haste_weight > 0 and self.frozen_encoder is not None:
-                # Get encoder features
+            if haste_weight > 0:
                 with torch.no_grad():
                     encoder_features = self.frozen_encoder(original_data)  # type: ignore[misc]
-
-                # Project hidden states
-                proj_hidden = self.repa_projection(hidden_states)  # type: ignore[misc]
-                proj_target = self.repa_projection.project_target(encoder_features)  # type: ignore[misc,union-attr,operator]
-
-                # Compute REPA loss (only at high-noise timesteps)
-                repa_loss = self.repa_loss(
-                    proj_hidden,
-                    proj_target,
-                    timesteps=timesteps,
-                )
+                if timesteps is None:
+                    timesteps = torch.ones(hidden_states.shape[0], device=hidden_states.device)
+                repa_loss = self.repa_loss(hidden_states, encoder_features, timesteps)
                 losses["repa"] = repa_loss
                 total_loss = total_loss + haste_weight * repa_loss
 
-        # VeCoR contrastive loss
-        if self.config.use_vecor and timesteps is not None:
-            vecor_loss = self.vecor_loss(
-                pred,
-                target,
-                timesteps,
-            )
+        if self.config.use_vecor:
+            vecor_loss = self.vecor_loss(pred, target)
             losses["vecor"] = vecor_loss
             total_loss = total_loss + vecor_loss
 
@@ -271,7 +225,7 @@ class ConditionalLossWrapper(nn.Module):
         return losses
 
     def step(self) -> None:
-        """Increment internal step counter (call after each optimizer step)."""
+        """Advance the HASTE step counter (call after each optimizer step)."""
         self.current_step += 1
 
 
@@ -283,23 +237,24 @@ def compute_conditional_loss(
     loss_fn: nn.Module | ConditionalLossWrapper,
     return_hidden: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, dict]:
-    """Compute loss for conditional diffusion/flow training.
+    """Noise the data, run the model with conditioning, and compute the loss.
 
-    This is a high-level utility that handles:
-    1. Sampling noisy data from the noise process
-    2. Forward pass with conditioning
-    3. Loss computation (optionally with REPA/VeCoR)
+    ``noise_process.add_noise(data, t)`` must return an object with ``x_t`` and
+    ``target`` attributes; none of the medlatents diffusion/flow classes expose
+    this interface, so callers supply their own adapter. Hidden states are not
+    extracted, so a ``ConditionalLossWrapper`` contributes no REPA term here.
 
     Args:
-        model: Denoising model
+        model: Denoising model (``forward_with_bundle`` is used if present)
         data: Clean data tensor
-        bundle: Conditioning bundle
-        noise_process: Diffusion or flow matching process
-        loss_fn: Loss function (optionally ConditionalLossWrapper)
-        return_hidden: Whether to return hidden states (for REPA)
+        bundle: Conditioning bundle (``bundle.timesteps`` is used as t)
+        noise_process: Object implementing ``add_noise`` as described above
+        loss_fn: Loss module, optionally a ``ConditionalLossWrapper``
+        return_hidden: Also return the dict of loss terms (misnamed; kept for
+            compatibility)
 
     Returns:
-        Loss tensor, or (loss, info_dict) if return_hidden=True
+        Loss tensor, or ``(loss, loss_terms)`` if ``return_hidden``.
     """
     # Sample noisy data
     t = bundle.timesteps
@@ -341,7 +296,6 @@ def compute_conditional_loss(
 __all__ = [
     "ConditionalTrainingConfig",
     "ConditionalLossWrapper",
-    "ConditionalModel",
     "prepare_batch_with_conditioning",
     "compute_conditional_loss",
 ]

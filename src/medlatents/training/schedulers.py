@@ -1,47 +1,35 @@
-"""MaskGIT-specific scheduler for training.
+"""Mask-ratio schedules for masked-token (MaskGIT) models."""
 
-This module provides the get_mask_ratio function which is specific to
-MaskGIT training schedules (cosine, linear, square decay of mask ratio).
+import math
+from typing import Literal, TypeVar
 
-For general-purpose schedule functions (cosine_schedule, linear_schedule,
-get_cosine_schedule_with_warmup), use medlatents.common.schedules.
-"""
+import torch
 
-from typing import Literal
+_T = TypeVar("_T", float, torch.Tensor)
 
 
-def get_mask_ratio(
-    progress: float, schedule: Literal["cosine", "linear", "square"] = "cosine"
-) -> float:
-    """
-    Get mask ratio based on training progress (0 to 1) and schedule type.
+def get_mask_ratio(progress: _T, schedule: Literal["cosine", "linear", "square"] = "cosine") -> _T:
+    """Map ``progress`` in [0, 1] to a mask ratio that decreases from 1 to 0.
 
-    MaskGIT training uses a decreasing mask ratio schedule, starting with
-    high masking (e.g., 90% masked) and ending with low masking (e.g., 10%).
-
-    Args:
-        progress: Training progress from 0.0 (start) to 1.0 (end)
-        schedule: Schedule type ('cosine', 'linear', 'square')
-
-    Returns:
-        Mask ratio at this progress (higher = more tokens masked)
+    Used two ways: at inference, ``progress`` is the fraction of decoding steps done
+    and the result is the fraction of tokens still masked; in training, evaluating it
+    at ``progress ~ U(0, 1)`` gives the MaskGIT mask-ratio distribution. Accepts a
+    float or a tensor.
 
     Examples:
-        >>> get_mask_ratio(0.0, "cosine")  # Start: max masking
+        >>> get_mask_ratio(0.0, "cosine")
         1.0
-        >>> get_mask_ratio(1.0, "cosine")  # End: min masking
-        0.0
-        >>> get_mask_ratio(0.5, "cosine")  # Mid: half masking
+        >>> get_mask_ratio(0.5, "linear")
         0.5
     """
     if schedule == "cosine":
-        return 0.5 * (1 + __import__("math").cos(progress * __import__("math").pi))
-    elif schedule == "linear":
+        cos = torch.cos if isinstance(progress, torch.Tensor) else math.cos
+        return 0.5 * (1 + cos(progress * math.pi))
+    if schedule == "linear":
         return 1 - progress
-    elif schedule == "square":
+    if schedule == "square":
         return (1 - progress) ** 2
-    else:
-        raise ValueError(f"Unknown schedule: {schedule}")
+    raise ValueError(f"Unknown schedule: {schedule}")
 
 
 __all__ = ["get_mask_ratio"]

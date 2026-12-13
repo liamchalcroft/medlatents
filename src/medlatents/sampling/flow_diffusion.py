@@ -11,22 +11,10 @@ arXiv:2501.18865 (ICML'25)
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum
 from typing import Literal
 
 import torch
 import torch.nn as nn
-
-
-class GuidanceType(Enum):
-    """Type of guidance to apply."""
-
-    ORIGINAL = "original"  # Standard CFG
-    REG = "reg"  # Rectified Gradient Guidance
-    LINEAR = "linear"  # Linear schedule CFG
-    COSINE = "cosine"  # Cosine schedule CFG
-    REG_LINEAR = "reg_linear"  # REG with linear schedule
-    REG_COSINE = "reg_cosine"  # REG with cosine schedule
 
 
 @dataclass
@@ -425,48 +413,30 @@ def _get_scheduled_scale(
     cosine_power: float = 1.0,
     t_max: float = 1.0,
     output_ndim: int = 3,
+    noise_schedule: str = "ddpm",
 ) -> torch.Tensor:
-    """
-    Compute time-dependent guidance scale.
+    """Time-dependent guidance scale, broadcast to ``output_ndim`` dims.
 
-    Args:
-        t: Current timestep [batch]
-        guidance_scale: Base/start guidance scale
-        schedule_type: 'constant', 'linear', or 'cosine'
-        end_scale: End scale for linear schedule
-        cosine_power: Power s for cosine schedule
-        t_max: Maximum timestep value (1.0 for flow, 1000 for DDPM)
-        output_ndim: Number of dimensions in output tensor (for proper broadcasting)
+    ``progress`` runs from 0 at the start of sampling to 1 at the end: ``1 - t/t_max``
+    for DDPM (t counts down from ``t_max``) and ``t`` for flow matching (t counts up).
 
-    Returns:
-        Guidance scale tensor [batch, 1, 1, ...] with output_ndim dimensions
+    - ``constant``: ``guidance_scale``.
+    - ``linear``: ``guidance_scale`` at the start to ``end_scale`` at the end.
+    - ``cosine`` (MDT): ``guidance_scale * (1 - cos(pi * progress**cosine_power)) / 2``.
     """
-    # Ensure t is 1D
-    if t.ndim > 1:
-        t = t.squeeze()
+    t = t.reshape(-1).float()
+    progress = t / t_max if noise_schedule == "flow" else 1.0 - t / t_max
 
     if schedule_type == "constant":
         scale = torch.full_like(t, guidance_scale)
-
     elif schedule_type == "linear":
-        # Linear from guidance_scale to end_scale as t goes from t_max to 0
-        k = (end_scale - guidance_scale) / (0 - t_max)
-        scale = t * k + guidance_scale
-
+        scale = guidance_scale + (end_scale - guidance_scale) * progress
     elif schedule_type == "cosine":
-        # Cosine schedule from MDT paper
-        progress = 1.0 - t / t_max  # 0 to 1 as sampling progresses
-        scale = (1.0 - torch.cos(math.pi * torch.pow(progress, cosine_power))) * 0.5
-        scale = scale * guidance_scale
-
+        scale = guidance_scale * 0.5 * (1.0 - torch.cos(math.pi * progress.pow(cosine_power)))
     else:
         raise ValueError(f"Unknown schedule_type: {schedule_type}")
 
-    # Expand to match output dimensions: [batch] -> [batch, 1, 1, ...]
-    for _ in range(output_ndim - 1):
-        scale = scale.unsqueeze(-1)
-
-    return scale
+    return scale.view(-1, *([1] * (output_ndim - 1)))
 
 
 def sample_with_reg_diffusion(
@@ -563,6 +533,7 @@ def sample_with_reg_diffusion(
         reg_config.cosine_power,
         t_max,
         output_ndim=pred_cond.ndim,
+        noise_schedule=reg_config.noise_schedule,
     )
 
     # Apply REG: cond + scale * reg_coeff * (cond - uncond)
@@ -653,6 +624,7 @@ def sample_with_reg_flow(
         reg_config.cosine_power,
         t_max=1.0,
         output_ndim=output_cond.ndim,
+        noise_schedule="flow",
     )
 
     # Apply REG

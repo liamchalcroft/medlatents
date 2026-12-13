@@ -16,16 +16,15 @@ Two scalar metrics are exposed:
     itself --- a memorization signal.
     ``R > 1``: generations more diverse than training (mode underfitting).
 
-  * **auth_pct** : fraction of generated samples whose nearest training
-    neighbor is closer than the *second*-nearest training neighbor; this
-    flags samples that look like a single specific training exemplar
-    rather than a regional average. Inspired by the AuthPct metric of
-    Stein et al. (2024).
+  * **auth_pct** : fraction of generated samples that are closer to their
+    nearest training neighbour than that training image is to *its* nearest
+    other training image (the authenticity test of Alaa et al. 2022, as used
+    by Stein et al. 2024). Higher means more copy-like samples; note this is
+    the complement of Stein et al.'s "fraction authentic".
 
-Features default to InceptionV3 pool3 (192-dim, the same backbone used by
-the FID-192 metric in this codebase), so memorization scores are
-comparable to the FID values reported in the paper without introducing a
-new feature space.
+Features default to the 192-d InceptionV3 features used for FID-192 in this
+codebase (global average of the second max-pool block), so the probe lives in
+the same feature space as the reported FID values.
 
 Typical usage::
 
@@ -59,11 +58,10 @@ import torch.nn.functional as F
 
 
 class InceptionPool3FeatureExtractor:
-    """Extract 192-d Inception V3 pool3 features (matches FID-192).
+    """192-d InceptionV3 features, identical to ``torchmetrics`` FID with ``feature=192``.
 
-    The backbone is the same one used by ``torchmetrics.image.fid`` with
-    ``feature=192``; sharing the feature space ensures the memorization
-    metric and the reported FID values live on the same Inception manifold.
+    Despite the class name these are not the 2048-d pool3 features: ``192`` is
+    the global average of the second max-pool block (the FID-192 space).
     """
 
     def __init__(self, device: str | torch.device = "cpu", batch_size: int = 64):
@@ -78,13 +76,11 @@ class InceptionPool3FeatureExtractor:
 
     @torch.inference_mode()
     def extract(self, images: torch.Tensor) -> torch.Tensor:
-        """Return ``(N, 192)`` float features for the given images.
+        """Return ``(N, 192)`` features of ``(N, 1|3, H, W)`` uint8 or [0, 1] float images.
 
-        ``images`` may be ``(N, 1, H, W)`` or ``(N, 3, H, W)``, dtype uint8 or
-        float in [0,1]. Grayscale inputs are tiled to RGB. The inception
-        backbone in ``torchmetrics.image.fid`` expects uint8 inputs (the
-        normalisation is handled internally), so floats are rescaled to
-        ``[0, 255]`` and cast.
+        Floats are converted with ``(x * 255).to(uint8)`` (truncation), the same
+        conversion ``torchmetrics`` applies with ``normalize=True``. Grayscale is
+        tiled to RGB.
         """
         if images.ndim != 4:
             raise ValueError(f"images must be (N, C, H, W); got shape {images.shape}")
@@ -116,19 +112,47 @@ def cosine_distance_matrix(
     device: str | torch.device = "cpu",
     block: int = 1024,
 ) -> torch.Tensor:
-    """Compute ``(N_q, N_r)`` cosine-distance matrix in blocks.
+    """Full ``(N_q, N_r)`` cosine-distance matrix, computed in row blocks, on CPU.
 
-    Returns a CPU tensor; switches to GPU for the matmul if ``device`` is
-    cuda. Block size keeps memory bounded for large reference sets.
+    Memory is ``O(N_q * N_r)``; use :func:`_nearest_neighbors` when only the
+    nearest neighbours are needed.
     """
     q = _l2_normalise(query).to(device)
     r = _l2_normalise(reference).to(device)
     out = torch.empty((q.shape[0], r.shape[0]), dtype=torch.float32, device="cpu")
     for start in range(0, q.shape[0], block):
         end = min(start + block, q.shape[0])
-        sim = q[start:end] @ r.T  # (block, N_r) cosine similarity
-        out[start:end] = (1.0 - sim).cpu()
+        out[start:end] = (1.0 - q[start:end] @ r.T).cpu()
     return out
+
+
+def _nearest_neighbors(
+    query: torch.Tensor,
+    reference: torch.Tensor,
+    device: str | torch.device = "cpu",
+    block: int = 1024,
+    exclude_self: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Cosine distance to, and index of, each query row's nearest reference row.
+
+    Never materialises the full distance matrix (``O(block * N_r)`` memory).
+    ``exclude_self`` requires ``query is reference`` semantics: row ``i`` may not
+    match reference ``i``.
+    """
+    q = _l2_normalise(query).to(device)
+    r = _l2_normalise(reference).to(device)
+    dists = torch.empty(q.shape[0], dtype=torch.float32)
+    idx = torch.empty(q.shape[0], dtype=torch.long)
+    for start in range(0, q.shape[0], block):
+        end = min(start + block, q.shape[0])
+        d = 1.0 - q[start:end] @ r.T
+        if exclude_self:
+            rows = torch.arange(end - start, device=d.device)
+            d[rows, rows + start] = float("inf")
+        bd, bi = d.min(dim=1)
+        dists[start:end] = bd.cpu()
+        idx[start:end] = bi.cpu()
+    return dists, idx
 
 
 # ---------------------------------------------------------------------------
@@ -146,30 +170,22 @@ def memorization_metrics(
     Returns a dict with keys:
 
     - ``memorization_ratio``: median(d_g->t) / median(d_t->t)
-    - ``auth_pct``: fraction of generated samples for which
-      d(gen, NN_train) < d(NN_train, NN2_train)
+    - ``auth_pct``: fraction of generated samples with
+      d(gen, NN_train(gen)) < d(NN_train(gen), its nearest other training image)
     - ``median_d_gen_to_train``: median nearest-neighbor distance from generated to training
     - ``median_d_train_to_train``: median nearest-neighbor distance within training (excluding self)
     - ``mean_d_gen_to_train``: mean version of the above
     - ``mean_d_train_to_train``: ditto
     - ``n_gen``, ``n_train``: sample counts
     """
-    # Distance from generated to training (find nearest training neighbor)
-    d_gt = cosine_distance_matrix(gen_features, train_features, device=device)
-    nn_dist_gt, nn_idx_gt = d_gt.min(dim=1)  # (N_gen,)
+    nn_dist_gt, nn_idx_gt = _nearest_neighbors(gen_features, train_features, device=device)
+    nn_dist_tt, _ = _nearest_neighbors(
+        train_features, train_features, device=device, exclude_self=True
+    )
 
-    # Distance from training to training (excluding self)
-    d_tt = cosine_distance_matrix(train_features, train_features, device=device)
-    d_tt.fill_diagonal_(float("inf"))
-    nn_dist_tt, _ = d_tt.min(dim=1)  # (N_train,)
-
-    # AuthPct: for each generated sample, is its NN training neighbor closer
-    # to it than that training neighbor's own nearest training neighbor?
-    # i.e. is the gen "authentic" (further from any training sample than
-    # training samples are from each other)?
-    nn_train_distances = nn_dist_tt[nn_idx_gt]  # (N_gen,) — d(NN_train, NN2_train)
-    is_close_to_specific_train = (nn_dist_gt < nn_train_distances).float()
-    auth_pct = float(is_close_to_specific_train.mean().item())
+    # Copy-like: closer to its NN training image than that image is to its own
+    # nearest other training image.
+    auth_pct = float((nn_dist_gt < nn_dist_tt[nn_idx_gt]).float().mean().item())
 
     median_gt = float(nn_dist_gt.median().item())
     median_tt = float(nn_dist_tt.median().item())
@@ -196,8 +212,7 @@ def memorization_pairs(
     the smallest gen→train distances --- the most likely memorisation
     suspects to display in a side-by-side gallery.
     """
-    d = cosine_distance_matrix(gen_features, train_features, device=device)
-    nn_dist, nn_idx = d.min(dim=1)  # (N_gen,)
+    nn_dist, nn_idx = _nearest_neighbors(gen_features, train_features, device=device)
     order = torch.argsort(nn_dist)[:top_k]
     return [
         (int(gen_idx.item()), int(nn_idx[gen_idx].item()), float(nn_dist[gen_idx].item()))

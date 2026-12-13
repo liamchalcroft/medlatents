@@ -1,5 +1,7 @@
 """Tests for sampling techniques and loss functions."""
 
+import math
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -264,9 +266,9 @@ class TestMaskGITScheduler:
 class TestMaskGITScheduleContract:
     """Tests for MaskGIT schedule contract compliance.
 
-    Contract:
-    - mask_ratio is the fraction of tokens that should REMAIN masked
-    - mask_ratio must decay from ~1.0 (step=0) to ~0.0 (step=T-1)
+    Contract (MaskGIT, Chang et al. 2022):
+    - get_mask_ratio(s) = gamma((s + 1) / T) is the fraction still masked AFTER step s
+    - it is < 1 at step 0 (step 0 already commits tokens) and 0 after the last step
     - All schedules must return values in [0, 1]
     - Cosine/linear/sqrt/power must be monotonically non-increasing
     - Halton may not be strictly monotonic but must start high and end low
@@ -274,10 +276,10 @@ class TestMaskGITScheduleContract:
 
     @pytest.mark.parametrize("schedule", ["cosine", "linear", "sqrt", "power"])
     def test_monotonic_schedules_start_high(self, schedule):
-        """Monotonic schedules should start with mask_ratio >= 0.9 at step 0."""
+        """After step 0 most tokens are still masked, but some have been committed."""
         scheduler = MaskGITScheduler(num_steps=12, mask_schedule=schedule)
         ratio = scheduler.get_mask_ratio(0)
-        assert ratio >= 0.9, f"{schedule} schedule: expected start >= 0.9, got {ratio}"
+        assert 0.5 <= ratio < 1.0, f"{schedule} schedule: got {ratio} after step 0"
 
     @pytest.mark.parametrize("schedule", ["cosine", "linear", "sqrt", "power"])
     def test_monotonic_schedules_end_low(self, schedule):
@@ -323,15 +325,32 @@ class TestMaskGITScheduleContract:
         scheduler = MaskGITScheduler(num_steps=num_steps, mask_schedule="cosine")
         # Should not raise
         ratios = [scheduler.get_mask_ratio(s) for s in range(num_steps)]
-        # First should be high, last should be low
-        assert ratios[0] >= 0.9
-        assert ratios[-1] <= 0.1
+        expected_first = 0.5 * (1 + math.cos(math.pi / num_steps))  # "cosine" = (1 + cos(pi r)) / 2
+        assert ratios[0] == pytest.approx(expected_first)
+        assert ratios[-1] == pytest.approx(0.0, abs=1e-6)
         # All in range
         assert all(0.0 <= r <= 1.0 for r in ratios)
 
 
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
 class TestDiffusionSchedulers:
     """Tests for diffusion scheduler validation."""
+
+    @pytest.mark.filterwarnings("error::DeprecationWarning")
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "DDIMScheduler",
+            "DPMSolverScheduler",
+            "EulerDiscreteScheduler",
+            "AncestralSamplingScheduler",
+        ],
+    )
+    def test_heuristic_schedulers_are_deprecated(self, name):
+        import medlatents.sampling as sampling
+
+        with pytest.warns(DeprecationWarning, match="SEDD.sample"):
+            getattr(sampling, name)(num_train_steps=10, num_inference_steps=5)
 
     def test_step_requires_set_timesteps(self):
         scheduler = DDIMScheduler(num_train_steps=10, num_inference_steps=5)
@@ -565,3 +584,94 @@ class TestMetrics:
 
         accuracy = compute_token_accuracy(logits, targets, ignore_index=-100)
         assert 0 <= accuracy <= 1.0
+
+
+class TestREGGuidanceSchedule:
+    """Guidance schedules must run from the start scale (start of sampling) to the end scale."""
+
+    def test_linear_ddpm_and_flow(self):
+        from medlatents.sampling.flow_diffusion import _get_scheduled_scale
+
+        ddpm = _get_scheduled_scale(
+            torch.tensor([1000.0, 500.0, 0.0]),
+            3.0,
+            "linear",
+            end_scale=1.0,
+            t_max=1000.0,
+            output_ndim=1,
+            noise_schedule="ddpm",
+        )
+        flow = _get_scheduled_scale(
+            torch.tensor([0.0, 0.5, 1.0]),
+            3.0,
+            "linear",
+            end_scale=1.0,
+            t_max=1.0,
+            output_ndim=1,
+            noise_schedule="flow",
+        )
+        torch.testing.assert_close(ddpm, torch.tensor([3.0, 2.0, 1.0]))
+        torch.testing.assert_close(flow, torch.tensor([3.0, 2.0, 1.0]))
+
+    def test_cosine_flow_increases_during_sampling(self):
+        from medlatents.sampling.flow_diffusion import _get_scheduled_scale
+
+        scale = _get_scheduled_scale(
+            torch.tensor([0.0, 1.0]),
+            2.0,
+            "cosine",
+            t_max=1.0,
+            output_ndim=2,
+            noise_schedule="flow",
+        )
+        assert scale.shape == (2, 1)
+        torch.testing.assert_close(scale.flatten(), torch.tensor([0.0, 2.0]))
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_dpm_solver_scheduler_higher_order_step_keeps_prediction():
+    """The multistep branch must combine log-probabilities, not softmax the probabilities."""
+    from medlatents.sampling import DPMSolverScheduler
+
+    torch.manual_seed(0)
+    scheduler = DPMSolverScheduler(num_train_steps=10, num_inference_steps=5, solver_order=2)
+    scheduler.set_timesteps(5)
+    probs = torch.full((4, 256, 8), 0.03 / 7)
+    probs[..., 0] = 0.97
+    sample = torch.zeros(4, 256, dtype=torch.long)
+    for t in scheduler.timesteps[:2]:
+        out = scheduler.step(probs, int(t), sample)
+    assert (out == 0).float().mean() > 0.9
+
+
+def test_nucleus_keeps_smallest_set_reaching_p():
+    """probs [0.5, 0.3, 0.2] with p=0.7 must keep {0.5, 0.3}, not just {0.5}."""
+    logits = torch.tensor([[0.5, 0.3, 0.2]]).log()
+    kept = torch.isfinite(sample_nucleus(logits, p=0.7))
+    assert kept.tolist() == [[True, True, False]]
+    kept = torch.isfinite(sample_nucleus(logits, p=0.5))
+    assert kept.tolist() == [[True, False, False]]
+
+
+def test_reinmax_gradient_matches_reference_backward():
+    """Gradient must equal the closed-form ReinMax backward of Liu et al. (2023)."""
+    from medlatents.sampling import ReinMax
+
+    torch.manual_seed(0)
+    tau = 0.7
+    logits = torch.randn(5, 6, requires_grad=True)
+    grad_out = torch.randn(5, 6)
+    out = ReinMax(temperature=tau).train()(logits)
+    (out * grad_out).sum().backward()
+
+    sample = out.detach()
+    assert torch.equal(sample.sum(-1), torch.ones(5)) and ((sample == 0) | (sample == 1)).all()
+    with torch.no_grad():
+        y_soft = logits.softmax(-1)
+        shifted = 0.5 * ((logits / tau).softmax(-1) + sample)
+        g1 = 2 * grad_out * shifted
+        g1 = g1 - shifted * g1.sum(-1, keepdim=True)
+        g0 = -0.5 * grad_out * y_soft
+        g0 = g0 - y_soft * g0.sum(-1, keepdim=True)
+        expected = g0 + g1
+    torch.testing.assert_close(logits.grad, expected, atol=1e-5, rtol=1e-4)

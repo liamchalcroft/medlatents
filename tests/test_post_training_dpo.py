@@ -290,16 +290,14 @@ class TestDPOLossMath:
         )
         assert out.loss.item() == pytest.approx(0.0, abs=1e-6)
 
-    def test_label_smoothing_path_runs(self):
-        loss_fn = DPOLoss(beta=0.1, loss_type="sigmoid", label_smoothing=0.1)
-        out = loss_fn(
-            torch.randn(BATCH, requires_grad=True),
-            torch.randn(BATCH),
-            torch.zeros(BATCH),
-            torch.zeros(BATCH),
+    def test_label_smoothing_is_conservative_dpo(self):
+        """cDPO: -(1 - eps) log sigmoid(d) - eps log sigmoid(-d)."""
+        eps, d = 0.1, torch.tensor([0.7, -0.3])
+        out = DPOLoss(beta=1.0, loss_type="sigmoid", label_smoothing=eps)(
+            d, torch.zeros(BATCH), torch.zeros(BATCH), torch.zeros(BATCH)
         )
-        assert out.loss.ndim == 0
-        assert torch.isfinite(out.loss)
+        expected = (-(1 - eps) * F.logsigmoid(d) - eps * F.logsigmoid(-d)).mean()
+        assert out.loss.item() == pytest.approx(expected.item(), abs=1e-6)
 
     def test_margin_scales_reward_diff(self):
         """A per-sample margin multiplies the reward difference inside the loss.
@@ -736,8 +734,10 @@ class TestSPO:
     def _make_spo_trainer(self, cpu_accel) -> SPOTrainer:
         torch.manual_seed(11)
         model = TinyTXModel(vocab_size=VOCAB, out_vocab=VOCAB)
+        # Intermediate states contain the mask token (== VOCAB), so the scorer
+        # needs VOCAB + 1 embeddings.
         scorer = StepPreferenceModel(
-            hidden_size=HIDDEN, depth=1, num_heads=2, vocab_size=VOCAB, seq_length=SEQ
+            hidden_size=HIDDEN, depth=1, num_heads=2, vocab_size=VOCAB + 1, seq_length=SEQ
         )
         cfg = make_cpu_config(method="spo", num_candidates=3)
         return SPOTrainer(
@@ -756,20 +756,34 @@ class TestSPO:
         assert trainer.model_type == "flow"
         assert trainer.num_candidates == 3
 
-    def test_spo_step_dpo_loss_shapes(self, cpu_accel):
+    def test_spo_step_shapes(self, cpu_accel):
         trainer = self._make_spo_trainer(cpu_accel)
-        k = trainer.num_candidates
-        candidates = torch.randint(0, VOCAB, (BATCH * k, SEQ))
-        # Make candidate 0 best, candidate k-1 worst, deterministically.
-        scores = torch.zeros(BATCH, k)
-        scores[:, 0] = 10.0
-        scores[:, -1] = -10.0
-        t = torch.rand(BATCH)
-        loss, continue_state, acc = trainer._compute_step_dpo_loss(candidates, scores, t, k)
+        x_t = torch.full((BATCH, SEQ), VOCAB)
+        loss, next_state, acc = trainer._spo_step(x_t, torch.zeros(BATCH), reveal_prob=0.5)
         assert loss.ndim == 0
         assert torch.isfinite(loss)
-        assert continue_state.shape == (BATCH, SEQ)
+        assert next_state.shape == (BATCH, SEQ)
         assert 0.0 <= acc <= 1.0
+
+    def test_spo_diffusion_train_step_runs(self, cpu_accel):
+        torch.manual_seed(12)
+        d3pm = D3PM(num_classes=VOCAB, num_timesteps=4, transition_type="absorbing")
+        model = TinyTXModel(vocab_size=VOCAB, out_vocab=d3pm.effective_num_classes)
+        scorer = StepPreferenceModel(
+            hidden_size=HIDDEN, depth=1, num_heads=2, vocab_size=VOCAB + 1, seq_length=SEQ
+        )
+        trainer = SPOTrainer(
+            model,
+            make_cpu_config(method="spo", num_candidates=2),
+            diffusion=d3pm,
+            step_scorer=scorer,
+            accelerator=cpu_accel,
+            num_steps=2,
+            ref_model=copy.deepcopy(model),
+        )
+        metrics = trainer.train_step(seq_length=SEQ)
+        assert metrics["steps_computed"] == 2
+        assert torch.isfinite(torch.tensor(metrics["loss"]))
 
     def test_spo_train_step_runs(self, cpu_accel):
         trainer = self._make_spo_trainer(cpu_accel)
@@ -804,3 +818,333 @@ class TestConfig:
         cfg2 = PostTrainingConfig.from_dict(cfg.to_dict())
         assert cfg2.beta == pytest.approx(0.33)
         assert cfg2.method == "dpo"
+
+
+# ===========================================================================
+# 10. Regression tests for correctness bugs found in the post-training sweep
+# ===========================================================================
+class TinyMaskModel(nn.Module):
+    """Bidirectional stand-in: forward(x, mask=None) -> [B, T, vocab + 1]."""
+
+    def __init__(self, vocab_size: int = VOCAB, hidden: int = HIDDEN) -> None:
+        super().__init__()
+        self.vocab_size = vocab_size + 1
+        self.mask_token = vocab_size
+        self.embed = nn.Embedding(vocab_size + 1, hidden)
+        self.mix = nn.Linear(hidden, hidden)
+        self.proj = nn.Linear(hidden, vocab_size + 1)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        h = self.embed(x)
+        h = h + self.mix(h.mean(dim=1, keepdim=True))  # every position sees the context
+        return self.proj(h)
+
+
+class TestDPOLossVariantsMatchPapers:
+    def test_ipo_target_is_on_unscaled_log_ratio(self):
+        """IPO (Azar et al. 2023): loss = (h - 1/(2*beta))^2 with h the raw log-ratio gap."""
+        beta = 0.5
+        out = DPOLoss(beta=beta, loss_type="ipo")(
+            torch.tensor([1.0]), torch.zeros(1), torch.zeros(1), torch.zeros(1)
+        )
+        # h = 1 == 1 / (2 * 0.5) -> the IPO optimum, loss 0.
+        assert out.loss.item() == pytest.approx(0.0, abs=1e-6)
+
+    def test_kto_matches_paired_kto_formula(self):
+        """Paired KTO: 1 - sigmoid(beta*(r_w - z_l)) and 1 - sigmoid(beta*(z_w - r_l))."""
+        beta = 0.5
+        pi_w, pi_l = torch.tensor([2.0, 0.5]), torch.tensor([-1.0, 1.0])
+        ref_w, ref_l = torch.tensor([1.0, 0.0]), torch.tensor([0.0, 0.0])
+        out = DPOLoss(beta=beta, loss_type="kto")(pi_w, pi_l, ref_w, ref_l)
+        r_w, r_l = pi_w - ref_w, pi_l - ref_l
+        z_w, z_l = r_w.mean().clamp(min=0), r_l.mean().clamp(min=0)
+        expected = torch.cat(
+            [1 - torch.sigmoid(beta * (r_w - z_l)), 1 - torch.sigmoid(beta * (z_w - r_l))]
+        ).mean()
+        assert out.loss.item() == pytest.approx(expected.item(), abs=1e-6)
+
+    def test_kto_reference_point_is_not_differentiated(self):
+        """The KL reference point z_0 is a detached baseline in KTO."""
+        pi_w = torch.tensor([3.0, 3.0], requires_grad=True)
+        pi_l = torch.tensor([-3.0, -3.0])
+        zeros = torch.zeros(2)
+        DPOLoss(beta=1.0, loss_type="kto")(pi_w, pi_l, zeros, zeros).loss.backward()
+        r_w = torch.tensor([3.0, 3.0])
+        # d/d r_w of mean(1 - sigmoid(r_w - 0)) over 4 terms, z_w detached.
+        expected = -(torch.sigmoid(r_w) * (1 - torch.sigmoid(r_w))) / 4
+        assert torch.allclose(pi_w.grad, expected, atol=1e-6)
+
+    def test_disco_is_numerically_stable(self):
+        out = DPOLoss(beta=1.0, loss_type="disco")(
+            torch.tensor([-1000.0]), torch.zeros(1), torch.zeros(1), torch.zeros(1)
+        )
+        assert torch.isfinite(out.loss)
+        assert out.loss.item() == pytest.approx(1000.0, rel=1e-6)
+
+
+def _assert_zero_implicit_reward_at_init(metrics: dict) -> None:
+    """policy == reference, so log pi/pi_ref must be exactly 0 and the loss log(2)."""
+    import math
+
+    assert metrics["chosen_rewards"] == pytest.approx(0.0, abs=1e-6)
+    assert metrics["rejected_rewards"] == pytest.approx(0.0, abs=1e-6)
+    assert metrics["loss"] == pytest.approx(math.log(2.0), abs=1e-6)
+
+
+class TestStochasticLikelihoodsUseCommonRandomNumbers:
+    """Policy and reference must be scored on the same t / noise / masks.
+
+    Diffusion-DPO (Wallace et al. 2023) evaluates both models on the same
+    (t, x_t). Drawing them independently makes log pi - log pi_ref pure noise.
+    """
+
+    def test_maskgit_parallel(self, cpu_accel):
+        from medlatents.post_training import MaskGITDPOTrainer
+
+        torch.manual_seed(20)
+        model = TinyMaskModel()
+        trainer = MaskGITDPOTrainer(
+            model, copy.deepcopy(model), make_cpu_config(lr=0.0), accelerator=cpu_accel
+        )
+        _assert_zero_implicit_reward_at_init(trainer.train_step(make_batch()))
+
+    def test_maskgit_random(self, cpu_accel):
+        from medlatents.post_training import MaskGITDPOTrainer
+
+        torch.manual_seed(21)
+        model = TinyMaskModel()
+        trainer = MaskGITDPOTrainer(
+            model,
+            copy.deepcopy(model),
+            make_cpu_config(lr=0.0),
+            accelerator=cpu_accel,
+            likelihood_strategy="random",
+            num_mask_samples=2,
+        )
+        _assert_zero_implicit_reward_at_init(trainer.train_step(make_batch()))
+
+    def test_d3pm(self, cpu_accel):
+        torch.manual_seed(22)
+        d3pm = _make_d3pm()
+        model = TinyTXModel(vocab_size=VOCAB, out_vocab=d3pm.effective_num_classes)
+        trainer = D3PMDPOTrainer(
+            model,
+            copy.deepcopy(model),
+            make_cpu_config(lr=0.0),
+            d3pm=d3pm,
+            accelerator=cpu_accel,
+            num_timestep_samples=2,
+        )
+        _assert_zero_implicit_reward_at_init(trainer.train_step(make_batch()))
+
+    def test_discrete_flow(self, cpu_accel):
+        torch.manual_seed(23)
+        model = TinyTXModel(vocab_size=VOCAB, out_vocab=VOCAB)
+        trainer = DiscreteFlowDPOTrainer(
+            model,
+            copy.deepcopy(model),
+            make_cpu_config(lr=0.0),
+            path=_flow_path(),
+            accelerator=cpu_accel,
+            vocab_size=VOCAB,
+            num_timestep_samples=2,
+        )
+        _assert_zero_implicit_reward_at_init(trainer.train_step(make_batch()))
+
+    def test_global_rng_still_advances(self, cpu_accel):
+        """Common random numbers must not freeze the caller's RNG stream."""
+        from medlatents.post_training import MaskGITDPOTrainer
+
+        model = TinyMaskModel()
+        trainer = MaskGITDPOTrainer(
+            model, copy.deepcopy(model), make_cpu_config(), accelerator=cpu_accel
+        )
+        batch = make_batch()
+        torch.manual_seed(24)
+        trainer.train_step(batch)
+        a = torch.rand(1)
+        trainer.train_step(batch)
+        b = torch.rand(1)
+        assert not torch.equal(a, b)
+
+
+class TestD3PMElboUsesReverseTransition:
+    """The ELBO term is KL(q(x_{t-1}|x_t,x_0) || p_theta(x_{t-1}|x_t)), where
+    p_theta(x_{t-1}|x_t) marginalises the model's x_0 prediction through the
+    posterior. Using p_theta(x_0|x_t) in its place is wrong: an oracle that
+    predicts x_0 perfectly must give a KL of 0 at every t.
+    """
+
+    @pytest.mark.parametrize("transition_type", ["uniform", "absorbing"])
+    def test_oracle_x0_predictor_has_zero_kl(self, cpu_accel, transition_type):
+        torch.manual_seed(25)
+        d3pm = D3PM(num_classes=VOCAB, num_timesteps=6, transition_type=transition_type)
+        x0 = torch.randint(0, VOCAB, (BATCH, SEQ))
+
+        class Oracle(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.dummy = nn.Parameter(torch.zeros(1))
+
+            def forward(self, x, t):
+                return 60.0 * F.one_hot(x0, d3pm.effective_num_classes).float()
+
+        trainer = D3PMDPOTrainer(
+            Oracle(), None, make_cpu_config(), d3pm=d3pm, accelerator=cpu_accel
+        )
+        for t_val in range(d3pm.num_timesteps):
+            t = torch.full((BATCH,), t_val, dtype=torch.long)
+            kl = trainer._compute_elbo_at_timestep(trainer.model, x0, t)
+            assert torch.allclose(kl, torch.zeros(BATCH), atol=1e-4), (t_val, kl)
+
+
+class TestWrapperTrainersShareState:
+    """The convenience wrappers used to copy attributes at construction, so
+    e.g. ``global_step`` stayed 0 after ``train()``."""
+
+    def test_discrete_wrapper_global_step(self, tmp_path, cpu_accel):
+        cfg = make_cpu_config(max_steps=2, warmup_steps=1, logdir=str(tmp_path))
+        trainer = DiscreteDPOTrainer(
+            TinyAutoregModel(), None, cfg, accelerator=cpu_accel, vocab_size=VOCAB
+        )
+        trainer.train(make_pref_dataset(n_pairs=BATCH * 2))
+        assert trainer.global_step == 2
+
+    def test_flow_wrapper_global_step(self, tmp_path, cpu_accel):
+        cfg = make_cpu_config(max_steps=2, warmup_steps=1, logdir=str(tmp_path))
+        trainer = FlowDPOTrainer(
+            TinyTXModel(VOCAB, VOCAB), None, cfg, accelerator=cpu_accel, vocab_size=VOCAB
+        )
+        trainer.train(make_pref_dataset(n_pairs=BATCH * 2))
+        assert trainer.global_step == 2
+
+    def test_diffusion_wrapper_global_step(self, tmp_path, cpu_accel):
+        d3pm = _make_d3pm()
+        cfg = make_cpu_config(max_steps=2, warmup_steps=1, logdir=str(tmp_path))
+        trainer = DiffusionDPOTrainer(
+            TinyTXModel(VOCAB, d3pm.effective_num_classes),
+            None,
+            cfg,
+            diffusion=d3pm,
+            accelerator=cpu_accel,
+            num_timestep_samples=1,
+        )
+        trainer.train(make_pref_dataset(n_pairs=BATCH * 2))
+        assert trainer.global_step == 2
+
+
+class TestSPOFollowsPaper:
+    """SPO (Liang et al.): from a shared x_t sample K candidates x_{t-1}, pick
+    best/worst with a frozen step-aware scorer, and apply DPO to
+    log p_theta(x_{t-1} | x_t) against a reference model."""
+
+    def _trainer(self, cpu_accel, model=None, **kw) -> SPOTrainer:
+        torch.manual_seed(26)
+        model = model if model is not None else TinyTXModel(vocab_size=VOCAB, out_vocab=VOCAB)
+        scorer = StepPreferenceModel(
+            hidden_size=HIDDEN, depth=1, num_heads=2, vocab_size=VOCAB + 1, seq_length=SEQ
+        )
+        cfg = make_cpu_config(method="spo", num_candidates=3)
+        return SPOTrainer(
+            model,
+            cfg,
+            flow_path=_flow_path(),
+            step_scorer=scorer,
+            accelerator=cpu_accel,
+            vocab_size=VOCAB,
+            num_steps=3,
+            **kw,
+        )
+
+    def test_num_candidates_defaults_to_config(self, cpu_accel):
+        assert self._trainer(cpu_accel).num_candidates == 3
+
+    def test_step_scorer_is_frozen_and_not_optimised(self, cpu_accel):
+        trainer = self._trainer(cpu_accel)
+        assert all(not p.requires_grad for p in trainer.step_scorer.parameters())
+        optimised = {id(p) for g in trainer.optimizer.param_groups for p in g["params"]}
+        assert not any(id(p) in optimised for p in trainer.step_scorer.parameters())
+
+    def test_flow_generation_runs_from_source_to_data(self, cpu_accel):
+        """Discrete flow paths go from the source at t=0 to the data at t=1."""
+        seen: list[float] = []
+
+        class Spy(TinyTXModel):
+            def forward(self, x, t, **kwargs):
+                seen.append(float(t.reshape(-1)[0]))
+                return super().forward(x, t)
+
+        trainer = self._trainer(cpu_accel, model=Spy(vocab_size=VOCAB, out_vocab=VOCAB))
+        trainer.train_step(seq_length=SEQ)
+        assert seen[0] == pytest.approx(0.0)
+        assert seen == sorted(seen)
+
+    def test_reference_model_gives_zero_reward_at_init(self, cpu_accel):
+        import math
+
+        model = TinyTXModel(vocab_size=VOCAB, out_vocab=VOCAB)
+        trainer = self._trainer(cpu_accel, model=model, ref_model=copy.deepcopy(model))
+        metrics = trainer.train_step(seq_length=SEQ)
+        assert metrics["loss"] == pytest.approx(math.log(2.0), abs=1e-6)
+
+    def test_candidate_logprob_is_transition_from_shared_state(self, cpu_accel):
+        trainer = self._trainer(cpu_accel)
+        x_t = torch.full((BATCH, SEQ), VOCAB)
+        x_t[:, :2] = 3  # two positions already revealed
+        x_next = x_t.clone()
+        x_next[:, 2:4] = torch.tensor([5, 7])  # reveals positions 2 and 3
+        t = torch.full((BATCH,), 0.25)
+        lp = trainer._transition_logprobs(trainer.model, x_t, t, x_next)
+        log_p = F.log_softmax(trainer.model(x=x_t, t=t), dim=-1)
+        expected = log_p[:, 2, 5] + log_p[:, 3, 7]
+        assert torch.allclose(lp, expected, atol=1e-6)
+
+
+def test_config_method_selects_matching_loss_type():
+    assert PostTrainingConfig(method="ipo", use_fsdp=False).loss_type == "ipo"
+    assert PostTrainingConfig(method="kto", use_fsdp=False).loss_type == "kto"
+
+
+def test_fsdp_sharding_strategy_is_honoured():
+    from torch.distributed.fsdp import ShardingStrategy
+
+    from medlatents.post_training._common import build_fsdp_plugin
+
+    plugin = build_fsdp_plugin(PostTrainingConfig(fsdp_sharding_strategy="no_shard"))
+    assert plugin.sharding_strategy == ShardingStrategy.NO_SHARD
+    assert build_fsdp_plugin(PostTrainingConfig(use_fsdp=False)) is None
+
+
+class TestRealModels:
+    """End-to-end train_step on the package's own generators, not stand-ins."""
+
+    def test_autoregressive_transformer(self, cpu_accel):
+        from medlatents.autoregressive import AutoregressiveTransformer
+
+        torch.manual_seed(30)
+        model = AutoregressiveTransformer(
+            seq_length=SEQ, vocab_size=VOCAB, hidden_size=16, depth=1, num_heads=2
+        )
+        trainer = DiscreteDPOTrainer(
+            model, copy.deepcopy(model), make_cpu_config(lr=0.0), accelerator=cpu_accel
+        )
+        assert trainer.model_type == "autoreg"
+        _assert_zero_implicit_reward_at_init(trainer.train_step(make_batch()))
+
+    def test_maskgit(self, cpu_accel):
+        from medlatents.maskgit import MaskGIT
+
+        torch.manual_seed(31)
+        model = MaskGIT(
+            seq_length=SEQ,
+            vocab_size=VOCAB,
+            hidden_size=16,
+            depth=1,
+            num_heads=2,
+            gradient_checkpointing=False,
+        )
+        trainer = DiscreteDPOTrainer(
+            model, copy.deepcopy(model), make_cpu_config(lr=0.0), accelerator=cpu_accel
+        )
+        assert trainer.model_type == "maskgit"
+        _assert_zero_implicit_reward_at_init(trainer.train_step(make_batch()))

@@ -1,10 +1,4 @@
-"""Running Confidence Remasking for MaskGIT.
-
-Provides:
-- RunningConfidenceRemasker: Tracks confidence across steps for stable unmasking
-- RunningConfidenceScheduler: MaskGIT scheduler with running confidence remasking
-- RCRGenerator: Full generation pipeline with running confidence remasking
-"""
+"""Running-confidence remasking (RCR) for MaskGIT decoding."""
 
 import torch
 import torch.nn.functional as F
@@ -22,19 +16,19 @@ def _validate_probability(value: float, name: str, *, strict_upper: bool = True)
 
 
 class RunningConfidenceRemasker:
-    """Running Confidence Remasking for improved MaskGIT generation.
+    """Re-masks committed tokens whose running confidence is low.
 
-    Instead of using only the current step's confidence, this tracks
-    confidence across multiple steps and uses running statistics to
-    make more stable unmasking decisions.
-
-    Reference: "Improving MaskGIT with Running Confidence" (2024)
+    For every committed position the probability the model assigns to the committed token
+    is tracked as an exponential moving average (started fresh when a token is
+    committed). After ``min_steps_before_remask`` updates, committed tokens whose running
+    confidence is below the ``remask_threshold`` quantile (over the batch) are re-masked,
+    at most ``max_remask_per_step * seq_len`` per row (lowest confidence first).
 
     Args:
-        decay: Exponential decay for running confidence (0.9 = 90% old, 10% new)
-        remask_threshold: Tokens below this percentile of running confidence get remasked
-        min_steps_before_remask: Don't remask until this many steps have passed
-        max_remask_per_step: Maximum fraction of tokens to remask per step
+        decay: EMA decay (0.9 = 90% old, 10% new).
+        remask_threshold: Quantile of running confidence below which tokens are re-masked.
+        min_steps_before_remask: Number of updates before re-masking may happen.
+        max_remask_per_step: Per-row cap as a fraction of ``seq_len``.
     """
 
     def __init__(
@@ -57,13 +51,12 @@ class RunningConfidenceRemasker:
         self.remask_threshold = remask_threshold
         self.min_steps_before_remask = min_steps_before_remask
         self.max_remask_per_step = max_remask_per_step
-
-        self.running_confidence: torch.Tensor | None = None
-        self.step_count = 0
+        self.reset()
 
     def reset(self):
         """Reset running statistics for new generation."""
-        self.running_confidence = None
+        self.running_confidence: torch.Tensor | None = None
+        self._tracked: torch.Tensor | None = None
         self.step_count = 0
 
     def update(
@@ -71,72 +64,44 @@ class RunningConfidenceRemasker:
         confidence: torch.Tensor,
         mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Update running confidence and compute remasking decisions."""
-        batch_size, seq_len = confidence.shape
+        """Update statistics and return which committed positions to re-mask.
 
+        Args:
+            confidence: ``[batch, seq_len]`` model probability of the token currently at
+                each position (only committed positions are used).
+            mask: ``[batch, seq_len]`` True where still masked.
+        """
+        committed = ~mask
         if self.running_confidence is None:
             self.running_confidence = confidence.clone()
-            self.step_count = 1
-            return torch.zeros_like(mask)
-
-        unmasked = ~mask
-        new_running = self.running_confidence.clone()
-        new_running[unmasked] = (
-            self.decay * self.running_confidence[unmasked] + (1 - self.decay) * confidence[unmasked]
-        )
-        self.running_confidence = new_running
+            self._tracked = torch.zeros_like(mask)
+        ema = self.decay * self.running_confidence + (1 - self.decay) * confidence
+        self.running_confidence = torch.where(self._tracked & committed, ema, confidence)
+        self._tracked = committed.clone()
         self.step_count += 1
 
-        if self.step_count < self.min_steps_before_remask:
-            return torch.zeros_like(mask)
+        no_remask = torch.zeros_like(mask)
+        if self.step_count < max(2, self.min_steps_before_remask) or not committed.any():
+            return no_remask
 
-        running_conf_masked = self.running_confidence.clone()
-        running_conf_masked[mask] = float("inf")
+        threshold = torch.quantile(self.running_confidence[committed], self.remask_threshold)
+        should_remask = (self.running_confidence < threshold) & committed
 
-        flat_conf = running_conf_masked.view(-1)
-        valid_conf = flat_conf[flat_conf < float("inf")]
-
-        if len(valid_conf) == 0:
-            return torch.zeros_like(mask)
-
-        threshold = torch.quantile(valid_conf, self.remask_threshold)
-
-        should_remask = (running_conf_masked < threshold) & unmasked
-
-        # Use fixed K_MAX for topk to enable torch.compile(fullgraph=True)
-        # max_remask is the cap per-batch; K_MAX is the fixed topk size
-        max_remask = int(seq_len * self.max_remask_per_step)
-        remask_count = should_remask.sum(dim=1)
-
-        # Compute excess per batch (how many above max_remask)
-        excess_per_batch = (remask_count - max_remask).clamp(min=0)
-
-        # Fixed K_MAX: use max_remask as upper bound (compile-friendly, no .item())
-        K_MAX = max(1, max_remask)
-
-        # Only process if there's any excess (tensor check avoids empty topk)
-        has_excess = excess_per_batch.sum() > 0
-
-        if has_excess:
-            conf_for_limit = running_conf_masked.clone()
-            conf_for_limit[~should_remask] = float("inf")
-
-            # Fixed-shape topk (no .item() for k)
-            _, topk_conf_indices = torch.topk(conf_for_limit, k=K_MAX, dim=-1, largest=True)
-
-            # valid_excess filters to actual excess per batch
-            excess_range = torch.arange(K_MAX, device=confidence.device)
-            valid_excess = excess_range.unsqueeze(0) < excess_per_batch.unsqueeze(1)
-
-            unremask_mask = torch.zeros_like(should_remask)
-            unremask_mask.scatter_(1, topk_conf_indices, valid_excess)
-            should_remask = should_remask & ~unremask_mask
-
-        return should_remask
+        max_remask = int(mask.shape[1] * self.max_remask_per_step)
+        scores = self.running_confidence.masked_fill(~should_remask, float("inf"))
+        rank = torch.empty_like(scores, dtype=torch.long)
+        order = scores.argsort(dim=1)
+        rank.scatter_(1, order, torch.arange(mask.shape[1], device=mask.device).expand_as(order))
+        return should_remask & (rank < max_remask)
 
 
 class RunningConfidenceScheduler(MaskGITScheduler):
-    """MaskGIT scheduler with running confidence remasking."""
+    """``MaskGITScheduler`` that re-masks low-running-confidence tokens before each step.
+
+    Positions re-masked by this scheduler keep their old token id in the returned
+    ``tokens``; callers must reset positions where the returned mask is True to the mask
+    token before the next forward pass (``RCRGenerator`` does).
+    """
 
     def __init__(
         self,
@@ -153,70 +118,14 @@ class RunningConfidenceScheduler(MaskGITScheduler):
         mask: torch.Tensor,
         step: int,
         temperature: float | None = None,
+        generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Perform one step with running confidence remasking.
-
-        Uses fixed K_MAX for topk to enable torch.compile(fullgraph=True).
-        Final step unmasks all remaining positions without topk.
-        """
-        batch_size, seq_len = tokens.shape
-        is_final_step = step == self.num_steps - 1
-
         temp = temperature if temperature is not None else self.get_temperature(step)
-        mask_ratio = self.get_mask_ratio(step)
-
-        scaled_logits = logits / temp
-        probs = F.softmax(scaled_logits, dim=-1)
-
-        # Gumbel noise (use eps=1e-6 for fp16 stability)
-        eps = 1e-6
-        u = torch.rand_like(probs).clamp(eps, 1 - eps)
-        gumbel = -torch.log(-torch.log(u))
-        sampled = torch.argmax(probs + gumbel, dim=-1)
-
-        confidences = torch.gather(probs, dim=-1, index=sampled.unsqueeze(-1)).squeeze(-1)
-
-        remask = self.remasker.update(confidences, mask)
-        new_mask = mask | remask
-
-        # Final step: unmask all remaining masked positions (no topk needed)
-        if is_final_step:
-            new_tokens = torch.where(new_mask, sampled, tokens)
-            final_mask = torch.zeros_like(new_mask)
-            return new_tokens, final_mask
-
-        # Normal step: use capped topk for compile-friendly selection
-        num_masked = new_mask.sum(dim=1)
-        num_to_unmask = torch.ceil((1 - mask_ratio) * num_masked.float()).long()
-        num_to_unmask = torch.clamp(num_to_unmask, min=1)
-
-        # Compute K_MAX: fixed upper bound for topk (compile-friendly, no .item())
-        if self.max_unmask_per_step is not None:
-            K_MAX = max(1, int(self.max_unmask_per_step * seq_len + 0.5))
-        else:
-            K_MAX = seq_len
-
-        masked_conf = confidences.clone()
-        masked_conf[~new_mask] = -float("inf")
-
-        # Clamp effective_k to K_MAX (all tensor ops, no sync)
-        effective_k = torch.minimum(num_to_unmask, num_masked)
-        effective_k = torch.clamp(effective_k, min=0, max=K_MAX)
-
-        # Fixed-shape topk (no .item() for k)
-        _, topk_indices = torch.topk(masked_conf, k=K_MAX, dim=-1, largest=True)
-
-        # valid_k_mask filters to actual k per batch
-        k_range = torch.arange(K_MAX, device=tokens.device)
-        valid_k = k_range.unsqueeze(0) < effective_k.unsqueeze(1)
-
-        update_mask = torch.zeros(batch_size, seq_len, dtype=torch.bool, device=tokens.device)
-        update_mask.scatter_(1, topk_indices, valid_k)
-
-        new_tokens = torch.where(update_mask, sampled, tokens)
-        final_mask = new_mask & ~update_mask
-
-        return new_tokens, final_mask
+        probs = F.softmax(logits / temp, dim=-1)
+        committed_ids = tokens.masked_fill(mask, 0)  # masked ids may be outside the vocab
+        committed_conf = torch.gather(probs, -1, committed_ids.unsqueeze(-1)).squeeze(-1)
+        new_mask = mask | self.remasker.update(committed_conf, mask)
+        return super().step(logits, tokens, new_mask, step, temperature=temp, generator=generator)
 
     def reset(self):
         """Reset remasker state for new generation."""
@@ -224,7 +133,7 @@ class RunningConfidenceScheduler(MaskGITScheduler):
 
 
 class RCRGenerator:
-    """Running Confidence Remasking Generator for MaskGIT."""
+    """Generates sequences with a (running-confidence) MaskGIT scheduler."""
 
     def __init__(
         self,
@@ -234,6 +143,7 @@ class RCRGenerator:
         self.scheduler = scheduler
         self.mask_token = mask_token
 
+    @torch.no_grad()
     def generate(
         self,
         model: torch.nn.Module,
@@ -242,52 +152,44 @@ class RCRGenerator:
         condition: torch.Tensor | None = None,
         condition_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict]:
-        """Generate tokens with running confidence remasking.
+        """Generate ``[batch_size, seq_len]`` tokens.
 
-        Uses fixed-iteration loop (no Python breaks for compile-friendliness).
+        Args:
+            model: Callable ``model(tokens) -> [batch, seq_len, vocab]`` logits.
+            condition: Optional ``[batch, seq_len]`` tokens to keep fixed where
+                ``condition_mask`` is True.
+
+        Returns:
+            ``(tokens, metrics)`` with ``steps_taken`` and ``remask_events``.
         """
         device = next(model.parameters()).device
 
         if hasattr(self.scheduler, "reset"):
             self.scheduler.reset()
 
-        tokens = torch.full(
-            (batch_size, seq_len),
-            self.mask_token,
-            dtype=torch.long,
-            device=device,
-        )
+        tokens = torch.full((batch_size, seq_len), self.mask_token, dtype=torch.long, device=device)
         mask = torch.ones(batch_size, seq_len, dtype=torch.bool, device=device)
-
+        fixed = None
         if condition is not None and condition_mask is not None:
-            tokens[condition_mask] = condition[condition_mask]
-            mask[condition_mask] = False
+            fixed = condition_mask.to(device)
+            tokens = torch.where(fixed, condition.to(device), tokens)
+            mask = mask & ~fixed
+
+        remask_events = torch.tensor(0, device=device)
+        for step in range(self.scheduler.num_steps):
+            logits = model(tokens)
+            mask_before = mask
+            tokens, mask = self.scheduler.step(logits, tokens, mask, step)
+            if fixed is not None:  # conditioning tokens are never re-masked
+                tokens = torch.where(fixed, condition.to(device), tokens)
+                mask = mask & ~fixed
+            remask_events += ((~mask_before) & mask).sum()
+            tokens = tokens.masked_fill(mask, self.mask_token)
 
         metrics = {
-            "steps_taken": 0,
-            "remask_events": 0,
+            "steps_taken": self.scheduler.num_steps,
+            "remask_events": int(remask_events.item()),
         }
-
-        # Note: Loop runs to completion for compile-friendliness (no data-dependent breaks).
-
-        # Track remask events for metrics (defer .item() to after loop)
-        remask_count_tensor = torch.tensor(0, device=device)
-
-        for step in range(self.scheduler.num_steps):
-            mask_ratio = self.scheduler.get_mask_ratio(step)
-            logits = model(tokens, mask_ratio=mask_ratio)
-
-            mask_before = mask.clone()
-
-            tokens, mask = self.scheduler.step(logits, tokens, mask, step)
-
-            remasked = (~mask_before) & mask
-            remask_count_tensor += remasked.sum()
-
-        # Convert metrics after loop (single sync point)
-        metrics["remask_events"] = remask_count_tensor.item()
-        metrics["steps_taken"] = self.scheduler.num_steps
-
         return tokens, metrics
 
 

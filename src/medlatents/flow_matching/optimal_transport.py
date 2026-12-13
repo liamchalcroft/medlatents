@@ -24,6 +24,7 @@ from torch import Tensor
 __all__ = [
     "compute_ot_coupling",
     "sample_from_coupling",
+    "ot_flow_sample_path",
 ]
 
 

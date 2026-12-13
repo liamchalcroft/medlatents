@@ -1,16 +1,17 @@
-"""MaskGIT sampling utilities and scheduler.
-
-Provides:
-- Gumbel-based sampling strategies
-- MaskGITScheduler for iterative parallel decoding
-"""
+"""MaskGIT sampling: Gumbel sampling helpers and ``MaskGITScheduler``."""
 
 import math
 
 import torch
 import torch.nn.functional as F
 
-from .schedules import adaptive_masking, confidence_based_schedule, halton_schedule_1d
+from .compile import sample_with_gumbel, step_final_kernel, step_normal_kernel
+from .schedules import (
+    adaptive_masking,
+    confidence_based_schedule,
+    halton_schedule_1d,
+    mask_schedule_value,
+)
 
 
 def _ensure_finite_positive(value: float, name: str) -> None:
@@ -25,30 +26,20 @@ def gumbel_max_sampling(
     temperature: float = 1.0,
     hard: bool = True,
 ) -> torch.Tensor:
-    """
-    Gumbel-max sampling for categorical distributions.
-
-    Adds Gumbel noise and takes argmax (or softmax for soft samples).
-    This is equivalent to sampling but differentiable when soft=True.
+    """Gumbel-max sampling (``hard=True``) or Gumbel-softmax relaxation (``hard=False``).
 
     Args:
-        logits: [batch, seq_len, vocab_size] unnormalized logits
-        temperature: sampling temperature
-        hard: if True, return discrete samples, if False, return soft samples
-
-    Returns:
-        samples: [batch, seq_len] if hard, [batch, seq_len, vocab_size] if soft
+        logits: ``[batch, seq_len, vocab]`` unnormalised logits.
+        temperature: For ``hard=True``, samples follow ``softmax(logits / temperature)``;
+            for ``hard=False`` it is the Gumbel-softmax temperature.
+        hard: Return indices ``[batch, seq_len]`` if True, else relaxed one-hot
+            ``[batch, seq_len, vocab]``.
     """
     _ensure_finite_positive(temperature, "temperature")
-    eps = 1e-6
-    u = torch.rand_like(logits).clamp(eps, 1 - eps)
-    gumbel_noise = -torch.log(-torch.log(u) + eps)
-    perturbed_logits = (logits + gumbel_noise) / temperature
-
     if hard:
-        return torch.argmax(perturbed_logits, dim=-1)
-    else:
-        return F.softmax(perturbed_logits, dim=-1)
+        return sample_with_gumbel(logits, temperature)
+    u = torch.rand_like(logits).clamp(1e-6, 1 - 1e-6)
+    return F.softmax((logits - torch.log(-torch.log(u))) / temperature, dim=-1)
 
 
 def sample_with_reranking(
@@ -57,19 +48,19 @@ def sample_with_reranking(
     rerank_by: str = "entropy",
     temperature: float = 1.0,
 ) -> torch.Tensor:
-    """
-    Sample multiple completions and rerank them.
+    """Draw ``num_samples`` independent completions and return the best per batch row.
 
-    Useful for final generation step to select best completion.
+    With ``p_i`` the probability of the token drawn at position ``i``, ``"confidence"``
+    maximises ``mean_i p_i`` and ``"entropy"`` maximises ``sum_i p_i log p_i``.
 
     Args:
-        logits: [batch, seq_len, vocab_size] model predictions
-        num_samples: number of samples to generate
-        rerank_by: criterion for reranking ('entropy', 'confidence')
-        temperature: sampling temperature
+        logits: ``[batch, seq_len, vocab]`` model predictions.
+        num_samples: Number of completions to draw.
+        rerank_by: ``"entropy"`` or ``"confidence"``.
+        temperature: Sampling temperature.
 
     Returns:
-        best_sample: [batch, seq_len] best sample according to criterion
+        ``[batch, seq_len]`` best completion.
     """
     if logits.dim() != 3:
         raise ValueError(
@@ -115,13 +106,23 @@ def sample_with_reranking(
 
 
 class MaskGITScheduler:
-    """
-    Advanced scheduler for MaskGIT-style generation.
+    """Iterative-decoding schedule for MaskGIT (Chang et al., 2022).
 
-    Combines:
-    - Flexible masking schedules (cosine, linear, sqrt, power, halton)
-    - Temperature annealing
-    - Confidence-based adaptation
+    ``get_mask_ratio(s)`` is the fraction of the initially masked tokens still masked
+    *after* step ``s`` (0-indexed), i.e. ``gamma((s + 1) / num_steps)``; it is 0 after the
+    last step. ``mask_schedule`` picks ``gamma``: ``"cosine_legacy"`` is the paper's
+    ``cos(pi r / 2)``; ``"cosine"`` is ``(1 + cos(pi r)) / 2``; also ``"linear"``,
+    ``"sqrt"``, ``"power"`` (``1 - r**schedule_power``) and ``"halton"``.
+
+    Args:
+        num_steps: Number of decoding steps (alias: ``num_iterations``).
+        mask_schedule: Masking schedule name (alias: ``schedule``).
+        temp_schedule: ``"constant"``, ``"linear"`` or ``"cosine"`` from ``start_temp`` to
+            ``end_temp``.
+        confidence_weight: Only used by :meth:`get_mask`.
+        max_unmask_per_step: Optional cap on the fraction of ``seq_len`` committed in a
+            single non-final step (leftovers are committed on the last step). ``None``
+            follows the schedule exactly.
     """
 
     def __init__(
@@ -134,7 +135,7 @@ class MaskGITScheduler:
         confidence_weight: float = 0.3,
         schedule_power: float = 2.0,
         halton_base: int = 2,
-        max_unmask_per_step: float | None = 0.25,
+        max_unmask_per_step: float | None = None,
         num_iterations: int | None = None,
         schedule: str | None = None,
     ):
@@ -180,24 +181,20 @@ class MaskGITScheduler:
         mask: torch.Tensor,
         step: int,
         temperature: float | None = None,
+        generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Perform one step of MaskGIT generation.
-
-        Uses a fixed K_MAX for topk to enable torch.compile(fullgraph=True).
-        Final step uses a separate codepath that unmasks all remaining tokens
-        without calling topk.
+        """Run decoding step ``step``.
 
         Args:
-            logits: [batch, seq_len, vocab_size] model output
-            tokens: [batch, seq_len] current token sequence
-            mask: [batch, seq_len] True for positions to update
-            step: current step number
-            temperature: optional override for temperature
+            logits: ``[batch, seq_len, vocab]`` model output.
+            tokens: ``[batch, seq_len]`` current tokens.
+            mask: ``[batch, seq_len]`` True where still masked.
+            step: Step index in ``[0, num_steps)``; the last step commits everything.
+            temperature: Overrides the temperature schedule.
+            generator: Optional RNG for reproducible sampling.
 
         Returns:
-            tokens: updated token sequence
-            mask: updated mask (fewer positions still masked)
+            ``(tokens, mask)`` after the step.
         """
         if step < 0 or step >= self.num_steps:
             raise ValueError(f"step must be in [0, {self.num_steps - 1}], got {step}")
@@ -205,152 +202,50 @@ class MaskGITScheduler:
             raise ValueError(
                 f"logits must have shape [batch, seq_len, vocab], got {tuple(logits.shape)}"
             )
-        if tokens.dim() != 2 or mask.dim() != 2:
+        if tokens.dim() != 2 or tokens.shape != mask.shape:
             raise ValueError(
-                f"tokens and mask must have shape [batch, seq_len], got {tuple(tokens.shape)} and {tuple(mask.shape)}"
-            )
-        if tokens.shape != mask.shape:
-            raise ValueError(
-                f"tokens and mask must have matching shapes, got {tuple(tokens.shape)} and {tuple(mask.shape)}"
+                f"tokens and mask must both have shape [batch, seq_len], got "
+                f"{tuple(tokens.shape)} and {tuple(mask.shape)}"
             )
         if logits.shape[:2] != tokens.shape:
             raise ValueError(
                 f"logits batch/seq dims must match tokens, got {tuple(logits.shape[:2])} and {tuple(tokens.shape)}"
             )
 
-        batch_size, seq_len = tokens.shape
-        is_final_step = step == self.num_steps - 1
-
-        # Dispatch to appropriate step kernel
-        if is_final_step:
-            return self._step_final(logits, tokens, mask, step, temperature)
-        else:
-            return self._step_normal(logits, tokens, mask, step, temperature)
-
-    def _step_normal(
-        self,
-        logits: torch.Tensor,
-        tokens: torch.Tensor,
-        mask: torch.Tensor,
-        step: int,
-        temperature: float | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Normal step: use capped topk for compile-friendly selection."""
-        batch_size, seq_len = tokens.shape
         temp = temperature if temperature is not None else self.get_temperature(step)
-        mask_ratio = self.get_mask_ratio(step)
+        if step == self.num_steps - 1:
+            return step_final_kernel(logits, tokens, mask, temp, generator)
+        return step_normal_kernel(
+            logits,
+            tokens,
+            mask,
+            self.keep_fraction(step),
+            temp,
+            self.max_unmask(tokens.shape[1]),
+            generator,
+        )
 
-        scaled_logits = logits / temp
-        probs = F.softmax(scaled_logits, dim=-1)
+    def keep_fraction(self, step: int) -> float:
+        """Fraction of the tokens masked before ``step`` that stay masked after it."""
+        before = 1.0 if step == 0 else self.get_mask_ratio(step - 1)
+        if before <= 0.0:
+            return 0.0
+        return min(1.0, self.get_mask_ratio(step) / before)
 
-        eps = 1e-6
-        u = torch.rand_like(probs).clamp(eps, 1 - eps)
-        gumbel = -torch.log(-torch.log(u) + eps)
-        sampled = torch.argmax(probs + gumbel, dim=-1)
-
-        confidences = torch.gather(probs, dim=-1, index=sampled.unsqueeze(-1)).squeeze(-1)
-        confidences = confidences.masked_fill(~mask, -float("inf"))
-
-        num_masked = mask.sum(dim=1)
-        num_to_unmask = torch.ceil((1 - mask_ratio) * num_masked.float()).long()
-        num_to_unmask = torch.clamp(num_to_unmask, min=1)
-
-        # Compute K_MAX: fixed upper bound for topk (compile-friendly, no .item())
-        if self.max_unmask_per_step is not None:
-            K_MAX = max(1, int(self.max_unmask_per_step * seq_len + 0.5))
-        else:
-            K_MAX = seq_len
-
-        # Clamp effective_k to K_MAX (all tensor ops, no sync)
-        effective_k = torch.minimum(num_to_unmask, num_masked)
-        effective_k = torch.clamp(effective_k, min=0, max=K_MAX)
-
-        # Fixed-shape topk (no .item() for k)
-        _, topk_indices = torch.topk(confidences, k=K_MAX, dim=-1, largest=True)
-
-        # valid_k_mask filters to actual k per batch
-        k_range = torch.arange(K_MAX, device=tokens.device)
-        valid_k = k_range.unsqueeze(0) < effective_k.unsqueeze(1)
-
-        update_mask = torch.zeros(batch_size, seq_len, dtype=torch.bool, device=tokens.device)
-        update_mask.scatter_(1, topk_indices, valid_k)
-
-        new_tokens = torch.where(update_mask, sampled, tokens)
-        new_mask = mask & ~update_mask
-
-        return new_tokens, new_mask
-
-    def _step_final(
-        self,
-        logits: torch.Tensor,
-        tokens: torch.Tensor,
-        mask: torch.Tensor,
-        step: int,
-        temperature: float | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Final step: unmask ALL remaining masked positions (no topk needed)."""
-        temp = temperature if temperature is not None else self.get_temperature(step)
-
-        scaled_logits = logits / temp
-        probs = F.softmax(scaled_logits, dim=-1)
-
-        eps = 1e-6
-        u = torch.rand_like(probs).clamp(eps, 1 - eps)
-        gumbel = -torch.log(-torch.log(u) + eps)
-        sampled = torch.argmax(probs + gumbel, dim=-1)
-
-        new_tokens = torch.where(mask, sampled, tokens)
-        new_mask = torch.zeros_like(mask)
-
-        return new_tokens, new_mask
+    def max_unmask(self, seq_len: int) -> int:
+        """Fixed ``topk`` size for a step over ``seq_len`` positions."""
+        if self.max_unmask_per_step is None:
+            return seq_len
+        return max(1, int(self.max_unmask_per_step * seq_len + 0.5))
 
     def get_mask_ratio(self, step: int) -> float:
-        """
-        Get mask ratio for a given step.
-
-        CONTRACT:
-        - mask_ratio is the fraction of tokens that should REMAIN masked
-        - mask_ratio must decay from ~1.0 (step=0) to ~0.0 (step=T-1)
-        - All schedules must return values in [0, 1]
-        - progress is defined as step/(num_steps-1) so final step has progress=1.0
-
-        The unmask_ratio = 1 - mask_ratio represents the fraction of
-        currently-masked tokens to unmask at this step.
-
-        Args:
-            step: Current step (0-indexed, must be < num_steps)
-
-        Returns:
-            mask_ratio in [0, 1], decaying from ~1 at step=0 to ~0 at step=T-1
-        """
-        # Use (num_steps - 1) as denominator so final step has progress=1.0
-        # This ensures mask_ratio reaches 0 at the final step
-        progress = step / max(self.num_steps - 1, 1)
-
-        if self.mask_schedule == "cosine":
-            # Cosine decay from 1.0 to 0.0
-            # At progress=0: cos(0) = 1, so (1 + 1)/2 = 1.0
-            # At progress=1: cos(π) = -1, so (1 + (-1))/2 = 0.0
-            return 0.5 * (1.0 + math.cos(math.pi * progress))
-        elif self.mask_schedule == "cosine_legacy":
-            # Legacy cosine matching transformer.py inline formula
-            # Uses (step+1)/num_steps instead of step/num_steps
-            legacy_progress = (step + 1) / self.num_steps
-            return max(0.0, math.cos(legacy_progress * math.pi / 2))
-        elif self.mask_schedule == "linear":
-            # Linear decay from 1.0 to 0.0
-            return 1.0 - progress
-        elif self.mask_schedule == "sqrt":
-            # Sqrt decay from 1.0 to 0.0 (slower start, faster end)
-            return 1.0 - math.sqrt(progress)
-        elif self.mask_schedule == "power":
-            # Power decay from 1.0 to 0.0
-            return 1.0 - (progress**self.schedule_power)
-        elif self.mask_schedule == "halton":
-            # Halton schedule uses (step+1) convention - kept for compatibility
+        """Fraction of the initially masked tokens still masked after ``step``."""
+        if step >= self.num_steps - 1:
+            return 0.0
+        if self.mask_schedule == "halton":
             return halton_schedule_1d(step, self.num_steps, base=self.halton_base)
-        else:
-            raise ValueError(f"Unknown mask schedule: {self.mask_schedule}")
+        progress = (step + 1) / self.num_steps
+        return mask_schedule_value(self.mask_schedule, progress, self.schedule_power)
 
     def get_temperature(self, step: int) -> float:
         progress = step / max(self.num_steps - 1, 1)
@@ -373,7 +268,7 @@ class MaskGITScheduler:
         mask_token: int,
         step: int,
     ) -> torch.Tensor:
-        target_ratio = self.get_mask_ratio(step)
+        """Confidence-based mask for ``step`` (see :func:`adaptive_masking`)."""
         temperature = self.get_temperature(step)
 
         if self.confidence_weight > 0:
@@ -386,16 +281,16 @@ class MaskGITScheduler:
                 base_schedule=self.mask_schedule,
                 confidence_weight=self.confidence_weight,
                 temperature=temperature,
+                schedule_power=self.schedule_power,
                 halton_base=self.halton_base,
             )
-        else:
-            return confidence_based_schedule(
-                logits=logits,
-                current_tokens=current_tokens,
-                mask_token=mask_token,
-                target_mask_ratio=target_ratio,
-                temperature=temperature,
-            )
+        return confidence_based_schedule(
+            logits=logits,
+            current_tokens=current_tokens,
+            mask_token=mask_token,
+            target_mask_ratio=self.get_mask_ratio(step),
+            temperature=temperature,
+        )
 
 
 __all__ = [

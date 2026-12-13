@@ -1,19 +1,12 @@
-"""Rectified Flow Reflow for straighter trajectories.
+"""Flow-matching fine-tuning on (source, data) pairs, exposed as "reflow".
 
-Reflow is an iterative procedure that trains a flow model on pairs generated
-by a previous flow model, producing straighter (more linear) trajectories
-that can be sampled with fewer steps.
-
-Key ideas:
-1. Generate (noise, data) pairs by running the flow forward and backward
-2. Train a new flow model on these pairs
-3. Repeat to get progressively straighter trajectories
-
-After reflow, few-step or even one-step generation becomes possible.
-
-References:
-- "Flow Straight and Fast" (Liu et al., 2022)
-- "Rectified Flow++" (improved reflow techniques)
+This is NOT reflow. Reflow (Liu et al., 2022, "Flow Straight and Fast") retrains on
+couplings (x_0, ODE_model(x_0)) produced by the current model, which straightens
+trajectories. With the all-mask source used here every x_0 is the same sequence, so
+such a coupling carries no information; ``ReflowPairGenerator`` instead pairs the
+mask source with real data, and ``ReflowTrainer`` is plain flow-matching fine-tuning
+(cross-entropy on x_1 from ``path.sample(t, x_0, x_1)``) repeated
+``num_reflow_iterations`` times. It does not reduce the number of sampling steps.
 """
 
 from __future__ import annotations
@@ -32,35 +25,27 @@ from torch.utils.data import DataLoader, TensorDataset
 from torch_ema import ExponentialMovingAverage
 from tqdm import tqdm
 
+from .._common import build_accelerator
 from ..configs import PostTrainingConfig
 
 logger = logging.getLogger(__name__)
 
 
 class ReflowPairGenerator:
-    """Generate (noise, data) pairs for reflow training.
+    """Pair real data with the all-mask source sequence.
 
-    Uses the current flow model to generate aligned pairs that represent
-    straight-line trajectories in probability space.
+    ``model``, ``path`` and ``num_inference_steps`` are stored but unused: no
+    generation happens (see the module docstring).
     """
 
     def __init__(
         self,
         model: nn.Module,
-        path: Any,  # MixtureDiscreteProbPath or similar
+        path: Any,
         vocab_size: int,
         device: torch.device,
         num_inference_steps: int = 50,
     ) -> None:
-        """Initialize pair generator.
-
-        Args:
-            model: Current flow model
-            path: Flow probability path
-            vocab_size: Vocabulary size for discrete models
-            device: Computation device
-            num_inference_steps: Steps for generation
-        """
         self.model = model
         self.path = path
         self.vocab_size = vocab_size
@@ -73,62 +58,19 @@ class ReflowPairGenerator:
         data_samples: Tensor,
         batch_size: int = 32,
     ) -> tuple[Tensor, Tensor]:
-        """Generate (noise, data) pairs from real data.
+        """Return (source, data) on CPU: source is all mask tokens (= ``vocab_size``)
+        with the shape of ``data_samples`` [N, L], data is ``data_samples`` itself.
 
-        For each data sample x_1:
-        1. Sample noise x_0 from source distribution
-        2. Generate trajectory: x_0 -> x_1' (using model)
-        3. Store pair (x_0, x_1)
-
-        The key insight is that we use the REAL x_1 as target,
-        not the model's generated x_1', creating straighter paths.
-
-        Args:
-            data_samples: Real data samples [N, seq_len]
-            batch_size: Batch size for generation
-
-        Returns:
-            Tuple of (noise_samples, data_samples) for training
+        ``batch_size`` is unused.
         """
-        self.model.eval()
-        all_noise = []
-        all_data = []
-
-        num_samples = data_samples.shape[0]
-        num_batches = (num_samples + batch_size - 1) // batch_size
-
-        for batch_idx in tqdm(range(num_batches), desc="Generating reflow pairs"):
-            start_idx = batch_idx * batch_size
-            end_idx = min(start_idx + batch_size, num_samples)
-            batch_data = data_samples[start_idx:end_idx].to(self.device)
-            current_batch_size = batch_data.shape[0]
-            seq_len = batch_data.shape[1]
-
-            # Sample source noise (mask tokens for discrete)
-            mask_token = self.vocab_size  # Common convention
-            x_0 = torch.full(
-                (current_batch_size, seq_len),
-                mask_token,
-                dtype=torch.long,
-                device=self.device,
-            )
-
-            all_noise.append(x_0.cpu())
-            all_data.append(batch_data.cpu())
-
-        return torch.cat(all_noise), torch.cat(all_data)
+        source = torch.full_like(data_samples, self.vocab_size, dtype=torch.long)
+        return source.cpu(), data_samples.cpu()
 
 
 class ReflowTrainer:
-    """Iterative reflow training for flow matching models.
+    """Repeated flow-matching fine-tuning on (mask source, real data) pairs.
 
-    Implements the reflow procedure:
-    1. Generate pairs from current model
-    2. Train on pairs to get straighter trajectories
-    3. Repeat
-
-    Each iteration produces more linear trajectories, enabling
-    faster sampling with fewer steps.
+    See the module docstring: despite the name this does not implement reflow.
 
     Example:
         >>> trainer = ReflowTrainer(
@@ -170,31 +112,7 @@ class ReflowTrainer:
         self.vocab_size = vocab_size
         self.num_inference_steps = num_inference_steps
 
-        # Setup accelerator
-        if accelerator is None:
-            fsdp_plugin = None
-            if config.use_fsdp:
-                from accelerate import FullyShardedDataParallelPlugin
-                from torch.distributed.fsdp.fully_sharded_data_parallel import (
-                    FullOptimStateDictConfig,
-                    FullStateDictConfig,
-                )
-
-                fsdp_plugin = FullyShardedDataParallelPlugin(
-                    state_dict_config=FullStateDictConfig(offload_to_cpu=True, rank0_only=False),
-                    optim_state_dict_config=FullOptimStateDictConfig(
-                        offload_to_cpu=True, rank0_only=False
-                    ),
-                )
-
-            self.accelerator = Accelerator(
-                gradient_accumulation_steps=config.gradient_accumulation_steps,
-                log_with="wandb" if config.wandb_project else None,
-                mixed_precision=config.mixed_precision,
-                fsdp_plugin=fsdp_plugin,
-            )
-        else:
-            self.accelerator = accelerator
+        self.accelerator = accelerator or build_accelerator(config)
 
         if config.seed is not None:
             set_seed(config.seed)
@@ -342,9 +260,8 @@ class ReflowTrainer:
     ) -> dict[str, Any]:
         """Run one complete reflow iteration.
 
-        1. Collect data samples
-        2. Generate (noise, data) pairs
-        3. Train on pairs
+        Collects up to ``max_pairs`` data samples, pairs them with the mask source and
+        trains on them for ``num_train_steps``.
 
         Args:
             data_loader: DataLoader with training data

@@ -1,15 +1,6 @@
-"""DPO for flow matching models (discrete and continuous).
-
-This module implements DPO for flow matching generative models. Flow matching
-provides a flexible framework where likelihood can be computed via:
-
-1. Probability flow ODE: Exact likelihood via trace computation
-2. Trajectory-based: Approximate likelihood from flow matching loss
-3. Endpoint matching: Use cross-entropy at t=1 as surrogate
-
-For discrete flows (MixtureDiscreteProbPath), we use trajectory-based
-likelihood similar to how diffusion DPO works.
-"""
+"""DPO for discrete flow matching models (mixture paths from a mask/source
+distribution at t=0 to data at t=1), scoring samples by a cross-entropy surrogate
+for log-likelihood."""
 
 from __future__ import annotations
 
@@ -23,30 +14,26 @@ from torch import Tensor
 
 from ...flow_matching.core import MixtureDiscreteProbPath, PolynomialConvexScheduler
 from ..configs import PostTrainingConfig
-from ..dpo.base import BaseDPOTrainer
+from .base import BaseDPOTrainer
 
 
 class DiscreteFlowDPOTrainer(BaseDPOTrainer):
-    """DPO trainer for discrete flow matching models.
+    """DPO for discrete flow matching, with log p(x_1) replaced by a surrogate.
 
-    For discrete flow matching with mixture paths, we compute likelihood as:
-        log p(x_1) ≈ -E_t[L_flow(x_1, t)]
+    The surrogate is ``-E_t[CE(model(x_t, t), x_1)]``, the cross-entropy of the
+    model's x_1 prediction summed over all positions, with
+    ``x_t ~ path.sample(t, x_0, x_1)`` and ``x_0`` from ``source_distribution``
+    (default: all mask tokens). ``likelihood_strategy``:
 
-    where L_flow is the flow matching loss at timestep t. This provides
-    a tractable surrogate for the true likelihood.
+    - ``"trajectory"``: average over ``num_timestep_samples`` uniform t in
+      [time_eps, 1 - time_eps].
+    - ``"endpoint"``: a single t = time_eps, i.e. predicting x_1 from (almost)
+      pure source; cheap but only sees the factorised marginals.
+    - ``"importance"``: kept for backward compatibility; same as ``"trajectory"``
+      (no importance weighting is implemented).
 
-    We support different estimation strategies:
-    1. "trajectory": Sample timesteps and average flow loss
-    2. "endpoint": Use only t=1 prediction (fast but less accurate)
-    3. "importance": Importance-weighted sampling of timesteps
-
-    Example:
-        >>> from medlatents.flow_matching import MixtureDiscreteProbPath
-        >>> path = MixtureDiscreteProbPath(PolynomialConvexScheduler(n=1.0))
-        >>> model = DiscreteDiT(vocab_size=1024, ...)
-        >>> ref_model = copy.deepcopy(model)
-        >>> trainer = DiscreteFlowDPOTrainer(model, ref_model, config, path=path)
-        >>> trainer.train(preference_dataset)
+    The model is called as ``model(x=x_t, t=t)`` and must return logits over
+    ``vocab_size`` classes.
     """
 
     def __init__(
@@ -62,219 +49,65 @@ class DiscreteFlowDPOTrainer(BaseDPOTrainer):
         likelihood_strategy: Literal["trajectory", "endpoint", "importance"] = "trajectory",
         time_eps: float = 1e-3,
     ) -> None:
-        """Initialize discrete flow DPO trainer.
-
-        Args:
-            model: Flow matching model to train
-            ref_model: Frozen reference model
-            config: Training configuration
-            path: Discrete probability path (e.g., MixtureDiscreteProbPath)
-            source_distribution: Source distribution for flow (mask/uniform)
-            accelerator: Optional pre-configured accelerator
-            vocab_size: Vocabulary size
-            num_timestep_samples: Number of timesteps for trajectory estimation
-            likelihood_strategy: How to estimate likelihood
-            time_eps: Small epsilon to avoid t=0 or t=1 exactly
-        """
         super().__init__(model, ref_model, config, accelerator)
-
         self.path = path
         self.source_distribution = source_distribution
         self.num_timestep_samples = num_timestep_samples
         self.likelihood_strategy = likelihood_strategy
         self.time_eps = time_eps
 
-        # Get vocab size from model if not provided
         if vocab_size is None:
-            if hasattr(model, "vocab_size"):
-                vocab_size = model.vocab_size
-            else:
+            if not hasattr(model, "vocab_size"):
                 raise ValueError("vocab_size must be provided")
+            vocab_size = model.vocab_size
         self.vocab_size = vocab_size
 
-        # Get mask token for source distribution
         if hasattr(model, "mask_token"):
             self.mask_token = model.mask_token
-        elif hasattr(model, "special_tokens") and model.special_tokens is not None:
+        elif getattr(model, "special_tokens", None) is not None:
             self.mask_token = model.special_tokens.mask
         else:
-            self.mask_token = vocab_size  # Default convention
+            self.mask_token = vocab_size
 
     def _sample_source(self, target: Tensor) -> Tensor:
-        """Sample from source distribution.
-
-        Args:
-            target: Target tensor to match shape [batch, seq_len]
-
-        Returns:
-            Source tokens [batch, seq_len]
-        """
         if self.source_distribution is not None:
             return self.source_distribution.sample_like(target)
-
-        # Default: all mask tokens
         return torch.full_like(target, self.mask_token)
 
-    def compute_logprobs(
-        self,
-        model: nn.Module,
-        samples: Tensor,
-        **kwargs: Any,
-    ) -> Tensor:
-        """Compute flow-based log-probability.
-
-        Uses the specified strategy to estimate log p(x_1).
-
-        Args:
-            model: Flow matching model
-            samples: Target token sequences (x_1) [batch, seq_len]
-            **kwargs: Additional model arguments
-
-        Returns:
-            Log-probabilities [batch]
-        """
-        if self.likelihood_strategy == "trajectory":
+    def compute_logprobs(self, model: nn.Module, samples: Tensor, **kwargs: Any) -> Tensor:
+        if self.likelihood_strategy in ("trajectory", "importance"):
             return self._compute_trajectory_likelihood(model, samples, **kwargs)
-        elif self.likelihood_strategy == "endpoint":
+        if self.likelihood_strategy == "endpoint":
             return self._compute_endpoint_likelihood(model, samples, **kwargs)
-        elif self.likelihood_strategy == "importance":
-            return self._compute_importance_likelihood(model, samples, **kwargs)
-        else:
-            raise ValueError(f"Unknown likelihood strategy: {self.likelihood_strategy}")
+        raise ValueError(f"Unknown likelihood strategy: {self.likelihood_strategy}")
+
+    def _neg_cross_entropy(self, model: nn.Module, x_1: Tensor, t: Tensor, **kwargs: Any) -> Tensor:
+        """-CE(model(x_t, t), x_1) summed over the sequence, with x_t drawn from the path."""
+        x_t = self.path.sample(t, self._sample_source(x_1), x_1).x_t
+        logits = model(x=x_t, t=t, **kwargs)
+        nll = F.cross_entropy(
+            logits.reshape(-1, self.vocab_size), x_1.reshape(-1), reduction="none"
+        )
+        return -nll.view(x_1.shape[0], -1).sum(dim=-1)
 
     def _compute_trajectory_likelihood(
-        self,
-        model: nn.Module,
-        x_1: Tensor,
-        **kwargs: Any,
+        self, model: nn.Module, x_1: Tensor, **kwargs: Any
     ) -> Tensor:
-        """Compute likelihood by averaging flow loss over trajectory."""
-        batch_size = x_1.shape[0]
-        device = x_1.device
-
-        # Sample source
-        x_0 = self._sample_source(x_1)
-
-        total_loss = torch.zeros(batch_size, device=device)
-
+        total = torch.zeros(x_1.shape[0], device=x_1.device)
         for _ in range(self.num_timestep_samples):
-            # Sample random timestep
-            t = torch.rand(batch_size, device=device) * (1.0 - 2 * self.time_eps) + self.time_eps
+            t = torch.rand(x_1.shape[0], device=x_1.device)
+            t = t * (1.0 - 2 * self.time_eps) + self.time_eps
+            total = total + self._neg_cross_entropy(model, x_1, t, **kwargs)
+        return total / self.num_timestep_samples
 
-            # Get interpolated state from path
-            path_sample = self.path.sample(t, x_0, x_1)
-            x_t = path_sample.x_t
-
-            # Get model prediction
-            logits = model(x=x_t, t=t, **kwargs)  # [batch, seq, vocab]
-
-            # Compute cross-entropy loss (predicting x_1)
-            loss = (
-                F.cross_entropy(
-                    logits.reshape(-1, self.vocab_size),
-                    x_1.reshape(-1),
-                    reduction="none",
-                )
-                .view(batch_size, -1)
-                .sum(dim=-1)
-            )  # [batch]
-
-            total_loss += loss
-
-        # Average and negate (lower loss = higher likelihood)
-        avg_loss = total_loss / self.num_timestep_samples
-        return -avg_loss
-
-    def _compute_endpoint_likelihood(
-        self,
-        model: nn.Module,
-        x_1: Tensor,
-        **kwargs: Any,
-    ) -> Tensor:
-        """Compute likelihood using only endpoint (t close to 0)."""
-        batch_size = x_1.shape[0]
-        device = x_1.device
-
-        # Sample source
-        x_0 = self._sample_source(x_1)
-
-        # Use t close to 0 (mostly source, predict target)
-        t = torch.full((batch_size,), self.time_eps, device=device)
-
-        # Get state at t (mostly x_0)
-        path_sample = self.path.sample(t, x_0, x_1)
-        x_t = path_sample.x_t
-
-        # Get model prediction
-        logits = model(x=x_t, t=t, **kwargs)
-
-        # Cross-entropy as negative log-likelihood
-        loss = (
-            F.cross_entropy(
-                logits.reshape(-1, self.vocab_size),
-                x_1.reshape(-1),
-                reduction="none",
-            )
-            .view(batch_size, -1)
-            .sum(dim=-1)
-        )
-
-        return -loss
-
-    def _compute_importance_likelihood(
-        self,
-        model: nn.Module,
-        x_1: Tensor,
-        **kwargs: Any,
-    ) -> Tensor:
-        """Compute likelihood with importance-weighted timestep sampling.
-
-        Uses more samples near t=0 and t=1 where the flow is more informative.
-        """
-        batch_size = x_1.shape[0]
-        device = x_1.device
-
-        x_0 = self._sample_source(x_1)
-
-        total_loss = torch.zeros(batch_size, device=device)
-
-        for _ in range(self.num_timestep_samples):
-            t = torch.rand(batch_size, device=device).clamp(self.time_eps, 1.0 - self.time_eps)
-
-            path_sample = self.path.sample(t, x_0, x_1)
-            x_t = path_sample.x_t
-
-            logits = model(x=x_t, t=t, **kwargs)
-            loss = (
-                F.cross_entropy(
-                    logits.reshape(-1, self.vocab_size),
-                    x_1.reshape(-1),
-                    reduction="none",
-                )
-                .view(batch_size, -1)
-                .sum(dim=-1)
-            )
-            total_loss += loss
-
-        avg_loss = total_loss / self.num_timestep_samples
-        return -avg_loss
+    def _compute_endpoint_likelihood(self, model: nn.Module, x_1: Tensor, **kwargs: Any) -> Tensor:
+        t = torch.full((x_1.shape[0],), self.time_eps, device=x_1.device)
+        return self._neg_cross_entropy(model, x_1, t, **kwargs)
 
 
-class FlowDPOTrainer(BaseDPOTrainer):
-    """Unified DPO trainer for flow matching models.
-
-    This is a convenience class that handles discrete flow matching
-    and can be extended for continuous flow matching (rectified flows).
-
-    Example:
-        >>> trainer = FlowDPOTrainer(
-        ...     model=flow_model,
-        ...     ref_model=ref_flow,
-        ...     config=config,
-        ...     path=mixture_path,
-        ... )
-        >>> trainer.train(preference_dataset)
-    """
+class FlowDPOTrainer(DiscreteFlowDPOTrainer):
+    """:class:`DiscreteFlowDPOTrainer` whose ``path`` defaults to the linear
+    mixture path ``MixtureDiscreteProbPath(PolynomialConvexScheduler(n=1.0))``."""
 
     def __init__(
         self,
@@ -289,30 +122,11 @@ class FlowDPOTrainer(BaseDPOTrainer):
         likelihood_strategy: Literal["trajectory", "endpoint", "importance"] = "trajectory",
         **kwargs: Any,
     ) -> None:
-        """Initialize flow DPO trainer.
-
-        Args:
-            model: Flow matching model to train
-            ref_model: Frozen reference model
-            config: Training configuration
-            path: Discrete probability path (creates default if None)
-            source_distribution: Source distribution
-            accelerator: Optional pre-configured accelerator
-            vocab_size: Vocabulary size
-            num_timestep_samples: Number of timesteps for estimation
-            likelihood_strategy: Likelihood estimation strategy
-            **kwargs: Additional arguments
-        """
-        # Create default path if not provided
-        if path is None:
-            path = MixtureDiscreteProbPath(PolynomialConvexScheduler(n=1.0))
-
-        # Create internal discrete flow trainer
-        self._trainer = DiscreteFlowDPOTrainer(
+        super().__init__(
             model=model,
             ref_model=ref_model,
             config=config,
-            path=path,
+            path=path or MixtureDiscreteProbPath(PolynomialConvexScheduler(n=1.0)),
             source_distribution=source_distribution,
             accelerator=accelerator,
             vocab_size=vocab_size,
@@ -320,44 +134,6 @@ class FlowDPOTrainer(BaseDPOTrainer):
             likelihood_strategy=likelihood_strategy,
             **kwargs,
         )
-
-        # Copy attributes
-        self.model = self._trainer.model
-        self.ref_model = self._trainer.ref_model
-        self.config = self._trainer.config
-        self.accelerator = self._trainer.accelerator
-        self.optimizer = self._trainer.optimizer
-        self.ema = self._trainer.ema
-        self.loss_fn = self._trainer.loss_fn
-        self.reference_free = self._trainer.reference_free
-        self.global_step = self._trainer.global_step
-        self.best_accuracy = self._trainer.best_accuracy
-        self.path = self._trainer.path
-
-    def compute_logprobs(
-        self,
-        model: nn.Module,
-        samples: Tensor,
-        **kwargs: Any,
-    ) -> Tensor:
-        """Delegate to internal trainer."""
-        return self._trainer.compute_logprobs(model, samples, **kwargs)
-
-    def train(self, *args, **kwargs):
-        """Delegate training to internal trainer."""
-        return self._trainer.train(*args, **kwargs)
-
-    def validate(self, *args, **kwargs):
-        """Delegate validation to internal trainer."""
-        return self._trainer.validate(*args, **kwargs)
-
-    def save_checkpoint(self, *args, **kwargs):
-        """Delegate checkpoint saving."""
-        return self._trainer.save_checkpoint(*args, **kwargs)
-
-    def load_checkpoint(self, *args, **kwargs):
-        """Delegate checkpoint loading."""
-        return self._trainer.load_checkpoint(*args, **kwargs)
 
 
 __all__ = [

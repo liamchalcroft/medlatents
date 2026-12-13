@@ -370,7 +370,7 @@ def _generate_discrete_batch(
             model.special_tokens.bos if getattr(model, "special_tokens", None) is not None else 0
         )
         prompt = torch.full((batch_size, 1), bos_token, dtype=torch.long, device=device)
-        return model.generate(prompt, max_length=seq_len, temperature=temperature)
+        return model.generate(prompt, max_length=seq_len + 1, temperature=temperature)[:, 1:]
 
     if model_type == "maskgit":
         x = torch.full((batch_size, seq_len), model.mask_token, dtype=torch.long, device=device)

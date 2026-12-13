@@ -1,11 +1,6 @@
-"""Token Critic for MaskGIT quality improvement.
+"""Token critic for MaskGIT: best-of-N selection and critic-guided re-masking.
 
-Implements a discriminator/critic model that scores generated tokens,
-enabling rejection sampling and iterative refinement during generation.
-
-References:
-- "MUSE: Text-To-Image Generation via Masked Generative Transformers"
-- "Reject Sampling for Discrete Diffusion Models" (arXiv:2305.17625)
+Reference: Lezama et al., "Improved Masked Image Generation with Token-Critic" (ECCV 2022).
 """
 
 from __future__ import annotations
@@ -15,25 +10,17 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _masked_mean(x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    if mask is None:
+        return x.mean()
+    return (x * mask).sum() / mask.sum().clamp(min=1)
+
+
 class TokenCritic(nn.Module):
-    """Binary classifier that predicts whether tokens are real or generated.
+    """Per-token real-vs-generated classifier (Token-Critic style) for MaskGIT.
 
-    Used during MaskGIT generation to score candidate tokens and enable:
-    1. Rejection sampling: Reject low-confidence samples
-    2. Iterative refinement: Re-mask and regenerate poorly-scored tokens
-    3. Quality-guided selection: Pick best samples from multiple candidates
-
-    The critic shares architecture with the generator but has a binary output head.
-
-    Usage:
-        critic = TokenCritic(hidden_size=512, num_heads=8, depth=6, vocab_size=1024)
-
-        # During generation, score candidate tokens
-        scores = critic(candidate_tokens)  # [batch, seq_len, 1]
-
-        # Use scores to filter or refine
-        low_quality_mask = scores.squeeze(-1) < threshold
-        tokens[low_quality_mask] = mask_token  # Re-mask for another pass
+    A small pre-LN ``nn.TransformerEncoder`` with learned positions (``seq_len <= 4096``)
+    and a per-token logit head; higher logits mean "looks real".
     """
 
     def __init__(
@@ -45,16 +32,6 @@ class TokenCritic(nn.Module):
         mlp_ratio: float = 4.0,
         dropout: float = 0.1,
     ):
-        """Initialize token critic.
-
-        Args:
-            hidden_size: Transformer hidden dimension
-            num_heads: Number of attention heads
-            depth: Number of transformer layers
-            vocab_size: Vocabulary size for token embedding
-            mlp_ratio: MLP expansion ratio
-            dropout: Dropout rate
-        """
         super().__init__()
 
         self.vocab_size = vocab_size
@@ -154,13 +131,8 @@ class TokenCritic(nn.Module):
         Returns:
             Dict with 'loss', 'real_acc', 'fake_acc'
         """
-        # Score both (get just scores, not hidden states)
-        real_out = self.forward(real_tokens, return_hidden=False)
-        fake_out = self.forward(fake_tokens, return_hidden=False)
-
-        # Ensure we have tensors (not tuples)
-        real_scores = real_out if isinstance(real_out, torch.Tensor) else real_out[0]
-        fake_scores = fake_out if isinstance(fake_out, torch.Tensor) else fake_out[0]
+        real_scores = self.forward(real_tokens)
+        fake_scores = self.forward(fake_tokens)
 
         # Binary cross-entropy (real=1, fake=0)
         real_labels = torch.ones_like(real_scores)
@@ -184,10 +156,11 @@ class TokenCritic(nn.Module):
 
         total_loss = (real_loss + fake_loss) / 2
 
-        # Compute accuracy
         with torch.no_grad():
-            real_acc = (real_scores > 0).float().mean()
-            fake_acc = (fake_scores <= 0).float().mean()
+            real_hit = (real_scores.squeeze(-1) > 0).float()
+            fake_hit = (fake_scores.squeeze(-1) <= 0).float()
+            real_acc = _masked_mean(real_hit, real_mask)
+            fake_acc = _masked_mean(fake_hit, fake_mask)
 
         return {
             "loss": total_loss,
@@ -199,13 +172,7 @@ class TokenCritic(nn.Module):
 
 
 class CriticGuidedGenerator:
-    """Generator wrapper that uses a critic for quality-guided sampling.
-
-    Implements several critic-guided generation strategies:
-    1. Rejection sampling: Sample multiple, keep best by critic score
-    2. Iterative refinement: Re-mask low-scoring tokens
-    3. Weighted sampling: Bias sampling toward critic-preferred tokens
-    """
+    """Critic-guided sampling: best-of-N selection and iterative re-masking refinement."""
 
     def __init__(
         self,
@@ -220,7 +187,8 @@ class CriticGuidedGenerator:
         Args:
             generator: MaskGIT or similar generator model
             critic: Trained token critic
-            rejection_threshold: Score threshold for rejection (logit scale)
+            rejection_threshold: Critic logit below which a token is re-masked during
+                refinement (0.0 = probability 0.5)
             num_candidates: Number of candidates for best-of-n sampling
             refinement_steps: Number of iterative refinement passes
         """
@@ -238,6 +206,16 @@ class CriticGuidedGenerator:
         self.refinement_steps = refinement_steps
 
     @torch.no_grad()
+    def _score(self, tokens: torch.Tensor) -> torch.Tensor:
+        """Per-token critic logits ``[batch, seq_len]``, computed in eval mode."""
+        was_training = self.critic.training
+        self.critic.eval()
+        try:
+            return self.critic(tokens).squeeze(-1)
+        finally:
+            self.critic.train(was_training)
+
+    @torch.no_grad()
     def generate_with_rejection(
         self,
         x: torch.Tensor,
@@ -245,42 +223,56 @@ class CriticGuidedGenerator:
         temperature: float = 1.0,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Generate with rejection sampling using critic scores.
+        """Best-of-``num_candidates``: keep the candidate with the highest mean critic score.
 
         Args:
-            x: Initial masked tokens [batch, seq_len]
-            num_steps: Generation steps
-            temperature: Sampling temperature
-            **kwargs: Additional args for generator
+            x: Initial tokens (mask token where to generate) ``[batch, seq_len]``.
+            num_steps: Generation steps.
+            temperature: Sampling temperature.
+            **kwargs: Forwarded to ``generator.generate``.
 
         Returns:
-            tokens: Generated tokens [batch, seq_len]
-            scores: Per-token critic scores [batch, seq_len]
+            ``(tokens, scores)``: best tokens and their per-token critic logits.
         """
-        # Generate multiple candidates
         candidates = []
         all_scores = []
-
         for _ in range(self.num_candidates):
             generated = self.generator.generate(
                 x.clone(), num_steps=num_steps, temperature=temperature, **kwargs
             )
-            scores = self.critic(generated).squeeze(-1)
-
             candidates.append(generated)
-            all_scores.append(scores.mean(dim=-1))  # Average score per sequence
+            all_scores.append(self._score(generated).mean(dim=-1))
 
-        # Stack and select best
         candidates = torch.stack(candidates, dim=0)  # [n, batch, seq_len]
-        all_scores = torch.stack(all_scores, dim=0)  # [n, batch]
+        best_indices = torch.stack(all_scores, dim=0).argmax(dim=0)  # [batch]
+        best_tokens = candidates[best_indices, torch.arange(x.size(0), device=x.device)]
+        return best_tokens, self._score(best_tokens)
 
-        # Select best per batch item
-        best_indices = all_scores.argmax(dim=0)  # [batch]
-        batch_size = x.size(0)
-        best_tokens = candidates[best_indices, torch.arange(batch_size)]
-        best_scores = self.critic(best_tokens).squeeze(-1)
+    @torch.no_grad()
+    def refine(
+        self,
+        tokens: torch.Tensor,
+        x: torch.Tensor,
+        mask_token: int,
+        num_steps: int = 8,
+        temperature: float = 1.0,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Run ``refinement_steps`` passes of re-masking and regenerating low-score tokens.
 
-        return best_tokens, best_scores
+        Only positions that were masked in the original input ``x`` can be re-masked. Each
+        pass uses ``max(2, num_steps // 2)`` steps at ``0.9 * temperature``.
+        """
+        generated = x == mask_token
+        for _ in range(self.refinement_steps):
+            low_score = (self._score(tokens) < self.rejection_threshold) & generated
+            if not low_score.any():
+                break
+            tokens = tokens.masked_fill(low_score, mask_token)
+            tokens = self.generator.generate(
+                tokens, num_steps=max(2, num_steps // 2), temperature=temperature * 0.9, **kwargs
+            )
+        return tokens
 
     @torch.no_grad()
     def generate_with_refinement(
@@ -291,65 +283,37 @@ class CriticGuidedGenerator:
         mask_token: int | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Generate with iterative critic-guided refinement.
-
-        Low-scoring tokens are re-masked and regenerated.
+        """Generate once, then :meth:`refine`.
 
         Args:
-            x: Initial masked tokens [batch, seq_len]
-            num_steps: Generation steps per iteration
-            temperature: Sampling temperature
-            mask_token: Token to use for masking (defaults to generator's mask_token)
-            **kwargs: Additional args for generator
+            x: Initial tokens (mask token where to generate) ``[batch, seq_len]``.
+            num_steps: Generation steps.
+            temperature: Sampling temperature.
+            mask_token: Defaults to ``generator.mask_token``.
+            **kwargs: Forwarded to ``generator.generate``.
 
         Returns:
-            tokens: Refined tokens [batch, seq_len]
-            scores: Final critic scores [batch, seq_len]
+            ``(tokens, scores)``: refined tokens and their per-token critic logits.
         """
-        mask_tok = mask_token or getattr(self.generator, "mask_token", None)
+        mask_tok = (
+            mask_token if mask_token is not None else getattr(self.generator, "mask_token", None)
+        )
         if mask_tok is None:
             raise ValueError("mask_token required for refinement")
 
-        # Initial generation
         tokens = self.generator.generate(
             x.clone(), num_steps=num_steps, temperature=temperature, **kwargs
         )
-
-        # Iterative refinement
-        for _ in range(self.refinement_steps):
-            scores = self.critic(tokens).squeeze(-1)
-
-            # Re-mask low-scoring tokens
-            low_score_mask = scores < self.rejection_threshold
-            if not low_score_mask.any():
-                break
-
-            tokens = tokens.clone()
-            tokens[low_score_mask] = mask_tok
-
-            # Regenerate (with fewer steps since most is already done)
-            refinement_steps = max(2, num_steps // 2)
-            tokens = self.generator.generate(
-                tokens, num_steps=refinement_steps, temperature=temperature * 0.9, **kwargs
-            )
-
-        final_scores = self.critic(tokens).squeeze(-1)
-        return tokens, final_scores
+        tokens = self.refine(tokens, x, mask_tok, num_steps, temperature, **kwargs)
+        return tokens, self._score(tokens)
 
     @torch.no_grad()
     def score_samples(
         self,
         tokens: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        """Score generated samples with the critic.
-
-        Args:
-            tokens: Generated tokens [batch, seq_len]
-
-        Returns:
-            Dict with various score statistics
-        """
-        scores = self.critic(tokens).squeeze(-1)
+        """Summary statistics of the critic logits for ``tokens``."""
+        scores = self._score(tokens)
         probs = torch.sigmoid(scores)
 
         return {

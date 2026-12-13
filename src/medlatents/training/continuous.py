@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Literal
 
 import torch
@@ -104,21 +105,6 @@ class ContinuousLatentTrainer:
             return batch[0]
         return batch
 
-    def _log_gradients(self) -> dict:
-        if not self.log_gradients:
-            return {}
-        total_norm = 0.0
-        grad_stats = {}
-        for name, param in self.model.named_parameters():
-            if param.grad is None:
-                continue
-            param_norm = param.grad.data.norm(2).item()
-            total_norm += param_norm**2
-            if len(grad_stats) < 5:
-                grad_stats[f"grad/{name}"] = param_norm
-        grad_stats["grad/total_norm"] = total_norm**0.5
-        return grad_stats
-
     def compute_loss(self, batch, condition=None):
         """Compute loss based on model type.
 
@@ -154,49 +140,44 @@ class ContinuousLatentTrainer:
         )
         progress.set_description(f"Epoch {epoch}")
 
+        accum = self.accelerator.gradient_accumulation_steps
+        steps_per_epoch = len(self.train_loader) // accum
         for step, batch in progress:
             self.global_step = epoch * len(self.train_loader) + step
+            grad_stats = {}
 
             with self.accelerator.accumulate(self.model):
                 loss = self.compute_loss(batch)
-
-                # Fail-fast on NaN/Inf loss
                 _check_loss_finite(loss, self.global_step, context="forward pass")
-
                 self.accelerator.backward(loss)
 
-                # Check gradients for NaN/Inf
-                grad_stats = _check_gradients_finite(self.model, self.global_step)
-
-                if self.accelerator.sync_gradients:
-                    clip_value = getattr(self.args, "grad_clip", None)
-                    if clip_value is not None:
-                        self.accelerator.clip_grad_norm_(self.model.parameters(), clip_value)
-
                 lr = get_cosine_schedule_with_warmup(
-                    step=self.global_step,
-                    warmup_steps=getattr(self.args, "lr_warmup_epochs", 1)
-                    * len(self.train_loader)
-                    // getattr(self.args, "gradient_accumulation_steps", 1),
-                    total_steps=getattr(self.args, "epochs", 1)
-                    * len(self.train_loader)
-                    // getattr(self.args, "gradient_accumulation_steps", 1),
+                    step=self.global_step // accum,
+                    warmup_steps=getattr(self.args, "lr_warmup_epochs", 1) * steps_per_epoch,
+                    total_steps=getattr(self.args, "epochs", 1) * steps_per_epoch,
                     max_lr=self.args.lr,
                     min_lr=getattr(self.args, "min_lr", 0.0),
                 )
-                for pg in self.optimizer.param_groups:
-                    pg["lr"] = lr
+                if self.accelerator.sync_gradients:
+                    grad_stats = _check_gradients_finite(self.model, self.global_step)
+                    clip_value = getattr(self.args, "grad_clip", None)
+                    if clip_value is not None:
+                        self.accelerator.clip_grad_norm_(self.model.parameters(), clip_value)
+                    for pg in self.optimizer.param_groups:
+                        pg["lr"] = lr
 
                 self.optimizer.step()
                 self.optimizer.zero_grad()
 
-                if self.use_ema:
+                if self.use_ema and self.accelerator.sync_gradients:
                     self.ema.update()
 
-            log_items = {"train/loss": loss.item(), "train/lr": lr}
-            log_items.update(grad_stats)
+            loss_value = loss.item()
+            log_items = {"train/loss": loss_value, "train/lr": lr}
+            if self.log_gradients:
+                log_items.update(grad_stats)
             self.accelerator.log(log_items, step=self.global_step)
-            progress.set_postfix({"loss": f"{loss.item():.4f}", "lr": f"{lr:.6f}"})
+            progress.set_postfix({"loss": f"{loss_value:.4f}", "lr": f"{lr:.6f}"})
 
     def validate(self, step: int | None = None) -> float | None:
         if self.val_loader is None:
@@ -233,11 +214,7 @@ class ContinuousLatentTrainer:
     def save_checkpoint(
         self, output_dir: str, epoch: int, metric: float = 0.0, wandb_id: str = ""
     ) -> None:
-        """Save training checkpoint to output_dir."""
-        import os
-
-        os.makedirs(output_dir, exist_ok=True)
-        checkpoint_path = os.path.join(output_dir, "checkpoint.pt")
+        """Save ``output_dir/checkpoint.pt`` (main process only)."""
 
         state = {
             "net": self.accelerator.get_state_dict(self.model),
@@ -249,7 +226,9 @@ class ContinuousLatentTrainer:
         }
         if self.use_ema:
             state["ema"] = self.ema.state_dict()
-        torch.save(state, checkpoint_path)
+        if self.accelerator.is_main_process:
+            os.makedirs(output_dir, exist_ok=True)
+            torch.save(state, os.path.join(output_dir, "checkpoint.pt"))
 
     def load_checkpoint(self, checkpoint_path: str) -> None:
         """Load model and optimizer state from a checkpoint file."""
@@ -261,7 +240,7 @@ class ContinuousLatentTrainer:
             self.ema.load_state_dict(state["ema"])
 
     def resume_from_checkpoint(self, checkpoint_dir: str, name: str = "") -> int:
-        """Resume training from the latest checkpoint in checkpoint_dir."""
+        """Load ``checkpoint_dir/name/checkpoint.pt``; return the epoch to start from (0 if none)."""
         checkpoint = load_checkpoint(checkpoint_dir, name)
         if checkpoint is None:
             return 0
@@ -272,7 +251,7 @@ class ContinuousLatentTrainer:
         self.global_step = checkpoint.get("global_step", 0)
         if self.use_ema and "ema" in checkpoint:
             self.ema.load_state_dict(checkpoint["ema"])
-        return checkpoint.get("epoch", 0)
+        return checkpoint.get("epoch", -1) + 1
 
 
 __all__ = ["ContinuousLatentTrainer"]

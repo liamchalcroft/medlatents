@@ -37,10 +37,13 @@ def _validate_inputs(
     return ref, pred
 
 
-def _infer_data_range(reference: torch.Tensor, prediction: torch.Tensor) -> float:
-    min_value = torch.minimum(reference.min(), prediction.min())
-    max_value = torch.maximum(reference.max(), prediction.max())
-    data_range = (max_value - min_value).item()
+def _infer_data_range(reference: torch.Tensor) -> float:
+    """Dynamic range of the *reference* only (torchmetrics convention).
+
+    The prediction must not enter: an out-of-range prediction would otherwise
+    widen the range and so raise PSNR/SSIM for a worse reconstruction.
+    """
+    data_range = (reference.max() - reference.min()).item()
     return data_range if data_range > 0 else 1.0
 
 
@@ -49,7 +52,11 @@ def calculate_psnr(
     prediction: torch.Tensor,
     data_range: float | None = None,
 ) -> float:
-    """Compute peak signal-to-noise ratio in dB."""
+    """Peak signal-to-noise ratio in dB, from the MSE pooled over the whole batch.
+
+    Pass ``data_range`` explicitly (e.g. ``1.0`` for images in [0, 1]); if
+    omitted it is inferred from the reference's min/max.
+    """
     ref, pred = _validate_inputs(reference, prediction)
 
     mse = F.mse_loss(pred, ref, reduction="mean").item()
@@ -57,7 +64,7 @@ def calculate_psnr(
         return float("inf")
 
     if data_range is None:
-        data_range = _infer_data_range(ref, pred)
+        data_range = _infer_data_range(ref)
     if data_range <= 0:
         raise ValueError(f"data_range must be positive, got {data_range}")
 
@@ -101,7 +108,12 @@ def calculate_ssim(
     k1: float = 0.01,
     k2: float = 0.03,
 ) -> float:
-    """Compute structural similarity index (SSIM)."""
+    """Mean SSIM (Wang et al. 2004) with an 11x11, sigma=1.5 Gaussian window.
+
+    Statistics are computed only where the window fits inside the image (no
+    padding), matching ``torchmetrics``/``skimage``. The result lies in
+    [-1, 1]. ``data_range`` is inferred from the reference if omitted.
+    """
     ref, pred = _validate_inputs(reference, prediction)
 
     if ref.shape[-1] < window_size or ref.shape[-2] < window_size:
@@ -111,21 +123,20 @@ def calculate_ssim(
 
     channels = ref.shape[1]
     window = _create_window(window_size, channels, dtype=ref.dtype, device=ref.device)
-    padding = window_size // 2
 
-    mu_ref = F.conv2d(ref, window, padding=padding, groups=channels)
-    mu_pred = F.conv2d(pred, window, padding=padding, groups=channels)
+    mu_ref = F.conv2d(ref, window, groups=channels)
+    mu_pred = F.conv2d(pred, window, groups=channels)
 
     mu_ref_sq = mu_ref.pow(2)
     mu_pred_sq = mu_pred.pow(2)
     mu_ref_pred = mu_ref * mu_pred
 
-    sigma_ref_sq = F.conv2d(ref * ref, window, padding=padding, groups=channels) - mu_ref_sq
-    sigma_pred_sq = F.conv2d(pred * pred, window, padding=padding, groups=channels) - mu_pred_sq
-    sigma_ref_pred = F.conv2d(ref * pred, window, padding=padding, groups=channels) - mu_ref_pred
+    sigma_ref_sq = F.conv2d(ref * ref, window, groups=channels) - mu_ref_sq
+    sigma_pred_sq = F.conv2d(pred * pred, window, groups=channels) - mu_pred_sq
+    sigma_ref_pred = F.conv2d(ref * pred, window, groups=channels) - mu_ref_pred
 
     if data_range is None:
-        data_range = _infer_data_range(ref, pred)
+        data_range = _infer_data_range(ref)
     if data_range <= 0:
         raise ValueError(f"data_range must be positive, got {data_range}")
 
@@ -134,10 +145,7 @@ def calculate_ssim(
 
     numerator = (2.0 * mu_ref_pred + c1) * (2.0 * sigma_ref_pred + c2)
     denominator = (mu_ref_sq + mu_pred_sq + c1) * (sigma_ref_sq + sigma_pred_sq + c2)
-    ssim_map = numerator / (denominator + 1e-12)
-
-    ssim = ssim_map.mean().item()
-    return float(max(0.0, min(1.0, ssim)))
+    return float((numerator / denominator).mean().item())
 
 
-__all__ = ["calculate_psnr", "calculate_ssim", "_create_window"]
+__all__ = ["calculate_psnr", "calculate_ssim"]

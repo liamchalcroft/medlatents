@@ -24,9 +24,6 @@ from medlatents.flow_matching.evaluate import compute_entropy  # noqa: E402
 from medlatents.networks import DiscreteDiT  # noqa: E402
 from training_utils import (  # noqa: E402
     MODEL_CONFIGS,
-    Epoch,
-    Metric,
-    WandBID,
     create_optimizer,
     enable_cuda_optimizations,
     get_loaders,
@@ -187,15 +184,15 @@ def run_model(args, train_loader, val_loader):
             ckpt_data = {
                 "net": model.state_dict(),
                 "opt": opt.state_dict(),
-                "wandb": WandBID(wandb.run.id).state_dict(),
-                "epoch": Epoch(epoch).state_dict(),
-                "metric": Metric(metric_best).state_dict(),
+                "wandb": wandb.run.id,
+                "epoch": epoch,
+                "metric": metric_best,
                 "hparams": model_kwargs,
             }
 
             if val_loss < metric_best:
                 metric_best = val_loss
-                ckpt_data["metric"] = Metric(metric_best).state_dict()
+                ckpt_data["metric"] = metric_best
                 torch.save(
                     ckpt_data,
                     os.path.join(args.logdir, args.name, "checkpoint_best.pt"),

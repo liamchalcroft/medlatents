@@ -1,14 +1,10 @@
-"""Self-Play Iterative Training (SPIN-style).
+"""Self-Play Fine-Tuning (SPIN).
 
-Self-play methods improve models by training on their own generations,
-using the previous version as a negative example. This creates a
-curriculum where the model learns to distinguish its outputs from
-ground truth.
+Each iteration freezes a copy of the current model (the "opponent" p_{theta_t}),
+samples synthetic data from it, and trains the model with a DPO-style loss to
+prefer real data over the opponent's samples, using the opponent as reference:
 
-Key idea (SPIN):
-1. Generate samples from current model
-2. Train to prefer ground truth over model generations
-3. Iterate with the new model
+    L = loss(beta * [log p_theta(y)/p_t(y) - log p_theta(y')/p_t(y')]),  y real, y' ~ p_t
 
 Reference:
 - "Self-Play Fine-Tuning Converts Weak LMs to Strong LMs" (Chen et al., 2024)
@@ -16,7 +12,9 @@ Reference:
 
 from __future__ import annotations
 
+import copy
 import logging
+import math
 import os
 from collections.abc import Callable
 from typing import Any
@@ -31,6 +29,7 @@ from torch.utils.data import DataLoader
 from torch_ema import ExponentialMovingAverage
 from tqdm import tqdm
 
+from .._common import build_accelerator
 from ..configs import PostTrainingConfig
 from ..dpo.base import DPOLoss
 
@@ -38,25 +37,16 @@ logger = logging.getLogger(__name__)
 
 
 class SPINTrainer:
-    """Self-Play Iterative Training (SPIN) for generative models.
+    """SPIN trainer: iterative DPO of real data (chosen) against samples from a
+    frozen copy of the model from the start of the iteration (rejected).
 
-    SPIN improves a model by creating a curriculum of increasingly
-    difficult discrimination tasks:
-
-    Iteration 1: Distinguish ground truth from weak model outputs
-    Iteration 2: Distinguish ground truth from stronger model outputs
-    ...
-
-    This is implemented as iterative DPO where:
-    - Chosen = ground truth data
-    - Rejected = model's own generations
+    Log-likelihoods: ``model_type="maskgit"`` uses a masked pseudo-likelihood over a
+    random subset of positions (the same positions for model and opponent);
+    otherwise ``model(x=y, t=0)`` is scored, which is only meaningful for models that
+    accept clean input at t=0.
 
     Example:
-        >>> trainer = SPINTrainer(
-        ...     model=model,
-        ...     config=config,
-        ...     vocab_size=1024,
-        ... )
+        >>> trainer = SPINTrainer(model=model, config=config, vocab_size=1024)
         >>> trainer.train(data_loader, num_iterations=3)
     """
 
@@ -94,31 +84,7 @@ class SPINTrainer:
                 raise ValueError("vocab_size must be provided")
         self.vocab_size = vocab_size
 
-        # Setup accelerator
-        if accelerator is None:
-            fsdp_plugin = None
-            if config.use_fsdp:
-                from accelerate import FullyShardedDataParallelPlugin
-                from torch.distributed.fsdp.fully_sharded_data_parallel import (
-                    FullOptimStateDictConfig,
-                    FullStateDictConfig,
-                )
-
-                fsdp_plugin = FullyShardedDataParallelPlugin(
-                    state_dict_config=FullStateDictConfig(offload_to_cpu=True, rank0_only=False),
-                    optim_state_dict_config=FullOptimStateDictConfig(
-                        offload_to_cpu=True, rank0_only=False
-                    ),
-                )
-
-            self.accelerator = Accelerator(
-                gradient_accumulation_steps=config.gradient_accumulation_steps,
-                log_with="wandb" if config.wandb_project else None,
-                mixed_precision=config.mixed_precision,
-                fsdp_plugin=fsdp_plugin,
-            )
-        else:
-            self.accelerator = accelerator
+        self.accelerator = accelerator or build_accelerator(config)
 
         if config.seed is not None:
             set_seed(config.seed)
@@ -135,12 +101,9 @@ class SPINTrainer:
         if config.use_ema:
             self.ema = ExponentialMovingAverage(model.parameters(), decay=config.ema_decay)
 
-        # DPO loss for preference learning
-        self.dpo_loss = DPOLoss(
-            beta=config.beta,
-            loss_type=config.loss_type,
-            reference_free=True,  # SPIN doesn't use reference model
-        )
+        # The opponent (frozen previous iterate) is the DPO reference.
+        self.dpo_loss = DPOLoss(beta=config.beta, loss_type=config.loss_type)
+        self.opponent: nn.Module | None = None
 
         # Prepare
         self.model, self.optimizer = self.accelerator.prepare(self.model, self.optimizer)
@@ -152,152 +115,126 @@ class SPINTrainer:
         self.global_step = 0
         self.iteration = 0
 
+    def refresh_opponent(self) -> None:
+        """Freeze a copy of the current model as the opponent (sampler and DPO reference)."""
+        opponent = copy.deepcopy(self.accelerator.unwrap_model(self.model))
+        opponent.eval()
+        for param in opponent.parameters():
+            param.requires_grad = False
+        self.opponent = opponent
+
     @torch.no_grad()
     def _generate_samples(
         self,
         batch_size: int,
         seq_length: int,
+        model: nn.Module | None = None,
     ) -> Tensor:
-        """Generate samples from current model."""
+        """Sample from ``model`` (default: the opponent, else the current model)."""
         device = self.accelerator.device
+        if model is None:
+            model = self.opponent if self.opponent is not None else self.model
 
         if self.generate_fn is not None:
-            return self.generate_fn(
-                self.accelerator.unwrap_model(self.model),
-                batch_size,
-                seq_length,
-            )
+            return self.generate_fn(self.accelerator.unwrap_model(model), batch_size, seq_length)
 
-        # Default generation based on model type
-        self.model.eval()
+        was_training = model.training
+        model.eval()
+        mask_token = getattr(model, "mask_token", self.vocab_size)
+        x = torch.full((batch_size, seq_length), mask_token, dtype=torch.long, device=device)
 
         if self.model_type == "maskgit":
-            mask_token = getattr(self.model, "mask_token", self.vocab_size)
-            x = torch.full(
-                (batch_size, seq_length),
-                mask_token,
-                dtype=torch.long,
-                device=device,
-            )
-
-            if hasattr(self.model, "generate"):
-                samples = self.model.generate(x, num_steps=self.num_generation_steps)
+            if hasattr(model, "generate"):
+                x = model.generate(x, num_steps=self.num_generation_steps)
             else:
-                # Simple iterative unmasking
-                for _ in range(self.num_generation_steps):
-                    mask = x == mask_token
-                    if not mask.any():
+                # Confidence-ordered unmasking that finishes within num_generation_steps.
+                for step in range(self.num_generation_steps):
+                    masked = x == mask_token
+                    num_masked = int(masked[0].sum())
+                    if num_masked == 0:
                         break
-                    logits = self.model(x)
-                    probs = F.softmax(logits, dim=-1)
-                    samples = torch.multinomial(probs.view(-1, self.vocab_size), 1).view(
-                        batch_size, seq_length
-                    )
-
-                    # Unmask highest confidence
-                    confidences = probs.max(dim=-1).values
-                    confidences = confidences.masked_fill(~mask, -float("inf"))
-                    _, best_pos = confidences.max(dim=-1)
-                    batch_idx = torch.arange(batch_size, device=device)
-                    x[batch_idx, best_pos] = samples[batch_idx, best_pos]
-
-                samples = x
-
+                    probs = F.softmax(model(x), dim=-1)
+                    sampled = torch.multinomial(probs.view(-1, probs.shape[-1]), 1).view_as(x)
+                    confidence = torch.gather(probs, -1, sampled.unsqueeze(-1)).squeeze(-1)
+                    confidence = confidence.masked_fill(~masked, -1.0)
+                    k = math.ceil(num_masked / (self.num_generation_steps - step))
+                    idx = confidence.topk(k, dim=-1).indices
+                    commit = torch.zeros_like(masked).scatter_(1, idx, True)
+                    x = torch.where(commit, sampled, x)
         else:
-            # Flow/diffusion style
-            mask_token = getattr(self.model, "mask_token", self.vocab_size)
-            x = torch.full(
-                (batch_size, seq_length),
-                mask_token,
-                dtype=torch.long,
-                device=device,
-            )
-
+            # Resample every token from the model's prediction at t = k/N.
             for step in range(self.num_generation_steps):
-                t = torch.full(
-                    (batch_size,),
-                    step / self.num_generation_steps,
-                    device=device,
-                )
-                logits = self.model(x=x, t=t)
-                probs = F.softmax(logits, dim=-1)
-                x = torch.multinomial(probs.view(-1, self.vocab_size), 1).view(
-                    batch_size, seq_length
-                )
+                t = torch.full((batch_size,), step / self.num_generation_steps, device=device)
+                probs = F.softmax(model(x=x, t=t), dim=-1)
+                x = torch.multinomial(probs.view(-1, probs.shape[-1]), 1).view_as(x)
 
-            samples = x
-
-        self.model.train()
-        return samples
+        model.train(was_training)
+        return x
 
     def _compute_log_probs(
         self,
         samples: Tensor,
+        model: nn.Module | None = None,
+        positions: Tensor | None = None,
     ) -> Tensor:
-        """Compute log probabilities for samples."""
+        """Log-likelihood estimate of ``samples`` [B] under ``model`` (default: policy).
+
+        For maskgit, ``positions`` selects the masked positions of the pseudo-likelihood
+        (default: up to 16 random positions); pass the same positions when comparing
+        two models.
+        """
+        model = self.model if model is None else model
         batch_size, seq_length = samples.shape
 
         if self.model_type == "maskgit":
-            # Pseudo-likelihood: mask each position and predict
+            if positions is None:
+                positions = torch.randperm(seq_length)[: min(16, seq_length)]
+            mask_token = getattr(model, "mask_token", self.vocab_size)
             total_log_prob = torch.zeros(batch_size, device=samples.device)
-            mask_token = getattr(self.model, "mask_token", self.vocab_size)
-
-            # Use random subset for efficiency
-            num_positions = min(16, seq_length)
-            positions = torch.randperm(seq_length)[:num_positions]
-
             for pos in positions:
                 masked = samples.clone()
                 masked[:, pos] = mask_token
                 mask = torch.zeros_like(samples, dtype=torch.bool)
                 mask[:, pos] = True
-
-                logits = self.model(masked, mask=mask)
+                logits = model(masked, mask=mask)
                 log_probs = F.log_softmax(logits[:, pos], dim=-1)
-                token_log_probs = torch.gather(log_probs, -1, samples[:, pos : pos + 1]).squeeze(-1)
-                total_log_prob += token_log_probs
+                total_log_prob = total_log_prob + torch.gather(
+                    log_probs, -1, samples[:, pos : pos + 1]
+                ).squeeze(-1)
+            return total_log_prob * (seq_length / len(positions))
 
-            # Scale to full sequence
-            total_log_prob = total_log_prob * (seq_length / num_positions)
-
-        else:
-            # Flow/diffusion: use t=0 prediction
-            t = torch.zeros(batch_size, device=samples.device)
-            logits = self.model(x=samples, t=t)
-            log_probs = F.log_softmax(logits, dim=-1)
-            token_log_probs = torch.gather(log_probs, -1, samples.unsqueeze(-1)).squeeze(-1)
-            total_log_prob = token_log_probs.sum(dim=-1)
-
-        return total_log_prob
+        t = torch.zeros(batch_size, device=samples.device)
+        log_probs = F.log_softmax(model(x=samples, t=t), dim=-1)
+        return torch.gather(log_probs, -1, samples.unsqueeze(-1)).squeeze(-1).sum(dim=-1)
 
     def train_step(
         self,
         real_data: Tensor,
     ) -> dict[str, float]:
-        """One SPIN training step.
-
-        Args:
-            real_data: Ground truth samples (chosen)
-
-        Returns:
-            Metrics dictionary
-        """
+        """One SPIN step: real data is chosen, an opponent sample is rejected."""
+        if self.opponent is None:
+            self.refresh_opponent()
         batch_size, seq_length = real_data.shape
 
-        # Generate synthetic samples (rejected)
         synthetic = self._generate_samples(batch_size, seq_length)
 
-        # Compute log probs
-        real_log_probs = self._compute_log_probs(real_data)
-        synthetic_log_probs = self._compute_log_probs(synthetic)
+        positions = None
+        if self.model_type == "maskgit":
+            positions = torch.randperm(seq_length)[: min(16, seq_length)]
 
-        # DPO loss: prefer real over synthetic
+        real_log_probs = self._compute_log_probs(real_data, positions=positions)
+        synthetic_log_probs = self._compute_log_probs(synthetic, positions=positions)
+        with torch.no_grad():
+            ref_real = self._compute_log_probs(real_data, self.opponent, positions)
+            ref_synthetic = self._compute_log_probs(synthetic, self.opponent, positions)
+
         output = self.dpo_loss(
             chosen_logprobs=real_log_probs,
             rejected_logprobs=synthetic_log_probs,
+            ref_chosen_logprobs=ref_real,
+            ref_rejected_logprobs=ref_synthetic,
         )
 
-        # Backward
         self.accelerator.backward(output.loss)
 
         if self.accelerator.sync_gradients:
@@ -318,7 +255,7 @@ class SPINTrainer:
         data_loader: DataLoader,
         num_steps: int | None = None,
     ) -> dict[str, list[float]]:
-        """Run one SPIN iteration.
+        """Run one SPIN iteration against a freshly frozen opponent.
 
         Args:
             data_loader: DataLoader with ground truth data
@@ -329,6 +266,7 @@ class SPINTrainer:
         """
         num_steps = num_steps or (self.config.max_steps // self.config.num_self_play_iterations)
 
+        self.refresh_opponent()
         data_loader = self.accelerator.prepare(data_loader)
         self.model.train()
 

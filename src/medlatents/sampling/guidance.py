@@ -69,10 +69,7 @@ class GuidedSampler:
         # Get guidance scale at this progress
         scale = self.guidance_schedule(progress, self.base_scale)
 
-        # CFG: cond + scale * (cond - uncond)
-        guided_logits = uncond_logits + scale * (cond_logits - uncond_logits)
-
-        return guided_logits
+        return uncond_logits + scale * (cond_logits - uncond_logits)
 
 
 __all__ = [
