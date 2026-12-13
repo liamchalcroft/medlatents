@@ -66,6 +66,10 @@ dev = [
     "setuptools>=64",
 ]
 
+phenotypes = [
+    "h5py>=3.0",  # only for convert_synthseg_weights
+]
+
 docs = [
     "sphinx>=7.0",
     "sphinx-rtd-theme>=1.3",
