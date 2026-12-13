@@ -1,5 +1,6 @@
 # medlatents
 
+[![PyPI](https://img.shields.io/pypi/v/medlatents.svg)](https://pypi.org/project/medlatents/)
 [![arXiv](https://img.shields.io/badge/arXiv-2608.07713-b31b1b.svg)](https://arxiv.org/abs/2608.07713)
 
 Discrete and continuous latent generative models for medical imagery, designed to work with pretrained tokenizers from `medtokenizers`.
@@ -8,7 +9,7 @@ Discrete and continuous latent generative models for medical imagery, designed t
 
 `medlatents` is one of three packages that together form a toolkit for generative modeling of medical images:
 
-- **[medrs](https://github.com/liamchalcroft/med-rs)** -- fast medical-image I/O (NIfTI/DICOM) and preprocessing primitives.
+- **[medrs](https://github.com/liamchalcroft/med-rs)** -- fast medical-image I/O (NIfTI, plus its own chunked `.jvol` format) and preprocessing primitives.
 - **[medtokenizers](https://github.com/liamchalcroft/medtokenizers)** -- continuous and discrete tokenizers that compress 2D/3D scans into latents or token grids.
 - **[medlatents](https://github.com/liamchalcroft/medlatents)** -- generative models (autoregressive, MaskGIT, diffusion, flow matching, Bayesian flow) that learn over those tokens *(this package)*.
 
@@ -30,7 +31,7 @@ The [Tokenizer-Generator Coupling research page](https://liamchalcroft.com/publi
 - **Bayesian Flow Networks**: Probabilistic flow models
 - **Rasterization**: Space-filling curves (Hilbert, Z-order) for locality-preserving spatial-to-sequence conversion
 
-### Advanced Features (2024-2025)
+### Advanced features
 - **Halton Scheduler**: Spatially-dispersed unmasking for MaskGIT using low-discrepancy sequences
 - **KLASS (KL-Adaptive Stability Sampling)**: Early stopping based on KL divergence for MaskGIT and D3PM
 - **Guidance Schedules**: Time-dependent classifier-free guidance (constant, linear, cosine, triangular)
@@ -366,11 +367,13 @@ paper and the software. Citation metadata is provided in
 
 ```bibtex
 @inproceedings{chalcroft2026tokenizer,
-  title     = {Tokenizer--Generator Coupling in Medical Image Generation},
-  author    = {Chalcroft, Liam},
-  booktitle = {Advances in Neural Information Processing Systems},
-  year      = {2026},
-  note      = {arXiv:2608.07713}
+  title         = {Tokenizer-Generator Coupling in Medical Image Generation},
+  author        = {Chalcroft, Liam},
+  booktitle     = {Advances in Neural Information Processing Systems},
+  year          = {2026},
+  eprint        = {2608.07713},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CV}
 }
 
 @software{medlatents2026,
