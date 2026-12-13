@@ -198,9 +198,9 @@ def _make_loaders(
 
 
 def _load_array(file_path: str) -> tuple[torch.Tensor, dict]:
-    """Load medical imaging data from disk using medrs for NIfTI files."""
+    """Load an image: NIfTI or .jvol via medrs, or a .npy/.npz array."""
 
-    if file_path.endswith((".nii", ".nii.gz")):
+    if file_path.endswith((".nii", ".nii.gz", ".jvol")):
         img = medrs.load(file_path)
         data = img.to_torch().float()
         if data.ndim == 3:
