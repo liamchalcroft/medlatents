@@ -5,7 +5,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>medtokenizers.networks.continuous &mdash; MedLatents 0.1.2 documentation</title>
+  <title>medtokenizers.networks.continuous &mdash; MedLatents 0.2.0 documentation</title>
       <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../../../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../../../_static/css/custom.css?v=ab4584ce" />
@@ -13,7 +13,7 @@
   
       <script src="../../../_static/jquery.js?v=5d32c60e"></script>
       <script src="../../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="../../../_static/documentation_options.js?v=92734c54"></script>
+      <script src="../../../_static/documentation_options.js?v=938c9ccc"></script>
       <script src="../../../_static/doctools.js?v=fd6eb6e6"></script>
       <script src="../../../_static/sphinx_highlight.js?v=6ffebe34"></script>
       <script type="module">import mermaid from "https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.esm.min.mjs";
@@ -474,47 +474,7 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medtokenizers.networks.continuous</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""Continuous latent space tokenizers (VAE/AE).</span>
-
-<span class="sd">This module implements tokenizers that map images to continuous latent</span>
-<span class="sd">representations, optionally with variational regularization (VAE).</span>
-
-<span class="sd">Continuous vs Discrete Tokenizers</span>
-<span class="sd">---------------------------------</span>
-<span class="sd">Continuous tokenizers (this module):</span>
-<span class="sd">- Produce real-valued latent vectors z ∈ ℝ^d</span>
-<span class="sd">- Suitable for diffusion model latent spaces</span>
-<span class="sd">- VAE variant regularizes toward N(0,1) prior</span>
-
-<span class="sd">Discrete tokenizers (see discrete.py):</span>
-<span class="sd">- Produce integer codes from finite vocabulary</span>
-<span class="sd">- Suitable for autoregressive/transformer models</span>
-<span class="sd">- Require quantization layer (VQ, FSQ, etc.)</span>
-
-<span class="sd">VAE Theory</span>
-<span class="sd">----------</span>
-<span class="sd">The Variational Autoencoder learns:</span>
-<span class="sd">- Encoder q(z|x): Maps input to latent distribution</span>
-<span class="sd">- Decoder p(x|z): Reconstructs input from latent</span>
-
-<span class="sd">Training objective (ELBO):</span>
-<span class="sd">    L = E_q[log p(x|z)] - β * KL(q(z|x) || p(z))</span>
-
-<span class="sd">Where:</span>
-<span class="sd">- First term: reconstruction quality</span>
-<span class="sd">- Second term: regularization toward prior p(z) = N(0,1)</span>
-<span class="sd">- β: KL weight (β=1 is standard VAE, β&lt;1 for better reconstruction)</span>
-
-<span class="sd">Architecture</span>
-<span class="sd">------------</span>
-<span class="sd">```</span>
-<span class="sd">Input -&gt; Encoder -&gt; μ, σ² -&gt; Sample z -&gt; Decoder -&gt; Reconstruction</span>
-<span class="sd">                           └── Reparameterization trick</span>
-<span class="sd">                               z = μ + σ * ε, ε ~ N(0,1)</span>
-<span class="sd">```</span>
-
-<span class="sd">For AE (no KL), encoder outputs z directly without sampling.</span>
-<span class="sd">"""</span>
+<span></span><span class="sd">"""Continuous latent tokenizers (VAE / deterministic AE)."""</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
 
@@ -542,87 +502,35 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="ContinuousTokenizer">
 <a class="viewcode-back" href="../../../api/data.html#medlatents.data.ContinuousTokenizer">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">ContinuousTokenizer</span><span class="p">(</span><span class="n">BaseTokenizer</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Continuous latent tokenizer for medical imaging (VAE/AE).</span>
+<span class="w">    </span><span class="sd">"""Convolutional VAE or autoencoder with a continuous latent.</span>
 
-<span class="sd">    This tokenizer learns a continuous latent representation using either:</span>
-<span class="sd">    - **VAE**: Variational Autoencoder with KL divergence regularization</span>
-<span class="sd">    - **AE**: Standard Autoencoder without probabilistic modeling</span>
-
-<span class="sd">    The VAE variant is particularly useful for:</span>
-<span class="sd">    - Latent diffusion models (LDM)</span>
-<span class="sd">    - Interpolation in latent space</span>
-<span class="sd">    - Generative modeling with controllable sampling</span>
-
-<span class="sd">    Architecture Details</span>
-<span class="sd">    --------------------</span>
-<span class="sd">    The network follows a symmetric encoder-decoder design::</span>
-
-<span class="sd">        Encoder Path:</span>
-<span class="sd">        Input(H,W,D) -&gt; Conv_in -&gt; ResBlocks -&gt; Downsample -&gt; ... -&gt; Conv_out -&gt; mu, sigma^2</span>
-
-<span class="sd">        Decoder Path:</span>
-<span class="sd">        z -&gt; Conv_in -&gt; ResBlocks -&gt; Upsample -&gt; ... -&gt; Conv_out -&gt; Output(H,W,D)</span>
-
-<span class="sd">    Key architectural choices:</span>
-<span class="sd">    - **quant_conv**: 1x1 conv reducing encoder output to latent dimension</span>
-<span class="sd">    - **post_quant_conv**: 1x1 conv expanding latent to decoder input</span>
-<span class="sd">    - **GroupNorm**: Batch-size independent normalization</span>
-<span class="sd">    - **Swish activation**: Smooth, non-monotonic activation</span>
-
-<span class="sd">    Memory Optimization</span>
-<span class="sd">    -------------------</span>
-<span class="sd">    For 3D volumes, the model automatically:</span>
-<span class="sd">    - Uses channels_last_3d memory format for better cache efficiency</span>
-<span class="sd">    - Supports gradient checkpointing (via use_checkpointing kwarg)</span>
+<span class="sd">    With ``formulation="VAE"`` the encoder predicts a mean and log-variance</span>
+<span class="sd">    (clamped to [-30, 20]); a latent is sampled in training mode and the mean is</span>
+<span class="sd">    used in eval mode. ``forward`` returns a per-sample KL in ``kl_loss``.</span>
+<span class="sd">    With ``separate_quant_conv=True`` (default, MAISI layout) the mean and</span>
+<span class="sd">    log-variance come from two 1x1 convs (``quant_conv_mu`` /</span>
+<span class="sd">    ``quant_conv_log_sigma``; the latter outputs a log-variance, as in MONAI);</span>
+<span class="sd">    otherwise one conv produces both. ``formulation="AE"`` is deterministic.</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        dim: Spatial dimensionality (2 for 2D images, 3 for 3D volumes)</span>
-<span class="sd">        in_channels: Number of input channels (1 for grayscale, 3 for RGB)</span>
-<span class="sd">        out_channels: Number of output channels (usually same as in_channels)</span>
-<span class="sd">        z_channels: Intermediate channels after encoder, before quant_conv</span>
-<span class="sd">        z_factor: Multiplier for encoder output channels. Default: 2 for VAE</span>
-<span class="sd">                 (outputs μ and σ²), 1 for AE (outputs z directly)</span>
-<span class="sd">        latent_channels: Final latent dimension (e.g., 4 for SD-style VAE)</span>
-<span class="sd">        channels: Base channel count (scaled by channels_mult)</span>
-<span class="sd">        channels_mult: Channel multipliers at each resolution level.</span>
-<span class="sd">                      Example: (1, 2, 4) means channels → 2*channels → 4*channels</span>
-<span class="sd">        num_res_blocks: Number of residual blocks per resolution level</span>
-<span class="sd">        attn_resolutions: Spatial resolutions where self-attention is applied</span>
-<span class="sd">        dropout: Dropout probability in residual blocks</span>
-<span class="sd">        resolution: Input spatial resolution (for attention position info)</span>
-<span class="sd">        spatial_compression: Total downsampling factor (e.g., 8 = 3 downsamples)</span>
-<span class="sd">        formulation: "VAE" for variational, "AE" for deterministic</span>
-<span class="sd">        name: Model identifier for saving/loading</span>
-<span class="sd">        **kwargs: Additional args passed to Encoder/Decoder (e.g., use_checkpointing)</span>
+<span class="sd">        dim: 2 or 3.</span>
+<span class="sd">        z_channels: Encoder output / decoder input channels.</span>
+<span class="sd">        z_factor: Encoder output multiplier when ``separate_quant_conv`` is off</span>
+<span class="sd">            (default 2 for VAE, 1 for AE).</span>
+<span class="sd">        latent_channels: Channels of the latent returned by :meth:`tokenize`.</span>
+<span class="sd">        channels, channels_mult, num_res_blocks, attn_resolutions, dropout,</span>
+<span class="sd">            resolution, spatial_compression: Encoder/decoder layout, see</span>
+<span class="sd">            :class:`~medtokenizers.modules.layers.Encoder`.</span>
+<span class="sd">        decoder_blocks_per_stage: Residual blocks per decoder level; see</span>
+<span class="sd">            :func:`_default_decoder_blocks` for the default.</span>
+<span class="sd">        **kwargs: Forwarded to Encoder/Decoder (``patch_size``,</span>
+<span class="sd">            ``patch_method``, ``voronoi_jitter``, ``use_checkpointing``).</span>
 
 <span class="sd">    Example:</span>
-<span class="sd">        &gt;&gt;&gt; # Create a 3D VAE with 4-channel latent (like Stable Diffusion)</span>
-<span class="sd">        &gt;&gt;&gt; model = ContinuousTokenizer(</span>
-<span class="sd">        ...     dim=3,</span>
-<span class="sd">        ...     in_channels=1,</span>
-<span class="sd">        ...     out_channels=1,</span>
-<span class="sd">        ...     z_channels=128,</span>
-<span class="sd">        ...     latent_channels=4,</span>
-<span class="sd">        ...     channels=64,</span>
-<span class="sd">        ...     channels_mult=(1, 2, 4),</span>
-<span class="sd">        ...     spatial_compression=8,</span>
-<span class="sd">        ...     formulation='VAE'</span>
-<span class="sd">        ... )</span>
-<span class="sd">        &gt;&gt;&gt;</span>
-<span class="sd">        &gt;&gt;&gt; # Forward pass returns dict with reconstructions and KL loss</span>
-<span class="sd">        &gt;&gt;&gt; volume = torch.randn(1, 1, 128, 128, 128)</span>
-<span class="sd">        &gt;&gt;&gt; output = model(volume)</span>
-<span class="sd">        &gt;&gt;&gt; recon = output['reconstructions']</span>
-<span class="sd">        &gt;&gt;&gt; kl_loss = output.get('kl_loss')  # Only for VAE</span>
-<span class="sd">        &gt;&gt;&gt;</span>
-<span class="sd">        &gt;&gt;&gt; # For inference, use tokenize/detokenize</span>
+<span class="sd">        &gt;&gt;&gt; model = ContinuousTokenizer(dim=3, latent_channels=4, spatial_compression=4)</span>
 <span class="sd">        &gt;&gt;&gt; with model.inference_mode():</span>
-<span class="sd">        ...     latents = model.tokenize(volume)  # (1, 4, 16, 16, 16)</span>
-<span class="sd">        ...     reconstructed = model.detokenize(latents)</span>
-
-<span class="sd">    References:</span>
-<span class="sd">        Kingma &amp; Welling "Auto-Encoding Variational Bayes" (2013)</span>
-<span class="sd">        Rombach et al. "High-Resolution Image Synthesis with Latent Diffusion Models"</span>
+<span class="sd">        ...     z = model.tokenize(torch.randn(1, 1, 64, 64, 64))  # (1, 4, 16, 16, 16)</span>
+<span class="sd">        ...     recon = model.detokenize(z)</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="ContinuousTokenizer.__init__">
@@ -651,16 +559,12 @@ window.runMermaid = runMermaid;</script>
         <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="n">dim</span><span class="p">,</span> <span class="n">name</span><span class="o">=</span><span class="n">name</span><span class="p">)</span>
-
-        <span class="c1"># Validate inputs</span>
-        <span class="k">if</span> <span class="n">dim</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">[</span><span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">]:</span>
-            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"dim must be 2 or 3, got </span><span class="si">{</span><span class="n">dim</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="n">_check_layer_kwargs</span><span class="p">(</span><span class="n">kwargs</span><span class="p">,</span> <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">formulation</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">[</span><span class="s2">"AE"</span><span class="p">,</span> <span class="s2">"VAE"</span><span class="p">]:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"formulation must be 'AE' or 'VAE', got </span><span class="si">{</span><span class="n">formulation</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
-
-        <span class="c1"># Default decoder_blocks_per_stage to MAISI-compatible [2, 2, 0] if not provided</span>
-        <span class="k">if</span> <span class="n">decoder_blocks_per_stage</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">decoder_blocks_per_stage</span> <span class="o">=</span> <span class="p">[</span><span class="mi">2</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">0</span><span class="p">]</span>
+        <span class="n">decoder_blocks_per_stage</span> <span class="o">=</span> <span class="n">_default_decoder_blocks</span><span class="p">(</span>
+            <span class="n">decoder_blocks_per_stage</span><span class="p">,</span> <span class="n">channels_mult</span><span class="p">,</span> <span class="n">num_res_blocks</span>
+        <span class="p">)</span>
 
         <span class="c1"># Store config for serialization</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">config</span> <span class="o">=</span> <span class="p">{</span>
@@ -744,7 +648,6 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">decoder</span> <span class="o">=</span> <span class="n">Decoder</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="n">dim</span><span class="p">,</span> <span class="n">z_channels</span><span class="o">=</span><span class="n">z_channels</span><span class="p">,</span> <span class="o">**</span><span class="n">layer_kwargs</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">post_quant_conv</span> <span class="o">=</span> <span class="n">conv_class</span><span class="p">(</span><span class="n">latent_channels</span><span class="p">,</span> <span class="n">z_channels</span><span class="p">,</span> <span class="n">kernel_size</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
 
-        <span class="c1"># Distribution for VAE vs AE (only used when not separate_quant_conv)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">distribution</span> <span class="o">=</span> <span class="p">(</span>
             <span class="n">GaussianDistribution</span><span class="p">()</span> <span class="k">if</span> <span class="n">formulation</span> <span class="o">==</span> <span class="s2">"VAE"</span> <span class="k">else</span> <span class="n">IdentityDistribution</span><span class="p">()</span>
         <span class="p">)</span></div>
@@ -758,56 +661,26 @@ window.runMermaid = runMermaid;</script>
         <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch latent_channels *spatial_compressed"</span><span class="p">],</span>
         <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">...</span><span class="p">],</span>
     <span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Encode input to latent representation.</span>
+<span class="w">        </span><span class="sd">"""Encode ``x`` to ``(latent, (kl_loss, extra))``.</span>
 
-<span class="sd">        For VAE:</span>
-<span class="sd">        - Encoder outputs (μ, log σ²)</span>
-<span class="sd">        - Samples z using reparameterization: z = μ + σ * ε</span>
-<span class="sd">        - Returns (z, (kl_loss, (mean, logvar)))</span>
-
-<span class="sd">        For AE:</span>
-<span class="sd">        - Encoder outputs z directly</span>
-<span class="sd">        - Returns (z, (zero_kl, zero_logvar))</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            x: Input tensor of shape ``(B, C, *spatial)`` where:</span>
-<span class="sd">                - B: batch size</span>
-<span class="sd">                - C: number of channels (must match model's in_channels)</span>
-<span class="sd">                - spatial: (H, W) for 2D or (H, W, D) for 3D</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Tuple of:</span>
-<span class="sd">            - latent: Sampled or deterministic latent tensor</span>
-<span class="sd">            - distribution_output: KL loss and posterior parameters</span>
-
-<span class="sd">        Raises:</span>
-<span class="sd">            TypeError: If x is not a floating point tensor</span>
-<span class="sd">            ValueError: If x has wrong shape or contains NaN/Inf</span>
+<span class="sd">        VAE: ``extra`` is ``(mean, logvar)`` and ``kl_loss`` has shape ``(B,)``.</span>
+<span class="sd">        The latent is sampled, except in eval mode with ``separate_quant_conv``</span>
+<span class="sd">        where it is the mean.</span>
+<span class="sd">        AE: ``kl_loss`` and ``extra`` are zeros of shape ``(B, 1)``.</span>
 <span class="sd">        """</span>
         <span class="n">validate_tensor_input</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="p">[</span><span class="s2">"in_channels"</span><span class="p">],</span> <span class="s2">"encode"</span><span class="p">)</span>
 
         <span class="n">h</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">encoder</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
-
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">separate_quant_conv</span><span class="p">:</span>
-            <span class="k">assert</span> <span class="bp">self</span><span class="o">.</span><span class="n">quant_conv_mu</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-            <span class="k">assert</span> <span class="bp">self</span><span class="o">.</span><span class="n">quant_conv_log_sigma</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-            <span class="n">mu</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">quant_conv_mu</span><span class="p">(</span><span class="n">h</span><span class="p">)</span>
-            <span class="n">log_sigma</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">quant_conv_log_sigma</span><span class="p">(</span><span class="n">h</span><span class="p">)</span>
-
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">training</span><span class="p">:</span>
-                <span class="n">std</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">log_sigma</span><span class="p">)</span>
-                <span class="n">z</span> <span class="o">=</span> <span class="n">mu</span> <span class="o">+</span> <span class="n">std</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn_like</span><span class="p">(</span><span class="n">std</span><span class="p">)</span>
-            <span class="k">else</span><span class="p">:</span>
-                <span class="n">z</span> <span class="o">=</span> <span class="n">mu</span>
-
-            <span class="n">kl_loss</span> <span class="o">=</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span>
-                <span class="n">mu</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="mi">2</span><span class="p">)</span> <span class="o">+</span> <span class="n">log_sigma</span><span class="o">.</span><span class="n">exp</span><span class="p">()</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="mi">2</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span> <span class="o">-</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">log_sigma</span>
-            <span class="p">)</span>
-            <span class="k">return</span> <span class="n">z</span><span class="p">,</span> <span class="p">(</span><span class="n">kl_loss</span><span class="p">,</span> <span class="p">(</span><span class="n">mu</span><span class="p">,</span> <span class="n">log_sigma</span><span class="p">))</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="k">assert</span> <span class="bp">self</span><span class="o">.</span><span class="n">quant_conv</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-            <span class="n">moments</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">quant_conv</span><span class="p">(</span><span class="n">h</span><span class="p">)</span>
-            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">distribution</span><span class="p">(</span><span class="n">moments</span><span class="p">)</span></div>
+        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">separate_quant_conv</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">distribution</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">quant_conv</span><span class="p">(</span><span class="n">h</span><span class="p">))</span>
+        <span class="n">moments</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">(</span>
+            <span class="p">[</span><span class="bp">self</span><span class="o">.</span><span class="n">quant_conv_mu</span><span class="p">(</span><span class="n">h</span><span class="p">),</span> <span class="bp">self</span><span class="o">.</span><span class="n">quant_conv_log_sigma</span><span class="p">(</span><span class="n">h</span><span class="p">)],</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span>
+        <span class="p">)</span>
+        <span class="n">latent</span><span class="p">,</span> <span class="p">(</span><span class="n">kl_loss</span><span class="p">,</span> <span class="n">extra</span><span class="p">)</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">distribution</span><span class="p">(</span><span class="n">moments</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">formulation</span> <span class="o">==</span> <span class="s2">"VAE"</span> <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">training</span><span class="p">:</span>
+            <span class="c1"># The MAISI layout has always used the posterior mean in eval mode.</span>
+            <span class="n">latent</span> <span class="o">=</span> <span class="n">extra</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+        <span class="k">return</span> <span class="n">latent</span><span class="p">,</span> <span class="p">(</span><span class="n">kl_loss</span><span class="p">,</span> <span class="n">extra</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="ContinuousTokenizer.decode">
@@ -815,23 +688,8 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">decode</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">z</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch latent_channels *spatial_compressed"</span><span class="p">]</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch channels *spatial"</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Decode latent representation to output.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            z: Latent tensor from encode() or external source.</span>
-<span class="sd">               Shape: ``(B, latent_channels, *spatial_compressed)``</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Reconstructed output with original spatial dimensions</span>
-
-<span class="sd">        Raises:</span>
-<span class="sd">            TypeError: If z is not a floating point tensor</span>
-<span class="sd">            ValueError: If z has wrong shape or contains NaN/Inf</span>
-<span class="sd">        """</span>
         <span class="n">validate_tensor_input</span><span class="p">(</span><span class="n">z</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">latent_channels</span><span class="p">,</span> <span class="s2">"decode"</span><span class="p">)</span>
-
-        <span class="n">z</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">post_quant_conv</span><span class="p">(</span><span class="n">z</span><span class="p">)</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">decoder</span><span class="p">(</span><span class="n">z</span><span class="p">)</span></div>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">decoder</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">post_quant_conv</span><span class="p">(</span><span class="n">z</span><span class="p">))</span></div>
 
 
 <div class="viewcode-block" id="ContinuousTokenizer.forward">
@@ -839,57 +697,28 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="nb">input</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch channels *spatial"</span><span class="p">]</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">|</span> <span class="n">NetworkEval</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Full forward pass: encode -&gt; decode.</span>
+<span class="w">        </span><span class="sd">"""Encode and decode.</span>
 
-<span class="sd">        During training, returns a dict with all outputs for loss computation.</span>
-<span class="sd">        During evaluation, returns a NetworkEval namedtuple.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            input: Input tensor</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Training mode (dict):</span>
-<span class="sd">                - 'reconstructions': Decoded output</span>
-<span class="sd">                - 'posteriors': (mean, logvar) for VAE, or identity for AE</span>
-<span class="sd">                - 'latent'/'latents': Sampled latent tensor</span>
-<span class="sd">                - 'kl_loss': KL divergence (VAE only)</span>
-
-<span class="sd">            Eval mode (NetworkEval):</span>
-<span class="sd">                - reconstructions: Decoded output</span>
-<span class="sd">                - posteriors: Distribution parameters</span>
-<span class="sd">                - latent: Sampled latent</span>
+<span class="sd">        Training mode returns a dict with ``reconstructions``, ``posteriors``,</span>
+<span class="sd">        ``latent``/``latents`` and, for VAE, ``kl_loss``; eval mode returns</span>
+<span class="sd">        :class:`NetworkEval`. ``posteriors`` is ``(mean, logvar)`` for VAE and the</span>
+<span class="sd">        zero placeholders ``(kl, logvar)`` for AE.</span>
 <span class="sd">        """</span>
-        <span class="n">latent</span><span class="p">,</span> <span class="n">distribution_output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="nb">input</span><span class="p">)</span>
+        <span class="n">latent</span><span class="p">,</span> <span class="p">(</span><span class="n">kl_loss</span><span class="p">,</span> <span class="n">extra</span><span class="p">)</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="nb">input</span><span class="p">)</span>
         <span class="n">reconstructions</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">decode</span><span class="p">(</span><span class="n">latent</span><span class="p">)</span>
-
-        <span class="c1"># Parse distribution output based on formulation</span>
-        <span class="c1"># GaussianDistribution: (kl_loss, (mean, logvar))</span>
-        <span class="c1"># IdentityDistribution: (zero_kl, zero_logvar)</span>
-        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">distribution_output</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">distribution_output</span><span class="p">)</span> <span class="o">==</span> <span class="mi">2</span><span class="p">:</span>
-            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">distribution_output</span><span class="p">[</span><span class="mi">1</span><span class="p">],</span> <span class="nb">tuple</span><span class="p">):</span>
-                <span class="c1"># VAE: GaussianDistribution format</span>
-                <span class="n">kl_loss</span><span class="p">,</span> <span class="p">(</span><span class="n">mean</span><span class="p">,</span> <span class="n">logvar</span><span class="p">)</span> <span class="o">=</span> <span class="n">distribution_output</span>
-                <span class="n">posteriors</span> <span class="o">=</span> <span class="p">(</span><span class="n">mean</span><span class="p">,</span> <span class="n">logvar</span><span class="p">)</span>
-
-                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">training</span><span class="p">:</span>
-                    <span class="k">return</span> <span class="p">{</span>
-                        <span class="s2">"reconstructions"</span><span class="p">:</span> <span class="n">reconstructions</span><span class="p">,</span>
-                        <span class="s2">"posteriors"</span><span class="p">:</span> <span class="n">posteriors</span><span class="p">,</span>
-                        <span class="s2">"kl_loss"</span><span class="p">:</span> <span class="n">kl_loss</span><span class="p">,</span>
-                        <span class="s2">"latent"</span><span class="p">:</span> <span class="n">latent</span><span class="p">,</span>
-                        <span class="s2">"latents"</span><span class="p">:</span> <span class="n">latent</span><span class="p">,</span>
-                    <span class="p">}</span>
-            <span class="k">else</span><span class="p">:</span>
-                <span class="c1"># AE: IdentityDistribution format</span>
-                <span class="n">posteriors</span> <span class="o">=</span> <span class="n">distribution_output</span>
+        <span class="n">is_vae</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">formulation</span> <span class="o">==</span> <span class="s2">"VAE"</span>
+        <span class="n">posteriors</span> <span class="o">=</span> <span class="n">extra</span> <span class="k">if</span> <span class="n">is_vae</span> <span class="k">else</span> <span class="p">(</span><span class="n">kl_loss</span><span class="p">,</span> <span class="n">extra</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">training</span><span class="p">:</span>
-            <span class="k">return</span> <span class="p">{</span>
+            <span class="n">out</span> <span class="o">=</span> <span class="p">{</span>
                 <span class="s2">"reconstructions"</span><span class="p">:</span> <span class="n">reconstructions</span><span class="p">,</span>
                 <span class="s2">"posteriors"</span><span class="p">:</span> <span class="n">posteriors</span><span class="p">,</span>
                 <span class="s2">"latent"</span><span class="p">:</span> <span class="n">latent</span><span class="p">,</span>
                 <span class="s2">"latents"</span><span class="p">:</span> <span class="n">latent</span><span class="p">,</span>
             <span class="p">}</span>
+            <span class="k">if</span> <span class="n">is_vae</span><span class="p">:</span>
+                <span class="n">out</span><span class="p">[</span><span class="s2">"kl_loss"</span><span class="p">]</span> <span class="o">=</span> <span class="n">kl_loss</span>
+            <span class="k">return</span> <span class="n">out</span>
 
         <span class="k">return</span> <span class="n">NetworkEval</span><span class="p">(</span>
             <span class="n">reconstructions</span><span class="o">=</span><span class="n">reconstructions</span><span class="p">,</span> <span class="n">posteriors</span><span class="o">=</span><span class="n">posteriors</span><span class="p">,</span> <span class="n">latent</span><span class="o">=</span><span class="n">latent</span>
@@ -901,51 +730,48 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">tokenize</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch channels *spatial"</span><span class="p">]</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch latent_channels *spatial_compressed"</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Encode input to latent representation (convenience method).</span>
-
-<span class="sd">        For inference, this is the primary encoding method. For VAE, returns</span>
-<span class="sd">        the sampled latent (not the mean), enabling diverse reconstructions.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            x: Input tensor</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Latent tensor suitable for storage, manipulation, or decoding</span>
-<span class="sd">        """</span>
+<span class="w">        </span><span class="sd">"""Latent for ``x`` (posterior mean in eval mode, a sample in training)."""</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="n">x</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span></div>
 
 
 <div class="viewcode-block" id="ContinuousTokenizer.get_latent_shape">
 <a class="viewcode-back" href="../../../api/data.html#medlatents.data.ContinuousTokenizer.get_latent_shape">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">get_latent_shape</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">input_shape</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Calculate output latent shape for given input shape.</span>
-
-<span class="sd">        Useful for pre-allocating memory or understanding compression ratio.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            input_shape: Input tensor shape (B, C, H, W) or (B, C, H, W, D)</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Expected latent shape (B, latent_channels, H', W') or (B, C', H', W', D')</span>
-<span class="sd">            where spatial dims are compressed by spatial_compression factor</span>
-<span class="sd">        """</span>
-        <span class="n">b</span> <span class="o">=</span> <span class="n">input_shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-        <span class="n">compression</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">spatial_compression</span>
-
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span> <span class="o">==</span> <span class="mi">2</span><span class="p">:</span>
-            <span class="n">h</span><span class="p">,</span> <span class="n">w</span> <span class="o">=</span> <span class="n">input_shape</span><span class="p">[</span><span class="mi">2</span><span class="p">],</span> <span class="n">input_shape</span><span class="p">[</span><span class="mi">3</span><span class="p">]</span>
-            <span class="k">return</span> <span class="p">(</span><span class="n">b</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">latent_channels</span><span class="p">,</span> <span class="n">h</span> <span class="o">//</span> <span class="n">compression</span><span class="p">,</span> <span class="n">w</span> <span class="o">//</span> <span class="n">compression</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">h</span><span class="p">,</span> <span class="n">w</span><span class="p">,</span> <span class="n">d</span> <span class="o">=</span> <span class="n">input_shape</span><span class="p">[</span><span class="mi">2</span><span class="p">],</span> <span class="n">input_shape</span><span class="p">[</span><span class="mi">3</span><span class="p">],</span> <span class="n">input_shape</span><span class="p">[</span><span class="mi">4</span><span class="p">]</span>
-            <span class="k">return</span> <span class="p">(</span>
-                <span class="n">b</span><span class="p">,</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">latent_channels</span><span class="p">,</span>
-                <span class="n">h</span> <span class="o">//</span> <span class="n">compression</span><span class="p">,</span>
-                <span class="n">w</span> <span class="o">//</span> <span class="n">compression</span><span class="p">,</span>
-                <span class="n">d</span> <span class="o">//</span> <span class="n">compression</span><span class="p">,</span>
-            <span class="p">)</span></div>
+<span class="w">        </span><span class="sd">"""Latent shape ``(B, latent_channels, *spatial // spatial_compression)``."""</span>
+        <span class="n">spatial</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">s</span> <span class="o">//</span> <span class="bp">self</span><span class="o">.</span><span class="n">spatial_compression</span> <span class="k">for</span> <span class="n">s</span> <span class="ow">in</span> <span class="n">input_shape</span><span class="p">[</span><span class="mi">2</span><span class="p">:])</span>
+        <span class="k">return</span> <span class="p">(</span><span class="n">input_shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="bp">self</span><span class="o">.</span><span class="n">latent_channels</span><span class="p">,</span> <span class="o">*</span><span class="n">spatial</span><span class="p">)</span></div>
 </div>
 
+
+
+<span class="c1"># Extra keyword arguments forwarded to Encoder/Decoder.</span>
+<span class="n">_LAYER_KWARGS</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">(</span>
+    <span class="p">{</span><span class="s2">"patch_size"</span><span class="p">,</span> <span class="s2">"patch_method"</span><span class="p">,</span> <span class="s2">"voronoi_jitter"</span><span class="p">,</span> <span class="s2">"use_checkpointing"</span><span class="p">}</span>
+<span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_check_layer_kwargs</span><span class="p">(</span><span class="n">kwargs</span><span class="p">:</span> <span class="nb">dict</span><span class="p">,</span> <span class="n">owner</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="n">unknown</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="nb">set</span><span class="p">(</span><span class="n">kwargs</span><span class="p">)</span> <span class="o">-</span> <span class="n">_LAYER_KWARGS</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">unknown</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">owner</span><span class="si">}</span><span class="s2"> got unexpected keyword arguments: </span><span class="si">{</span><span class="n">unknown</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_default_decoder_blocks</span><span class="p">(</span>
+    <span class="n">decoder_blocks_per_stage</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">list</span><span class="p">[</span><span class="nb">int</span><span class="p">]],</span>
+    <span class="n">channels_mult</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">],</span>
+    <span class="n">num_res_blocks</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">int</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Default decoder blocks per level.</span>
+
+<span class="sd">    Up to three levels this is (a prefix of) MAISI's ``[2, 2, 0]``, independent</span>
+<span class="sd">    of ``num_res_blocks``, for compatibility with existing configs; deeper models</span>
+<span class="sd">    use ``num_res_blocks`` per level.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="n">decoder_blocks_per_stage</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="nb">list</span><span class="p">(</span><span class="n">decoder_blocks_per_stage</span><span class="p">)</span>
+    <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">channels_mult</span><span class="p">)</span> <span class="o">&lt;=</span> <span class="mi">3</span><span class="p">:</span>
+        <span class="k">return</span> <span class="p">[</span><span class="mi">2</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">0</span><span class="p">][:</span> <span class="nb">len</span><span class="p">(</span><span class="n">channels_mult</span><span class="p">)]</span>
+    <span class="k">return</span> <span class="p">[</span><span class="n">num_res_blocks</span><span class="p">]</span> <span class="o">*</span> <span class="nb">len</span><span class="p">(</span><span class="n">channels_mult</span><span class="p">)</span>
 </pre></div>
 
            </div>
