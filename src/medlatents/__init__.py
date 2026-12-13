@@ -9,6 +9,7 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":16:8")
 from . import (
     autoregressive,
     bayesian_flow,
+    causal,
     configs,
     data,
     diffusion,
@@ -61,6 +62,7 @@ __all__ = [
     "maskgit",
     "diffusion",
     "bayesian_flow",
+    "causal",
     "flow_matching",
     "sampling",
     "rasterization",
