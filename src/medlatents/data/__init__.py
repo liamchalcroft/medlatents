@@ -1,5 +1,14 @@
 """Data loading utilities for discrete and continuous latent models."""
 
+from .native import (
+    CropPlan,
+    CropSampler,
+    NativeCropDataset,
+    SliceSimulator,
+    VolumeIndex,
+    balanced_weights,
+    collate_crops,
+)
 from .tokenized_datasets import (
     ContinuousLatentDataset,
     PairedDataset,
@@ -17,6 +26,13 @@ from .tokenizers import (
 )
 
 __all__ = [
+    "VolumeIndex",
+    "CropPlan",
+    "CropSampler",
+    "NativeCropDataset",
+    "SliceSimulator",
+    "balanced_weights",
+    "collate_crops",
     "TokenizedImageDataset",
     "ContinuousLatentDataset",
     "PreTokenizedDataset",
