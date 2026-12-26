@@ -506,7 +506,12 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch_ema</span><span class="w"> </span><span class="kn">import</span> <span class="n">ExponentialMovingAverage</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tqdm</span><span class="w"> </span><span class="kn">import</span> <span class="n">tqdm</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">.._common</span><span class="w"> </span><span class="kn">import</span> <span class="n">LOG_EPS</span><span class="p">,</span> <span class="n">build_accelerator</span><span class="p">,</span> <span class="n">d3pm_reverse_probs</span><span class="p">,</span> <span class="n">warmup_cosine_lr_scale</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.._common</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">LOG_EPS</span><span class="p">,</span>
+    <span class="n">build_accelerator</span><span class="p">,</span>
+    <span class="n">d3pm_reverse_probs</span><span class="p">,</span>
+    <span class="n">warmup_cosine_lr_scale</span><span class="p">,</span>
+<span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..configs</span><span class="w"> </span><span class="kn">import</span> <span class="n">PostTrainingConfig</span>
 
 <span class="n">_EPS</span> <span class="o">=</span> <span class="mf">1e-12</span>
@@ -690,23 +695,6 @@ window.runMermaid = runMermaid;</script>
 <span class="k">def</span><span class="w"> </span><span class="nf">normalize_advantages</span><span class="p">(</span><span class="n">advantages</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">eps</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-6</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Standardise to zero mean and unit variance (over all elements)."""</span>
     <span class="k">return</span> <span class="p">(</span><span class="n">advantages</span> <span class="o">-</span> <span class="n">advantages</span><span class="o">.</span><span class="n">mean</span><span class="p">())</span> <span class="o">/</span> <span class="p">(</span><span class="n">advantages</span><span class="o">.</span><span class="n">std</span><span class="p">()</span> <span class="o">+</span> <span class="n">eps</span><span class="p">)</span>
-
-
-<span class="k">def</span><span class="w"> </span><span class="nf">move_diffusion_to_device</span><span class="p">(</span><span class="n">diffusion</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">device</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Move a D3PM's schedule tensors to ``device`` in place (absorbing D3PMs have no Q matrices)."""</span>
-    <span class="n">diffusion</span><span class="o">.</span><span class="n">device</span> <span class="o">=</span> <span class="n">device</span>
-    <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="p">(</span>
-        <span class="s2">"betas"</span><span class="p">,</span>
-        <span class="s2">"alphas"</span><span class="p">,</span>
-        <span class="s2">"alphas_cumprod"</span><span class="p">,</span>
-        <span class="s2">"alphas_cumprod_prev"</span><span class="p">,</span>
-        <span class="s2">"Q_t"</span><span class="p">,</span>
-        <span class="s2">"Q_bar_t"</span><span class="p">,</span>
-        <span class="s2">"Q_bar_t_minus_1"</span><span class="p">,</span>
-    <span class="p">):</span>
-        <span class="n">tensor</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">diffusion</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
-            <span class="nb">setattr</span><span class="p">(</span><span class="n">diffusion</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">tensor</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">))</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">d3pm_reverse_log_probs</span><span class="p">(</span><span class="n">diffusion</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">logits</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
@@ -1241,7 +1229,7 @@ window.runMermaid = runMermaid;</script>
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, Liam Chalcroft.
-      <span class="lastupdated">Last updated on Dec 13, 2026.
+      <span class="lastupdated">Last updated on Dec 26, 2026.
       </span></p>
   </div>
 

@@ -490,7 +490,7 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">...diffusion.d3pm</span><span class="w"> </span><span class="kn">import</span> <span class="n">D3PM</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">.._common</span><span class="w"> </span><span class="kn">import</span> <span class="n">LOG_EPS</span><span class="p">,</span> <span class="n">d3pm_reverse_probs</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.._common</span><span class="w"> </span><span class="kn">import</span> <span class="n">LOG_EPS</span><span class="p">,</span> <span class="n">d3pm_reverse_probs</span><span class="p">,</span> <span class="n">move_diffusion_to_device</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..configs</span><span class="w"> </span><span class="kn">import</span> <span class="n">PostTrainingConfig</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseDPOTrainer</span>
 
@@ -531,26 +531,8 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">d3pm</span> <span class="o">=</span> <span class="n">d3pm</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">num_timestep_samples</span> <span class="o">=</span> <span class="n">num_timestep_samples</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">elbo_mode</span> <span class="o">=</span> <span class="n">elbo_mode</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_move_d3pm_to_device</span><span class="p">()</span></div>
+        <span class="n">move_diffusion_to_device</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">d3pm</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">device</span><span class="p">)</span></div>
 
-
-    <span class="k">def</span><span class="w"> </span><span class="nf">_move_d3pm_to_device</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">device</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">device</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">d3pm</span><span class="o">.</span><span class="n">device</span> <span class="o">=</span> <span class="n">device</span>
-        <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="p">(</span>
-            <span class="s2">"betas"</span><span class="p">,</span>
-            <span class="s2">"alphas"</span><span class="p">,</span>
-            <span class="s2">"alphas_cumprod"</span><span class="p">,</span>
-            <span class="s2">"alphas_cumprod_prev"</span><span class="p">,</span>
-            <span class="s2">"Q_t"</span><span class="p">,</span>
-            <span class="s2">"Q_bar_t"</span><span class="p">,</span>
-            <span class="s2">"Q_bar_t_minus_1"</span><span class="p">,</span>
-        <span class="p">):</span>
-            <span class="c1"># The absorbing (matrix-free) D3PM has no Q matrices; the others</span>
-            <span class="c1"># have no alphas_cumprod_prev.</span>
-            <span class="n">value</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">d3pm</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-            <span class="k">if</span> <span class="n">value</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                <span class="nb">setattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">d3pm</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">value</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="p">))</span>
 
 <div class="viewcode-block" id="D3PMDPOTrainer.compute_logprobs">
 <a class="viewcode-back" href="../../../../api/post_training.html#medlatents.post_training.D3PMDPOTrainer.compute_logprobs">[docs]</a>
@@ -631,7 +613,7 @@ window.runMermaid = runMermaid;</script>
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, Liam Chalcroft.
-      <span class="lastupdated">Last updated on Dec 13, 2026.
+      <span class="lastupdated">Last updated on Dec 26, 2026.
       </span></p>
   </div>
 
