@@ -6,6 +6,8 @@
   occupancy, lobar fractions, asymmetries, ...).
 - :mod:`~medlatents.phenotypes.shape`: mid-sagittal plane, midline shift, Evans index, DESH,
   callosal angle, bicaudate ratio and lesion-relative markers from a label map + affine.
+- :mod:`~medlatents.phenotypes.pose`: slice direction, spacing and field of view from an
+  affine, and the head's position and tilt inside the field of view from a label map.
 - :mod:`~medlatents.phenotypes.labels`: SynthSeg label tables and tumour-label conventions.
 """
 
@@ -18,6 +20,18 @@ from .labels import (
     get_tumour_convention,
     split_tumour_labels,
     tumour_convention_for_dataset,
+)
+from .pose import (
+    PLANES,
+    GridGeometry,
+    HeadPose,
+    affine_from_pose,
+    canonical_orientation,
+    fit_head_pose,
+    grid_geometry,
+    head_template,
+    pose_in_grid,
+    structure_centroids,
 )
 from .shape import (
     LESION_MARKER_KEYS,
@@ -54,6 +68,17 @@ __all__ = [
     "get_tumour_convention",
     "tumour_convention_for_dataset",
     "split_tumour_labels",
+    # scan geometry and head pose
+    "PLANES",
+    "GridGeometry",
+    "HeadPose",
+    "affine_from_pose",
+    "canonical_orientation",
+    "fit_head_pose",
+    "grid_geometry",
+    "head_template",
+    "pose_in_grid",
+    "structure_centroids",
     # volume markers
     "LOBES",
     "asymmetry_index",

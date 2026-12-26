@@ -644,7 +644,7 @@ def _make_d3pm() -> D3PM:
     # NOTE: We use ``uniform`` transitions here on purpose. The ``absorbing``
     # (default) transition type drives D3PM down its matrix-free path where
     # Q_t / Q_bar_t / Q_bar_t_minus_1 are None, and
-    # D3PMDPOTrainer._move_d3pm_to_device() unconditionally calls
+    # move_diffusion_to_device() unconditionally calls
     # ``self.d3pm.Q_t.to(device)`` -> AttributeError. See
     # ``test_absorbing_d3pm_is_unsupported_by_dpo_trainer`` which pins that.
     # For uniform, effective_num_classes == num_classes == VOCAB.

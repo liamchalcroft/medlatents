@@ -18,8 +18,9 @@ from accelerate import Accelerator
 from torch import Tensor
 
 from ...diffusion.d3pm import D3PM
+from .._common import move_diffusion_to_device
 from ..configs import PostTrainingConfig
-from .base import BaseRLTrainer, Trajectory, move_diffusion_to_device
+from .base import BaseRLTrainer, Trajectory
 
 
 class DDPOTrainer(BaseRLTrainer):

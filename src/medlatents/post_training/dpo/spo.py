@@ -26,7 +26,13 @@ from torch import Tensor
 from torch_ema import ExponentialMovingAverage
 from tqdm import tqdm
 
-from .._common import LOG_EPS, build_accelerator, d3pm_reverse_probs, warmup_cosine_lr_scale
+from .._common import (
+    LOG_EPS,
+    build_accelerator,
+    d3pm_reverse_probs,
+    move_diffusion_to_device,
+    warmup_cosine_lr_scale,
+)
 from ..configs import PostTrainingConfig
 from .base import DPOLoss
 
@@ -147,6 +153,8 @@ class SPOTrainer:
             self.mask_token = vocab_size
 
         self.accelerator = accelerator or build_accelerator(config)
+        if diffusion is not None:
+            move_diffusion_to_device(diffusion, self.accelerator.device)
         if config.seed is not None:
             set_seed(config.seed)
         device = self.accelerator.device

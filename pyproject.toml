@@ -85,7 +85,7 @@ all = ["medlatents[dev,docs]"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-medlatents = ["py.typed"]
+medlatents = ["py.typed", "phenotypes/head_template.json"]
 
 [tool.ruff]
 line-length = 100

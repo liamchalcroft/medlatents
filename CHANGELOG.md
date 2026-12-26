@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `medlatents.phenotypes.pose`: slice direction, spacing and field of view from
+  an affine (`grid_geometry`), the head's position and tilt inside the field of
+  view from a label map (`fit_head_pose`, `pose_in_grid`), and the inverse, a
+  voxel grid from a sampled pose (`affine_from_pose`).
+- `medlatents.data.native`: training crops at native resolution, without
+  resampling. A memory-mapped `VolumeIndex`, a resumable `CropSampler` that
+  batches by crop shape, a `SliceSimulator` that turns thin-slice scans into
+  relabelled thick-slice ones, and `NativeCropDataset`, whose crops carry their
+  voxel-to-head affine and the metadata tensors `FlowSCM` uses.
+- `FlowSCM.fit_support`: records which variables each data source ever
+  observes. Sampling and imputation then leave the others missing instead of
+  inventing values that their children never saw in training. Interventions can
+  still set them.
+
+### Fixed
+
+- `FlowSCM` used one embedding for "not recorded" and for a parent hidden by
+  parent dropout, so the children of an optional variable learned a blend of the
+  two: sampled rows could have details of a disease that was not recorded. "Not
+  recorded" now has its own embedding. Older checkpoints load and behave as
+  before; retrain to benefit.
+- `ConsistencyTrainer` and `SPOTrainer` left a `D3PM` on the CPU, so discrete
+  training failed on a GPU unless it was built with `device=`. They now move it,
+  as the other trainers do.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added
