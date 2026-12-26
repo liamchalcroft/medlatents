@@ -438,3 +438,104 @@ class TestDiagnostics:
         checks = consistency(model, held, {"c": 1 - held["c"]})
         assert set(checks) == {"b", "k"}
         assert checks["b"]["composition"] < 0.05 and checks["b"]["reversibility"] < 0.05
+
+
+class TestSupport:
+    """Source 0 records ``m``; source 1 never does, and ``y`` was trained there without it."""
+
+    @staticmethod
+    def data(n: int = 4096) -> dict[str, torch.Tensor]:
+        g = torch.Generator().manual_seed(0)
+        s = torch.randint(0, 2, (n,), generator=g)
+        m = torch.randint(0, 2, (n,), generator=g)
+        y = torch.where(s == 0, 3.0 * m, -2.0) + 0.1 * torch.randn(n, generator=g)
+        v = torch.randn(n, 2, generator=g)
+        v[s == 1] = float("nan")
+        return {"s": s, "m": torch.where(s == 0, m, -1), "y": y, "v": v}
+
+    @staticmethod
+    def model() -> FlowSCM:
+        torch.manual_seed(0)
+        return FlowSCM(
+            CausalGraph(
+                [
+                    Variable("s", "categorical", num_classes=2),
+                    Variable("m", "categorical", parents=("s",), num_classes=2),
+                    Variable("v", parents=("s",), size=2),
+                    Variable("y", parents=("s", "m")),
+                ]
+            ),
+            width=32,
+            blocks=1,
+            embed_dim=16,
+            ode_steps=4,
+        )
+
+    def test_never_recorded_stays_missing(self):
+        model, data = self.model(), self.data()
+        assert not (model.sample(512)["m"] < 0).any()
+        support = model.fit_support(data, "s")
+        assert {k: v.tolist() for k, v in support.items()} == {
+            "m": [True, False],
+            "v": [True, False],
+        }
+        for out in (model.sample(512), model.impute({**data, "y": data["y"] * float("nan")})):
+            assert torch.equal(out["m"] < 0, out["s"] == 1)
+            assert torch.equal(torch.isnan(out["v"]).all(1), out["s"] == 1)
+            assert not torch.isnan(out["y"]).any()
+
+    def test_counterfactual_and_interventions(self):
+        model, data = self.model(), self.data(256)
+        model.fit_support(data, "s")
+        same = model.counterfactual(data, {"s": data["s"]})
+        assert torch.equal(same["m"], data["m"])
+        moved = model.counterfactual(data, {"s": torch.zeros(256, dtype=torch.long)})
+        assert not (moved["m"] < 0).any()
+        forced = model.sample(64, {"m": torch.ones(64, dtype=torch.long)})
+        assert (forced["m"] == 1).all()
+
+    def test_exempt_and_bad_context(self):
+        model, data = self.model(), self.data()
+        assert set(model.fit_support(data, "s", exempt=("v",))) == {"m"}
+        with pytest.raises(ValueError, match="without parents"):
+            model.fit_support(data, "m")
+        with pytest.raises(ValueError, match="unknown"):
+            model.fit_support(data, "s", exempt=("nope",))
+
+
+def _gated_graph() -> CausalGraph:
+    """``detail`` is recorded exactly when ``disease`` is."""
+    return CausalGraph(
+        [
+            Variable("disease", "categorical", (), num_classes=2, optional=True),
+            Variable("detail", "categorical", ("disease",), num_classes=3, optional=True),
+        ]
+    )
+
+
+def test_not_recorded_is_not_confused_with_dropped_parent():
+    torch.manual_seed(0)
+    n = 4000
+    disease = torch.where(torch.rand(n) < 0.5, torch.randint(0, 2, (n,)), torch.full((n,), -1))
+    detail = torch.where(disease >= 0, torch.randint(0, 3, (n,)), torch.full((n,), -1))
+    scm = FlowSCM(_gated_graph(), embed_dim=16, width=32, blocks=1, parent_dropout=0.5, ode_steps=8)
+    opt = torch.optim.Adam(scm.parameters(), 1e-2)
+    for _ in range(400):
+        idx = torch.randint(0, n, (512,))
+        loss, _ = scm.loss({"disease": disease[idx], "detail": detail[idx]})
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    s = scm.eval().sample(4000)
+    without = s["disease"] < 0
+    assert (s["detail"][without] >= 0).float().mean() < 0.05
+    assert (s["detail"][~without] >= 0).float().mean() > 0.95
+
+
+def test_loads_checkpoint_without_absent_embedding():
+    scm = FlowSCM(_gated_graph(), embed_dim=8, width=16, blocks=1, ode_steps=2)
+    old = {k: v for k, v in scm.state_dict().items() if not k.endswith("absent")}
+    new = FlowSCM(_gated_graph(), embed_dim=8, width=16, blocks=1, ode_steps=2)
+    new.load_state_dict(old)
+    missing = torch.full((3,), -1)
+    assert torch.equal(new.embed["disease"](missing)[0], old["embed.disease.table.weight"][0])

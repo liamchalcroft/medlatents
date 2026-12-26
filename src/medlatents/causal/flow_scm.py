@@ -73,7 +73,12 @@ def _where(mask: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor
 
 
 class _ValueEmbedding(nn.Module):
-    """Embeds a variable's value as a conditioning vector, with a null for missing."""
+    """Embeds a variable's value as a conditioning vector, with a null for unknown.
+
+    For an optional variable "not recorded" is a value of its own, with its own
+    embedding. Sharing the null, which parent dropout also uses, would teach the
+    children a blend of "not recorded" and "could be anything".
+    """
 
     def __init__(self, var: Variable, dim: int) -> None:
         super().__init__()
@@ -84,17 +89,30 @@ class _ValueEmbedding(nn.Module):
             self.register_buffer("freqs", 2.0 ** torch.linspace(-2.0, 3.0, 8), persistent=False)
             self.proj = nn.Linear(17 * var.size, dim)
             self.null = nn.Parameter(torch.zeros(dim))
+        self.absent = nn.Parameter(torch.zeros(dim)) if var.optional else None
+
+    def _load_from_state_dict(self, state_dict, prefix, *args) -> None:  # noqa: ANN001, ANN002
+        # Checkpoints from before "absent" existed used the null for it.
+        if self.absent is not None and f"{prefix}absent" not in state_dict:
+            table = state_dict.get(f"{prefix}table.weight")
+            null = state_dict.get(f"{prefix}null") if table is None else table[0]
+            if null is not None:
+                state_dict[f"{prefix}absent"] = null.clone()
+        super()._load_from_state_dict(state_dict, prefix, *args)
 
     def forward(self, x: torch.Tensor, drop: torch.Tensor | None = None) -> torch.Tensor:
         if self.kind == "categorical":
-            idx = x.long() + 1
-            idx = idx.clamp_min(0) if drop is None else idx.clamp_min(0).masked_fill(drop, 0)
-            return self.table(idx)
-        x = x.float().reshape(len(x), -1)
-        missing = torch.isnan(x).any(dim=1)
-        missing = missing if drop is None else missing | drop
-        e = self.proj(_fourier(torch.nan_to_num(x), self.freqs))
-        return torch.where(missing[:, None], self.null.expand_as(e), e)
+            missing = x < 0
+            e = self.table(x.long().clamp_min(-1) + 1)
+            null = self.table.weight[0]
+        else:
+            x = x.float().reshape(len(x), -1)
+            missing = torch.isnan(x).any(dim=1)
+            e = self.proj(_fourier(torch.nan_to_num(x), self.freqs))
+            null = self.null
+        empty = null if self.absent is None else self.absent
+        e = torch.where(missing[:, None], empty.expand_as(e), e)
+        return e if drop is None else torch.where(drop[:, None], null.expand_as(e), e)
 
 
 class _Velocity(nn.Module):
@@ -129,7 +147,8 @@ class FlowSCM(nn.Module):
         blocks: Residual blocks per velocity network.
         parent_dropout: Probability, during training, of replacing a parent by
             its null embedding. It teaches each mechanism to work when a
-            parent is missing.
+            parent is unknown. "Not recorded", for an optional parent, has an
+            embedding of its own.
         ode_steps: Fixed RK4 steps used for abduction and generation.
         posterior_tries: Rounds of rejection sampling (four candidates per row
             and round) for the noise of a categorical or binary variable. Rows
@@ -193,6 +212,8 @@ class FlowSCM(nn.Module):
 
         self.logit = nn.ModuleDict({n: head() for n in graph.order if n in self.thresholded})
         self.recorded = nn.ModuleDict({n: head() for n in graph.order if graph[n].optional})
+        self.context: str | None = None
+        self.support: dict[str, torch.Tensor] = {}
 
     # -- encoding ---------------------------------------------------------
 
@@ -246,6 +267,64 @@ class FlowSCM(nn.Module):
                 drop = torch.rand(n, device=device) < self.parent_dropout
             total = total + self.embed[p](values[p], drop)
         return total / math.sqrt(len(parents))
+
+    # -- support ----------------------------------------------------------
+
+    def fit_support(
+        self, batch: Batch, context: str, min_share: float = 0.0, exempt: Iterable[str] = ()
+    ) -> dict[str, torch.Tensor]:
+        """Learn which variables are never recorded in which context, such as a data source.
+
+        Where a source never records a variable, its mechanism has no data
+        there, and the variable's children were trained in that source with
+        the parent missing. Sampling a value anyway would hand them a
+        combination they never saw. Afterwards :meth:`generate` and
+        :meth:`impute` leave such variables missing; an intervention still sets
+        them. The result is not part of the state dict: store the returned
+        table, with ``context``, and assign both to restore it.
+
+        Args:
+            batch: The training rows.
+            context: A categorical variable with no parents.
+            min_share: A variable is unsupported where its recorded share is
+                at most this.
+            exempt: Variables to generate everywhere, for mechanisms that are
+                meant to carry over to contexts that do not record them.
+
+        Returns:
+            ``[num_classes]`` booleans per variable that is unsupported somewhere.
+        """
+        var = self.graph[context]
+        if var.kind != "categorical" or var.parents:
+            raise ValueError("context must be a categorical variable without parents")
+        exempt = set(exempt) | {context}
+        if unknown := exempt - set(self.graph.order):
+            raise ValueError(f"unknown variables: {sorted(unknown)}")
+        c = batch[context]
+        rows = c >= 0
+        count = torch.bincount(c[rows], minlength=var.num_classes)
+        support = {}
+        for name in self.graph.order:
+            if name in exempt:
+                continue
+            seen = rows & self.observed(self.graph[name], batch[name])
+            share = torch.bincount(c[seen], minlength=var.num_classes) / count.clamp_min(1)
+            ok = (share > min_share) | (count == 0)  # nothing is known about a context without rows
+            if not bool(ok.all()):
+                support[name] = ok
+        late = [n for n in support if self.graph.order.index(n) < self.graph.order.index(context)]
+        if late:
+            raise ValueError(f"{context!r} must come before {late} in the graph")
+        self.context, self.support = context, support
+        return support
+
+    def _drop_unsupported(self, name: str, x: torch.Tensor, values: Batch) -> torch.Tensor:
+        """``x`` with the missing value in rows whose context never records the variable."""
+        if name not in self.support:
+            return x
+        c = values[self.context]
+        ok = self.support[name].to(c.device)[c.clamp_min(0)] | (c < 0)
+        return _where(ok, x, self.missing(self.graph[name], len(c), x.device).to(x.dtype))
 
     # -- training ---------------------------------------------------------
 
@@ -486,7 +565,7 @@ class FlowSCM(nn.Module):
                 if var.optional:
                     on = noise[self.recorded_key(name)] < self._recorded_probability(name, cond)
                     x = _where(on, x, self.missing(var, n, x.device))
-                values[name] = x
+                values[name] = self._drop_unsupported(name, x, values)
         return values
 
     @torch.no_grad()
@@ -502,7 +581,8 @@ class FlowSCM(nn.Module):
         """Fill the missing values by sampling each from its mechanism, in causal order.
 
         Observed values are returned unchanged, and so are the gaps of
-        optional variables, where missing is a value in its own right. Any
+        optional variables, where missing is a value in its own right, and of
+        variables the row's context never records (:meth:`fit_support`). Any
         other missing value is drawn given its parents only, not its children,
         so this is ancestral imputation and not the exact posterior.
         """
@@ -520,7 +600,8 @@ class FlowSCM(nn.Module):
                 y = self._threshold_decode(name, u, cond)
             else:
                 y = self.decode(var, self._solve(name, u, cond, False))
-            values[name] = _where(mask, x, y.to(x.dtype))
+            y = self._drop_unsupported(name, y.to(x.dtype), values)
+            values[name] = _where(mask, x, y)
         return values
 
     @torch.no_grad()
