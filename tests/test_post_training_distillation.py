@@ -518,3 +518,16 @@ def test_reflow_trainer_train_on_pairs_reduces_loss(shared_accelerator):
     history = trainer.train_on_pairs(noise, data, num_steps=40)
     assert len(history["loss"]) == 40
     assert sum(history["loss"][-5:]) < sum(history["loss"][:5])
+
+
+@pytest.mark.parametrize("transition", ["absorbing", "uniform"])
+def test_trainer_moves_diffusion_to_its_device(transition):
+    # A D3PM starts on the CPU; its schedule must follow the trainer. "meta" stands in for a GPU.
+    from medlatents.diffusion.d3pm import D3PM
+    from medlatents.post_training._common import move_diffusion_to_device
+
+    d3pm = D3PM(num_classes=7, num_timesteps=10, transition_type=transition)
+    move_diffusion_to_device(d3pm, torch.device("meta"))
+    tensors = [v for v in vars(d3pm).values() if isinstance(v, torch.Tensor)]
+    assert tensors and all(v.device.type == "meta" for v in tensors)
+    assert d3pm.device.type == "meta"

@@ -27,7 +27,7 @@ from torch import Tensor
 from torch_ema import ExponentialMovingAverage
 from tqdm import tqdm
 
-from .._common import build_accelerator
+from .._common import build_accelerator, move_diffusion_to_device
 from ..configs import PostTrainingConfig
 
 
@@ -165,6 +165,8 @@ class ConsistencyTrainer:
         self.huber_c = huber_c if huber_c is not None else config.huber_c
 
         self.accelerator = accelerator or build_accelerator(config)
+        if diffusion is not None:
+            move_diffusion_to_device(diffusion, self.accelerator.device)
 
         if config.seed is not None:
             set_seed(config.seed)

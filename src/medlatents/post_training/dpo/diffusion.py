@@ -14,7 +14,7 @@ from accelerate import Accelerator
 from torch import Tensor
 
 from ...diffusion.d3pm import D3PM
-from .._common import LOG_EPS, d3pm_reverse_probs
+from .._common import LOG_EPS, d3pm_reverse_probs, move_diffusion_to_device
 from ..configs import PostTrainingConfig
 from .base import BaseDPOTrainer
 
@@ -51,25 +51,7 @@ class D3PMDPOTrainer(BaseDPOTrainer):
         self.d3pm = d3pm
         self.num_timestep_samples = num_timestep_samples
         self.elbo_mode = elbo_mode
-        self._move_d3pm_to_device()
-
-    def _move_d3pm_to_device(self) -> None:
-        device = self.accelerator.device
-        self.d3pm.device = device
-        for name in (
-            "betas",
-            "alphas",
-            "alphas_cumprod",
-            "alphas_cumprod_prev",
-            "Q_t",
-            "Q_bar_t",
-            "Q_bar_t_minus_1",
-        ):
-            # The absorbing (matrix-free) D3PM has no Q matrices; the others
-            # have no alphas_cumprod_prev.
-            value = getattr(self.d3pm, name, None)
-            if value is not None:
-                setattr(self.d3pm, name, value.to(device))
+        move_diffusion_to_device(self.d3pm, self.accelerator.device)
 
     def compute_logprobs(self, model: nn.Module, samples: Tensor, **kwargs: Any) -> Tensor:
         """Negative ELBO of ``samples`` [batch, seq] -> [batch]."""

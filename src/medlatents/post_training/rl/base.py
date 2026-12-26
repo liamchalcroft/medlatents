@@ -30,7 +30,12 @@ from torch import Tensor
 from torch_ema import ExponentialMovingAverage
 from tqdm import tqdm
 
-from .._common import LOG_EPS, build_accelerator, d3pm_reverse_probs, warmup_cosine_lr_scale
+from .._common import (
+    LOG_EPS,
+    build_accelerator,
+    d3pm_reverse_probs,
+    warmup_cosine_lr_scale,
+)
 from ..configs import PostTrainingConfig
 
 _EPS = 1e-12
@@ -193,23 +198,6 @@ def compute_advantages_monte_carlo(
 def normalize_advantages(advantages: Tensor, eps: float = 1e-6) -> Tensor:
     """Standardise to zero mean and unit variance (over all elements)."""
     return (advantages - advantages.mean()) / (advantages.std() + eps)
-
-
-def move_diffusion_to_device(diffusion: Any, device: torch.device) -> None:
-    """Move a D3PM's schedule tensors to ``device`` in place (absorbing D3PMs have no Q matrices)."""
-    diffusion.device = device
-    for name in (
-        "betas",
-        "alphas",
-        "alphas_cumprod",
-        "alphas_cumprod_prev",
-        "Q_t",
-        "Q_bar_t",
-        "Q_bar_t_minus_1",
-    ):
-        tensor = getattr(diffusion, name, None)
-        if isinstance(tensor, Tensor):
-            setattr(diffusion, name, tensor.to(device))
 
 
 def d3pm_reverse_log_probs(diffusion: Any, logits: Tensor, x_t: Tensor, t: Tensor) -> Tensor:

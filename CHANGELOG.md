@@ -31,6 +31,9 @@ and this project adheres to
   two: sampled rows could have details of a disease that was not recorded. "Not
   recorded" now has its own embedding. Older checkpoints load and behave as
   before; retrain to benefit.
+- `ConsistencyTrainer` and `SPOTrainer` left a `D3PM` on the CPU, so discrete
+  training failed on a GPU unless it was built with `device=`. They now move it,
+  as the other trainers do.
 
 ## [0.2.0] - 2026-12-13
 

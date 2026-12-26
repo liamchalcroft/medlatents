@@ -95,3 +95,20 @@ def d3pm_reverse_probs(d3pm: Any, logits: Tensor, x_t: Tensor, t: Tensor) -> Ten
     posterior = q_xt_given_tm1.unsqueeze(2) * q_bar_tm1.unsqueeze(1)
     posterior = posterior / posterior.sum(dim=-1, keepdim=True).clamp_min(LOG_EPS)
     return torch.einsum("bli,blij->blj", p_x0, posterior)
+
+
+def move_diffusion_to_device(diffusion: Any, device: torch.device) -> None:
+    """Move a D3PM's schedule tensors to ``device`` in place (absorbing D3PMs have no Q matrices)."""
+    diffusion.device = device
+    for name in (
+        "betas",
+        "alphas",
+        "alphas_cumprod",
+        "alphas_cumprod_prev",
+        "Q_t",
+        "Q_bar_t",
+        "Q_bar_t_minus_1",
+    ):
+        tensor = getattr(diffusion, name, None)
+        if isinstance(tensor, Tensor):
+            setattr(diffusion, name, tensor.to(device))
