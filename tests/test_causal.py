@@ -5,7 +5,14 @@ import math
 import pytest
 import torch
 
-from medlatents.causal import CausalGraph, FlowSCM, TabularCodec, Variable
+from medlatents.causal import (
+    CausalGraph,
+    FlowSCM,
+    TabularCodec,
+    Variable,
+    fill_gaps,
+    refine_mechanisms,
+)
 
 
 def toy_graph() -> CausalGraph:
@@ -539,3 +546,94 @@ def test_loads_checkpoint_without_absent_embedding():
     new.load_state_dict(old)
     missing = torch.full((3,), -1)
     assert torch.equal(new.embed["disease"](missing)[0], old["embed.disease.table.weight"][0])
+
+
+def test_mechanism_can_be_trained_alone_on_rows_weighted_by_its_parents():
+    torch.manual_seed(0)
+    n = 20000
+    rare = (torch.rand(n) < 0.01).long()
+    child = torch.where(rare == 1, torch.full((n,), 2), torch.randint(0, 2, (n,)))
+    graph = CausalGraph(
+        [
+            Variable("rare", "categorical", (), num_classes=2),
+            Variable("child", "categorical", ("rare",), num_classes=3),
+        ]
+    )
+    scm = FlowSCM(graph, embed_dim=16, width=32, blocks=1, ode_steps=8)
+    before = {k: v.clone() for k, v in scm.state_dict().items()}
+    data = {"rare": rare, "child": child}
+    weights = 1.0 / torch.bincount(rare)[rare]
+    opt = torch.optim.Adam(scm.mechanism_parameters("child"), 1e-2)
+    for _ in range(300):
+        idx = torch.multinomial(weights, 256, replacement=True)
+        loss, terms = scm.loss({k: v[idx] for k, v in data.items()}, names=["child"])
+        assert set(terms) == {"child"}
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    changed = {k for k, v in scm.state_dict().items() if not torch.equal(v, before[k])}
+    assert changed and all(k.startswith("velocity.child") for k in changed)
+    with torch.no_grad():
+        out = scm.eval().generate(
+            {"rare": torch.zeros(2000, 1), "child": torch.randn(2000, 3)},
+            {"rare": torch.arange(2000) % 2},
+        )
+    on = out["rare"] == 1
+    assert (out["child"][on] == 2).float().mean() > 0.95
+    assert (out["child"][~on] == 2).float().mean() < 0.05
+
+
+def test_refinement_fixes_parents_never_recorded_together():
+    # Rows with a mask never record an age, and their type is 0 or 1. Rows without one do, and are type 2.
+    torch.manual_seed(0)
+    n = 20000
+    mask = (torch.rand(n) < 0.03).long()
+    age = torch.where(mask == 1, torch.full((n,), float("nan")), torch.randn(n))
+    kind = torch.where(mask == 1, torch.randint(0, 2, (n,)), torch.full((n,), 2))
+    graph = CausalGraph(
+        [
+            Variable("mask", "categorical", (), num_classes=2),
+            Variable("age", "continuous", ()),
+            Variable("kind", "categorical", ("mask", "age"), num_classes=3),
+        ]
+    )
+    scm = FlowSCM(graph, embed_dim=16, width=32, blocks=1, ode_steps=8)
+    data = {"mask": mask, "age": age, "kind": kind}
+    train, held = {k: v[:16000] for k, v in data.items()}, {k: v[16000:] for k, v in data.items()}
+    opt = torch.optim.Adam(scm.parameters(), 3e-3)
+    for _ in range(500):
+        idx = torch.randint(0, 16000, (256,))
+        loss, _ = scm.loss({k: v[idx] for k, v in train.items()})
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+
+    def wrong() -> float:
+        torch.manual_seed(3)
+        out = scm.eval().sample(4000, {"mask": torch.ones(4000, dtype=torch.long)})
+        return (out["kind"] == 2).float().mean().item()
+
+    before, state = wrong(), {k: v.clone() for k, v in scm.state_dict().items()}
+    done = refine_mechanisms(scm, train, held, steps=400, batch_size=256, lr=3e-3)
+    assert [r.name for r in done] == ["kind"] and done[0].kept
+    assert done[0].rare[1] < done[0].rare[0]
+    after = wrong()
+    assert before > 0.1 and after < 0.03, (before, after)
+    changed = {k for k, v in scm.state_dict().items() if not torch.equal(v, state[k])}
+    assert all(k.startswith("velocity.kind") for k in changed)
+
+
+def test_fill_gaps_keeps_observed_values_and_settings():
+    graph = CausalGraph(
+        [
+            Variable("a", "continuous", ()),
+            Variable("b", "categorical", ("a",), num_classes=2, optional=True),
+        ]
+    )
+    scm = FlowSCM(graph, embed_dim=8, width=16, blocks=1, ode_steps=5).train()
+    a = torch.tensor([0.5, float("nan"), -1.0])
+    b = torch.tensor([1, 0, -1])
+    out = fill_gaps(scm, {"a": a, "b": b}, ode_steps=2, chunk=2)
+    assert not out["a"].isnan().any() and torch.equal(out["a"][[0, 2]], a[[0, 2]])
+    assert torch.equal(out["b"], b)  # an optional variable keeps its gaps
+    assert scm.ode_steps == 5 and scm.training

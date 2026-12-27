@@ -11,13 +11,17 @@ from .codec import TabularCodec
 from .diagnostics import consistency, noise_dependence, variable_scores
 from .flow_scm import FlowSCM
 from .graph import CausalGraph, Variable
+from .refine import Refinement, fill_gaps, refine_mechanisms
 
 __all__ = [
     "CausalGraph",
     "FlowSCM",
+    "Refinement",
     "TabularCodec",
     "Variable",
     "consistency",
+    "fill_gaps",
     "noise_dependence",
+    "refine_mechanisms",
     "variable_scores",
 ]
