@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-27
 
 ### Added
 
@@ -23,7 +23,6 @@ and this project adheres to
   observes. Sampling and imputation then leave the others missing instead of
   inventing values that their children never saw in training. Interventions can
   still set them.
-
 - `medlatents.causal.refine_mechanisms`: a second training stage for `FlowSCM`
   that draws rare combinations of parents more often and fills the parents'
   gaps with draws from the model. It fixes guesses for parents that no source
