@@ -329,7 +329,7 @@ class FlowSCM(nn.Module):
     # -- training ---------------------------------------------------------
 
     def loss(
-        self, batch: Batch, parent_dropout: bool = True
+        self, batch: Batch, parent_dropout: bool = True, names: Iterable[str] | None = None
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Loss summed over variables, and each variable's term.
 
@@ -338,10 +338,17 @@ class FlowSCM(nn.Module):
         contribute to it. An optional variable adds a cross-entropy term, keyed
         by :meth:`recorded_key`, for whether it is recorded. Turn
         ``parent_dropout`` off to score a model.
+
+        ``names`` limits the loss to these variables. A mechanism depends on its
+        parents only, so it can be trained further on rows drawn by any weights
+        that are a function of those parents, for example to see rare
+        combinations more often. Optimise :meth:`mechanism_parameters` then: the
+        parents' embeddings are shared with other mechanisms.
         """
         n = next(iter(batch.values())).shape[0]
         terms: dict[str, torch.Tensor] = {}
-        for name in self.graph.order:
+        chosen = self.graph.order if names is None else list(names)
+        for name in chosen:
             var = self.graph[name]
             mask = self.observed(var, batch[name])
             cond = self._condition(name, batch, n, train=parent_dropout)
@@ -363,6 +370,11 @@ class FlowSCM(nn.Module):
                     logit, mask.float()
                 )
         return torch.stack(list(terms.values())).sum(), terms
+
+    def mechanism_parameters(self, name: str) -> list[nn.Parameter]:
+        """The parameters that only this variable's mechanism uses."""
+        parts = (self.velocity, self.logit, self.recorded)
+        return [p for part in parts if name in part for p in part[name].parameters()]
 
     # -- integration ------------------------------------------------------
 

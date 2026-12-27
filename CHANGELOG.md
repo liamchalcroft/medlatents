@@ -24,6 +24,13 @@ and this project adheres to
   inventing values that their children never saw in training. Interventions can
   still set them.
 
+- `medlatents.causal.refine_mechanisms`: a second training stage for `FlowSCM`
+  that draws rare combinations of parents more often and fills the parents'
+  gaps with draws from the model. It fixes guesses for parents that no source
+  records together. `fill_gaps` imputes a whole training set in chunks.
+- `FlowSCM.loss(names=)` and `FlowSCM.mechanism_parameters` train one mechanism
+  alone.
+
 ### Fixed
 
 - `FlowSCM` used one embedding for "not recorded" and for a parent hidden by
